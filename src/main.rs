@@ -671,10 +671,12 @@ impl App {
             live::Step::Done(text, note) => {
                 set_text(self.result.body, &live::compose(&text, "", note.as_deref()));
                 set_text(self.status, "生成完成");
+                self.mark_done(&text);
             }
             live::Step::Failed(reason) => {
                 set_text(self.result.body, &live::compose("", "", Some(&reason)));
                 set_text(self.status, "生成失败");
+                self.mark_failed(&reason);
             }
         }
         // 终态一旦落地就丢掉这次生成，下一轮才不会读到旧正文。
@@ -742,10 +744,62 @@ impl App {
             .find(|panel| panel.window == window)
     }
 
+    /// 生成成功：答复进会话，会话保持打开，槽位等关闭时才写。
+    unsafe fn mark_done(&self, answer: &str) {
+        let Some(binding) = self.binding.borrow().clone() else {
+            return;
+        };
+        let mut slot = self.vault.borrow_mut();
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        if let Err(error) = session::complete(store, &binding.id, answer, vault::now_millis()) {
+            eprintln!("写入答复失败（{}）：{error}", binding.id);
+        }
+    }
+
+    /// 生成失败：原因只记在运行状态里，不当成答复。
+    unsafe fn mark_failed(&self, reason: &str) {
+        let Some(binding) = self.binding.borrow().clone() else {
+            return;
+        };
+        let mut slot = self.vault.borrow_mut();
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        if let Err(error) = session::fail(store, &binding.id, reason, vault::now_millis()) {
+            eprintln!("登记失败原因失败（{}）：{error}", binding.id);
+        }
+    }
+
+    /// 收起一个窗口。划词结果窗是会话的唯一落点，收起时先取消在跑的生成再写槽位；
+    /// 快捷聊天本轮不接会话，只隐藏。
+    unsafe fn hide(&self, window: HWND) {
+        ShowWindow(window, SW_HIDE);
+        if window != self.result.window {
+            return;
+        }
+        let Some(binding) = self.binding.borrow_mut().take() else {
+            return;
+        };
+        if let Some(live) = self.live.borrow().as_ref() {
+            live.cancel();
+        }
+        *self.live.borrow_mut() = None;
+        let mut slot = self.vault.borrow_mut();
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        // close 内部会先把仍在生成的记为 Cancelled，再写槽。
+        if let Err(error) = session::close(store, binding.entry, &binding.id, vault::now_millis()) {
+            eprintln!("登记会话槽位失败（{}）：{error}", binding.id);
+        }
+    }
+
     unsafe fn escape(&self, window: HWND) -> bool {
         let root = GetAncestor(window, GA_ROOT);
         if let Some(panel) = self.panel(root) {
-            ShowWindow(panel.window, SW_HIDE);
+            self.hide(panel.window);
             true
         } else {
             false
@@ -983,10 +1037,14 @@ unsafe extern "system" fn window_proc(
             WM_ACTIVATE
                 if low == WA_INACTIVE as u16 && panel.is_some_and(|panel| !panel.pinned.get()) =>
             {
-                ShowWindow(window, SW_HIDE);
+                app.hide(window);
             }
             WM_CLOSE if panel.is_some() || window == app.bar => {
-                ShowWindow(window, SW_HIDE);
+                if window == app.bar {
+                    ShowWindow(window, SW_HIDE);
+                } else {
+                    app.hide(window);
+                }
             }
             WM_DESTROY if window == app.control => {
                 PostQuitMessage(0);
