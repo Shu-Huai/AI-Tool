@@ -1,12 +1,15 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod chat;
 mod clipboard;
 mod ia2;
 mod java_bridge;
 mod java_worker;
+mod live;
 mod native_edit;
 mod process;
 mod selection;
+mod settings;
 mod theme;
 mod ui;
 mod vault;
@@ -15,7 +18,9 @@ use selection::{Outcome, Report, Request, Selection};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use theme::Theme;
 use ui::Painter;
@@ -37,6 +42,8 @@ const PIN: u16 = 104;
 const QUICK: u16 = 105;
 const EXIT: u16 = 106;
 const HOTKEY: i32 = 1;
+/// 界面层搬运流式事件的定时器。和划词轮的 30 毫秒节拍分开，各管各的。
+const STREAM_STEP: usize = 2;
 const FLOAT_WINDOW_STYLE: u32 = if cfg!(feature = "inspectable-windows") {
     WS_EX_APPWINDOW
 } else {
@@ -152,6 +159,12 @@ struct App {
     requests: SyncSender<Request>,
     reports: Receiver<Report>,
     painter: Painter,
+    /// 启动时读到的配置；读不出来就为 None，点翻译时提示去建配置文件。
+    settings: Option<settings::Settings>,
+    /// 当前这次生成在界面侧的状态。
+    live: RefCell<Option<live::Live>>,
+    /// 生成序号，用来丢弃上一轮迟到的增量。
+    run: Cell<u64>,
 }
 
 fn main() {
@@ -190,6 +203,14 @@ fn run() -> std::io::Result<()> {
         if RegisterClassW(&class) == 0 {
             return Err(std::io::Error::last_os_error());
         }
+        // 配置读不出来不算致命：窗口照常起来，点翻译时再提示去建配置文件。
+        let settings = match settings::Settings::load_or_create() {
+            Ok(settings) => Some(settings),
+            Err(error) => {
+                eprintln!("读取配置失败：{error}");
+                None
+            }
+        };
         let (requests, worker_requests) = mpsc::sync_channel(1);
         let (worker_reports, reports) = mpsc::channel();
         let control = create_window(
@@ -311,6 +332,9 @@ fn run() -> std::io::Result<()> {
                 requests,
                 reports,
                 painter,
+                settings,
+                live: RefCell::new(None),
+                run: Cell::new(0),
             });
         });
 
@@ -337,6 +361,11 @@ fn run() -> std::io::Result<()> {
         };
         set_text(instructions, hint);
         if SetTimer(control, 1, 30, None) == 0 {
+            let _ = UnhookWindowsHookEx(hook);
+            return Err(std::io::Error::last_os_error());
+        }
+        // 流式事件用单独的节拍搬运：30 毫秒一次，和划词轮互不影响。
+        if SetTimer(control, STREAM_STEP, 30, None) == 0 {
             let _ = UnhookWindowsHookEx(hook);
             return Err(std::io::Error::last_os_error());
         }
@@ -529,27 +558,15 @@ impl App {
         let Some(selection) = self.selected.take() else {
             return;
         };
-        let action = match id {
-            TRANSLATE => "翻译",
-            SEARCH => "搜索",
-            _ => "解释",
+        let ask = match id {
+            TRANSLATE => chat::Ask::Translate,
+            SEARCH => chat::Ask::Search,
+            _ => chat::Ask::Explain,
         };
+        let action = ask.verb();
         let mut rect = RECT::default();
         GetWindowRect(self.bar, &mut rect);
         ShowWindow(self.bar, SW_HIDE);
-        let preview = selection.text.replace("\r\n", "\n").replace('\n', "\r\n");
-        let mode = if selection.anchor.is_some() {
-            "选区坐标"
-        } else {
-            "鼠标坐标"
-        };
-        set_text(
-            self.result.body,
-            &format!(
-                "{action} · 模拟输出 · {} / {mode}\r\n\r\n{preview}",
-                selection.method
-            ),
-        );
         set_text(
             self.result.window,
             &self.painter.title(&format!("{action} · 划词结果")),
@@ -558,6 +575,101 @@ impl App {
             x: rect.left,
             y: rect.top - 8,
         });
+        self.ask(ask, &selection.text);
+    }
+
+    /// 拿着划到的文本发起一次真实生成，边收边画。
+    ///
+    /// 面板已经先显示占位文案再启动请求，所以用户点下按钮就有反馈，
+    /// 不用等第一个字出来。
+    unsafe fn ask(&self, ask: chat::Ask, text: &str) {
+        let action = ask.verb();
+        // 上一轮还在跑就先叫停，避免两轮增量串在一个面板里。
+        if let Some(previous) = self.live.borrow().as_ref() {
+            previous.cancel();
+        }
+        let Some(settings) = self.settings.clone() else {
+            self.finish_error(
+                action,
+                "读不到配置文件，先去 %APPDATA%\\AI Tool\\settings.json 填好端点与密钥。",
+            );
+            return;
+        };
+        if !settings.is_configured() {
+            let path = settings::Settings::path();
+            self.finish_error(
+                action,
+                &format!(
+                    "还没有配置密钥。打开 {} 填入 api_key 再试。",
+                    path.display()
+                ),
+            );
+            return;
+        }
+        let id = self.run.get() + 1;
+        self.run.set(id);
+        set_text(
+            self.result.body,
+            &live::compose("", ask.placeholder(), None),
+        );
+        let (sender, receiver) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let ready = settings.clone();
+        let question = text.to_owned();
+        std::thread::spawn(move || {
+            let outcome = chat::run(&ready, ask, &question, id, &sender, &worker_stop);
+            let event = match outcome {
+                Ok((answer, note)) => chat::Event::Done(id, answer, note),
+                Err(reason) => chat::Event::Failed(id, reason),
+            };
+            // 接收端随面板一起没了就丢掉，不必报错。
+            let _ = sender.send(event);
+        });
+        *self.live.borrow_mut() = Some(live::Live::start(id, ask, receiver, stop));
+        self.pump();
+    }
+
+    /// 把网络线程攒下的事件搬进正文。定时器每轮调一次。
+    unsafe fn pump(&self) {
+        let Some(step) = self.live.borrow_mut().as_mut().and_then(live::Live::absorb) else {
+            return;
+        };
+        match step {
+            live::Step::Repaint => {
+                let text = self.live.borrow().as_ref().map(live::Live::text);
+                if let Some(text) = text {
+                    set_text(self.result.body, &text);
+                }
+            }
+            live::Step::Done(text, note) => {
+                set_text(self.result.body, &live::compose(&text, "", note.as_deref()));
+                set_text(self.status, "生成完成");
+            }
+            live::Step::Failed(reason) => {
+                set_text(self.result.body, &live::compose("", "", Some(&reason)));
+                set_text(self.status, "生成失败");
+            }
+        }
+        // 终态一旦落地就丢掉这次生成，下一轮才不会读到旧正文。
+        let finished = self
+            .live
+            .borrow()
+            .as_ref()
+            .is_some_and(live::Live::is_finished);
+        if finished {
+            *self.live.borrow_mut() = None;
+        }
+    }
+
+    /// 没开跑就失败的情况（没配置、配置读不出来），直接把原因写进面板。
+    unsafe fn finish_error(&self, action: &str, reason: &str) {
+        set_text(self.result.body, &live::compose("", "", Some(reason)));
+        set_text(
+            self.result.window,
+            &self.painter.title(&format!("{action} · 划词结果")),
+        );
+        set_text(self.status, "生成失败");
     }
 
     unsafe fn open_quick(&self) {
@@ -765,7 +877,8 @@ unsafe extern "system" fn window_proc(
                 let brush = app.painter.control_colors(wparam as HDC, surface, muted);
                 return brush as LRESULT;
             }
-            WM_TIMER if window == app.control => app.tick(),
+            WM_TIMER if window == app.control && wparam == 1 => app.tick(),
+            WM_TIMER if window == app.control && wparam == STREAM_STEP => app.pump(),
             WM_HOTKEY if window == app.control && wparam == HOTKEY as usize => app.open_quick(),
             WM_MOUSEACTIVATE if window == app.bar => return MA_NOACTIVATE as LRESULT,
             WM_COMMAND if lparam != 0 => match low {
