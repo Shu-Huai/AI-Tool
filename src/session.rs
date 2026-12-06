@@ -53,8 +53,9 @@ pub fn begin(
     vault.append(&session.id, Role::User, text, at)
 }
 
-/// 生成成功：先把答复作为唯一的新消息落进去，再标完成。
-/// 步骤不能反，否则「完成但没有答复」和「有答复但仍生成中」都会出现。
+/// 生成成功：先追加答复，再标完成。
+/// 顺序不能反，否则会出现「完成但没有答复」。
+/// 两步各落一次盘，中间崩溃会留下「有答复但仍生成中」——下次复用按中断处理，不会丢内容。
 pub fn complete(vault: &mut Vault, id: &str, answer: &str, at: u64) -> vault::Result<()> {
     vault.append(id, Role::Assistant, answer, at)?;
     vault.finish_run(id, RunPhase::Completed, None, at).map(|_| ())
@@ -223,13 +224,24 @@ mod tests {
     fn entries_do_not_share_slots() {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
-        let translated = begin(&mut vault, Entry::Translate, "文本", "R", 1_000).expect("翻译");
-        crate::session::close(&mut vault, Entry::Translate, &translated.id, 2_000).expect("记槽");
+        let mut opened = Vec::new();
+        for (index, entry) in [Entry::Translate, Entry::Search, Entry::Explain, Entry::Quick]
+            .into_iter()
+            .enumerate()
+        {
+            let at = 1_000 * (index as u64 + 1);
+            let session = begin(&mut vault, entry, "文本", "R", at).expect("开始");
+            assert_eq!(session.entry, entry);
+            crate::session::close(&mut vault, entry, &session.id, at + 500).expect("记槽");
+            opened.push(session.id);
+        }
 
-        let searched = begin(&mut vault, Entry::Search, "文本", "R", 2_000 + 1_000).expect("搜索");
-
-        assert_ne!(searched.id, translated.id);
-        assert_eq!(searched.entry, Entry::Search);
+        // 四个入口各自成槽，两两之间不能是同一个会话。
+        for (left_index, left) in opened.iter().enumerate() {
+            for right in &opened[left_index + 1..] {
+                assert_ne!(left, right, "两个入口共用了同一个会话");
+            }
+        }
     }
 
     #[test]
