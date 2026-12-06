@@ -53,12 +53,6 @@ pub fn begin(
     vault.append(&session.id, Role::User, text, at)
 }
 
-/// 只登记一次生成的开始，不追加消息。给测试模拟「开跑后进程被杀」用；
-/// 正常的动作开始走 `begin`，那里已经包含这一步。
-pub fn begin_run(vault: &mut Vault, id: &str, run_id: &str, at: u64) -> vault::Result<()> {
-    vault.begin_run(id, run_id, at).map(|_| ())
-}
-
 /// 生成成功：先把答复作为唯一的新消息落进去，再标完成。
 /// 步骤不能反，否则「完成但没有答复」和「有答复但仍生成中」都会出现。
 pub fn complete(vault: &mut Vault, id: &str, answer: &str, at: u64) -> vault::Result<()> {
@@ -184,13 +178,13 @@ mod tests {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
         let first = begin(&mut vault, Entry::Translate, "第一段", "10", 1_000).expect("第一次");
-        begin_run(&mut vault, &first.id, "10", 1_100).expect("开跑");
+        vault.begin_run(&first.id, "10", 1_100).expect("开跑");
         complete(&mut vault, &first.id, "第一段译文", 2_000).expect("完成");
         crate::session::close(&mut vault, Entry::Translate, &first.id, 2_500).expect("记槽");
 
         let again =
             begin(&mut vault, Entry::Translate, "第二段", "11", 2_500 + 1_000).expect("复用");
-        begin_run(&mut vault, &again.id, "11", 3_600).expect("开跑");
+        vault.begin_run(&again.id, "11", 3_600).expect("开跑");
 
         assert_eq!(again.id, first.id);
         let read = vault.load(&again.id).expect("读").expect("存在");
@@ -245,7 +239,7 @@ mod tests {
         let first = begin(&mut vault, Entry::Translate, "文本", "6", 1_000).expect("开始");
         // 先记槽，再开跑：模拟「关闭后又在同一会话上发起生成，然后进程被杀」。
         crate::session::close(&mut vault, Entry::Translate, &first.id, 1_100).expect("记槽");
-        begin_run(&mut vault, &first.id, "7", 1_200).expect("开跑");
+        vault.begin_run(&first.id, "7", 1_200).expect("开跑");
         drop(vault);
 
         let mut vault = scratch.reopen();
@@ -285,7 +279,7 @@ mod tests {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
         let session = begin(&mut vault, Entry::Translate, "Hello", "3", 1_000).expect("开始");
-        begin_run(&mut vault, &session.id, "3", 1_100).expect("开跑");
+        vault.begin_run(&session.id, "3", 1_100).expect("开跑");
 
         complete(&mut vault, &session.id, "你好", 2_000).expect("完成");
 
@@ -301,7 +295,7 @@ mod tests {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
         let session = begin(&mut vault, Entry::Translate, "Hello", "4", 1_000).expect("开始");
-        begin_run(&mut vault, &session.id, "4", 1_100).expect("开跑");
+        vault.begin_run(&session.id, "4", 1_100).expect("开跑");
 
         fail(&mut vault, &session.id, "401 密钥无效", 2_000).expect("失败");
 
@@ -316,7 +310,7 @@ mod tests {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
         let session = begin(&mut vault, Entry::Translate, "Hello", "5", 1_000).expect("开始");
-        begin_run(&mut vault, &session.id, "5", 1_100).expect("开跑");
+        vault.begin_run(&session.id, "5", 1_100).expect("开跑");
 
         cancel(&mut vault, &session.id, 2_000).expect("取消");
         cancel(&mut vault, &session.id, 2_500).expect("再取消不报错");
@@ -331,7 +325,7 @@ mod tests {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
         let session = begin(&mut vault, Entry::Translate, "Hello", "7", 1_000).expect("开始");
-        begin_run(&mut vault, &session.id, "7", 1_100).expect("开跑");
+        vault.begin_run(&session.id, "7", 1_100).expect("开跑");
         complete(&mut vault, &session.id, "你好", 2_000).expect("完成");
 
         cancel(&mut vault, &session.id, 2_500).expect("取消不报错");
@@ -346,7 +340,7 @@ mod tests {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
         let session = begin(&mut vault, Entry::Translate, "Hello", "6", 1_000).expect("开始");
-        begin_run(&mut vault, &session.id, "6", 1_100).expect("开跑");
+        vault.begin_run(&session.id, "6", 1_100).expect("开跑");
 
         close(&mut vault, Entry::Translate, &session.id, 5_000).expect("关闭");
 
@@ -362,7 +356,7 @@ mod tests {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
         let session = begin(&mut vault, Entry::Translate, "Hello", "8", 1_000).expect("开始");
-        begin_run(&mut vault, &session.id, "8", 1_100).expect("开跑");
+        vault.begin_run(&session.id, "8", 1_100).expect("开跑");
         complete(&mut vault, &session.id, "你好", 2_000).expect("完成");
 
         close(&mut vault, Entry::Translate, &session.id, 5_000).expect("关闭");
