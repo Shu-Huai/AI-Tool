@@ -9,6 +9,7 @@ mod live;
 mod native_edit;
 mod process;
 mod selection;
+mod session;
 mod settings;
 mod theme;
 mod ui;
@@ -165,6 +166,17 @@ struct App {
     live: RefCell<Option<live::Live>>,
     /// 生成序号，用来丢弃上一轮迟到的增量。
     run: Cell<u64>,
+    /// 会话存储；目录打不开时为 None，只影响记录不影响翻译。
+    vault: RefCell<Option<vault::Vault>>,
+    /// 上一轮写进的是哪个会话，新一轮开始时先把它收尾。
+    binding: RefCell<Option<Binding>>,
+}
+
+/// 面板当前展示的会话：来自哪个入口、会话 id。
+#[derive(Clone)]
+struct Binding {
+    entry: vault::Entry,
+    id: String,
 }
 
 fn main() {
@@ -209,6 +221,20 @@ fn run() -> std::io::Result<()> {
             Err(error) => {
                 eprintln!("读取配置失败：{error}");
                 None
+            }
+        };
+        // 会话目录打不开不挡翻译：窗口照常，只是这轮没有记录。
+        let sessions = {
+            let path = session::root(&settings::Settings::path());
+            match vault::Vault::open(&path) {
+                Ok(store) => Some(store),
+                Err(error) => {
+                    selection::diagnostic(&format!(
+                        "会话目录不可用（{}）：{error}",
+                        path.display()
+                    ));
+                    None
+                }
             }
         };
         let (requests, worker_requests) = mpsc::sync_channel(1);
@@ -335,6 +361,8 @@ fn run() -> std::io::Result<()> {
                 settings,
                 live: RefCell::new(None),
                 run: Cell::new(0),
+                vault: RefCell::new(sessions),
+                binding: RefCell::new(None),
             });
         });
 
@@ -558,10 +586,10 @@ impl App {
         let Some(selection) = self.selected.take() else {
             return;
         };
-        let ask = match id {
-            TRANSLATE => chat::Ask::Translate,
-            SEARCH => chat::Ask::Search,
-            _ => chat::Ask::Explain,
+        let (ask, entry) = match id {
+            TRANSLATE => (chat::Ask::Translate, vault::Entry::Translate),
+            SEARCH => (chat::Ask::Search, vault::Entry::Search),
+            _ => (chat::Ask::Explain, vault::Entry::Explain),
         };
         let action = ask.verb();
         let mut rect = RECT::default();
@@ -575,14 +603,14 @@ impl App {
             x: rect.left,
             y: rect.top - 8,
         });
-        self.ask(ask, &selection.text);
+        self.ask(ask, entry, &selection.text);
     }
 
     /// 拿着划到的文本发起一次真实生成，边收边画。
     ///
     /// 面板已经先显示占位文案再启动请求，所以用户点下按钮就有反馈，
     /// 不用等第一个字出来。
-    unsafe fn ask(&self, ask: chat::Ask, text: &str) {
+    unsafe fn ask(&self, ask: chat::Ask, entry: vault::Entry, text: &str) {
         let action = ask.verb();
         // 上一轮还在跑就先叫停，避免两轮增量串在一个面板里。
         if let Some(previous) = self.live.borrow().as_ref() {
@@ -608,6 +636,7 @@ impl App {
         }
         let id = self.run.get() + 1;
         self.run.set(id);
+        self.record_session(entry, &id.to_string(), text);
         set_text(
             self.result.body,
             &live::compose("", ask.placeholder(), None),
@@ -645,10 +674,12 @@ impl App {
             live::Step::Done(text, note) => {
                 set_text(self.result.body, &live::compose(&text, "", note.as_deref()));
                 set_text(self.status, "生成完成");
+                self.mark_done(&text);
             }
             live::Step::Failed(reason) => {
                 set_text(self.result.body, &live::compose("", "", Some(&reason)));
                 set_text(self.status, "生成失败");
+                self.mark_failed(&reason);
             }
         }
         // 终态一旦落地就丢掉这次生成，下一轮才不会读到旧正文。
@@ -659,6 +690,31 @@ impl App {
             .is_some_and(live::Live::is_finished);
         if finished {
             *self.live.borrow_mut() = None;
+        }
+    }
+
+    /// 把这次动作落到会话里：上一轮先收尾，再按 180 秒窗口续用或新建。
+    /// 本轮 `run_id` 随建会话一起登记，顺序由 `session::begin` 保证。
+    /// 失败原因写进诊断文件，release 版没有 stderr 可看。
+    unsafe fn record_session(&self, entry: vault::Entry, run_id: &str, text: &str) {
+        let mut slot = self.vault.borrow_mut();
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        let at = vault::now_millis();
+        if let Some(previous) = self.binding.borrow_mut().take() {
+            if let Err(error) = session::cancel(store, &previous.id, at) {
+                selection::diagnostic(&format!("收尾上一轮会话失败（{}）：{error}", previous.id));
+            }
+        }
+        match session::begin(store, entry, text, run_id, at) {
+            Ok(session) => {
+                *self.binding.borrow_mut() = Some(Binding {
+                    entry,
+                    id: session.id,
+                });
+            }
+            Err(error) => selection::diagnostic(&format!("创建会话失败：{error}")),
         }
     }
 
@@ -689,10 +745,62 @@ impl App {
             .find(|panel| panel.window == window)
     }
 
+    /// 生成成功：答复进会话，会话保持打开，槽位等关闭时才写。
+    unsafe fn mark_done(&self, answer: &str) {
+        let Some(binding) = self.binding.borrow().clone() else {
+            return;
+        };
+        let mut slot = self.vault.borrow_mut();
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        if let Err(error) = session::complete(store, &binding.id, answer, vault::now_millis()) {
+            selection::diagnostic(&format!("写入答复失败（{}）：{error}", binding.id));
+        }
+    }
+
+    /// 生成失败：原因只记在运行状态里，不当成答复。
+    unsafe fn mark_failed(&self, reason: &str) {
+        let Some(binding) = self.binding.borrow().clone() else {
+            return;
+        };
+        let mut slot = self.vault.borrow_mut();
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        if let Err(error) = session::fail(store, &binding.id, reason, vault::now_millis()) {
+            selection::diagnostic(&format!("登记失败原因失败（{}）：{error}", binding.id));
+        }
+    }
+
+    /// 收起一个窗口。划词结果窗是会话的唯一落点，收起时先取消在跑的生成再写槽位；
+    /// 快捷聊天本轮不接会话，只隐藏。
+    unsafe fn hide(&self, window: HWND) {
+        ShowWindow(window, SW_HIDE);
+        if window != self.result.window {
+            return;
+        }
+        let Some(binding) = self.binding.borrow_mut().take() else {
+            return;
+        };
+        if let Some(live) = self.live.borrow().as_ref() {
+            live.cancel();
+        }
+        *self.live.borrow_mut() = None;
+        let mut slot = self.vault.borrow_mut();
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        // close 内部会先把仍在生成的记为 Cancelled，再写槽。
+        if let Err(error) = session::close(store, binding.entry, &binding.id, vault::now_millis()) {
+            selection::diagnostic(&format!("登记会话槽位失败（{}）：{error}", binding.id));
+        }
+    }
+
     unsafe fn escape(&self, window: HWND) -> bool {
         let root = GetAncestor(window, GA_ROOT);
         if let Some(panel) = self.panel(root) {
-            ShowWindow(panel.window, SW_HIDE);
+            self.hide(panel.window);
             true
         } else {
             false
@@ -930,10 +1038,14 @@ unsafe extern "system" fn window_proc(
             WM_ACTIVATE
                 if low == WA_INACTIVE as u16 && panel.is_some_and(|panel| !panel.pinned.get()) =>
             {
-                ShowWindow(window, SW_HIDE);
+                app.hide(window);
             }
             WM_CLOSE if panel.is_some() || window == app.bar => {
-                ShowWindow(window, SW_HIDE);
+                if window == app.bar {
+                    ShowWindow(window, SW_HIDE);
+                } else {
+                    app.hide(window);
+                }
             }
             WM_DESTROY if window == app.control => {
                 PostQuitMessage(0);
