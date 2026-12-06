@@ -7,6 +7,7 @@ mod java_worker;
 mod native_edit;
 mod process;
 mod selection;
+mod vault;
 
 use selection::{Outcome, Report, Request, Selection};
 use std::cell::{Cell, OnceCell, RefCell};
