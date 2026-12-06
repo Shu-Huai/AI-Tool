@@ -9,6 +9,7 @@ mod live;
 mod native_edit;
 mod process;
 mod selection;
+mod session;
 mod settings;
 mod theme;
 mod ui;
