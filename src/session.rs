@@ -92,7 +92,6 @@ mod tests {
 
     struct Scratch {
         path: PathBuf,
-        vault: Vault,
     }
 
     impl Scratch {
@@ -104,8 +103,9 @@ mod tests {
                 crate::vault::now_millis(),
                 unique
             ));
-            let vault = Vault::open(&path).expect("创建临时数据目录");
-            Self { path, vault }
+            // 只建目录：Vault 由 reopen 一个个开，避免夹具自己长期持着句柄。
+            let _ = Vault::open(&path).expect("创建临时数据目录");
+            Self { path }
         }
 
         fn reopen(&self) -> Vault {

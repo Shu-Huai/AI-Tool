@@ -166,6 +166,17 @@ struct App {
     live: RefCell<Option<live::Live>>,
     /// 生成序号，用来丢弃上一轮迟到的增量。
     run: Cell<u64>,
+    /// 会话存储；目录打不开时为 None，只影响记录不影响翻译。
+    vault: RefCell<Option<vault::Vault>>,
+    /// 上一轮写进的是哪个会话，新一轮开始时先把它收尾。
+    binding: RefCell<Option<Binding>>,
+}
+
+/// 面板当前展示的会话：来自哪个入口、会话 id。
+#[derive(Clone)]
+struct Binding {
+    entry: vault::Entry,
+    id: String,
 }
 
 fn main() {
@@ -210,6 +221,17 @@ fn run() -> std::io::Result<()> {
             Err(error) => {
                 eprintln!("读取配置失败：{error}");
                 None
+            }
+        };
+        // 会话目录打不开不挡翻译：窗口照常，只是这轮没有记录。
+        let sessions = {
+            let path = session::root(&settings::Settings::path());
+            match vault::Vault::open(&path) {
+                Ok(store) => Some(store),
+                Err(error) => {
+                    eprintln!("会话目录不可用（{}）：{error}", path.display());
+                    None
+                }
             }
         };
         let (requests, worker_requests) = mpsc::sync_channel(1);
@@ -336,6 +358,8 @@ fn run() -> std::io::Result<()> {
                 settings,
                 live: RefCell::new(None),
                 run: Cell::new(0),
+                vault: RefCell::new(sessions),
+                binding: RefCell::new(None),
             });
         });
 
@@ -559,10 +583,10 @@ impl App {
         let Some(selection) = self.selected.take() else {
             return;
         };
-        let ask = match id {
-            TRANSLATE => chat::Ask::Translate,
-            SEARCH => chat::Ask::Search,
-            _ => chat::Ask::Explain,
+        let (ask, entry) = match id {
+            TRANSLATE => (chat::Ask::Translate, vault::Entry::Translate),
+            SEARCH => (chat::Ask::Search, vault::Entry::Search),
+            _ => (chat::Ask::Explain, vault::Entry::Explain),
         };
         let action = ask.verb();
         let mut rect = RECT::default();
@@ -576,14 +600,14 @@ impl App {
             x: rect.left,
             y: rect.top - 8,
         });
-        self.ask(ask, &selection.text);
+        self.ask(ask, entry, &selection.text);
     }
 
     /// 拿着划到的文本发起一次真实生成，边收边画。
     ///
     /// 面板已经先显示占位文案再启动请求，所以用户点下按钮就有反馈，
     /// 不用等第一个字出来。
-    unsafe fn ask(&self, ask: chat::Ask, text: &str) {
+    unsafe fn ask(&self, ask: chat::Ask, entry: vault::Entry, text: &str) {
         let action = ask.verb();
         // 上一轮还在跑就先叫停，避免两轮增量串在一个面板里。
         if let Some(previous) = self.live.borrow().as_ref() {
@@ -609,6 +633,7 @@ impl App {
         }
         let id = self.run.get() + 1;
         self.run.set(id);
+        self.record_session(entry, &id.to_string(), text);
         set_text(
             self.result.body,
             &live::compose("", ask.placeholder(), None),
@@ -664,6 +689,33 @@ impl App {
     }
 
     /// 没开跑就失败的情况（没配置、配置读不出来），直接把原因写进面板。
+    /// 把这次动作落到会话里：上一轮先收尾，再按 180 秒窗口续用或新建。
+    /// 记录失败只打日志，不挡翻译。
+    unsafe fn record_session(&self, entry: vault::Entry, run_id: &str, text: &str) {
+        let mut slot = self.vault.borrow_mut();
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        let at = vault::now_millis();
+        if let Some(previous) = self.binding.borrow_mut().take() {
+            if let Err(error) = session::cancel(store, &previous.id, at) {
+                eprintln!("收尾上一轮会话失败（{}）：{error}", previous.id);
+            }
+        }
+        match session::begin(store, entry, text, at) {
+            Ok(session) => {
+                if let Err(error) = session::begin_run(store, &session.id, run_id, at) {
+                    eprintln!("登记生成开始失败（{}）：{error}", session.id);
+                }
+                *self.binding.borrow_mut() = Some(Binding {
+                    entry,
+                    id: session.id,
+                });
+            }
+            Err(error) => eprintln!("创建会话失败：{error}"),
+        }
+    }
+
     unsafe fn finish_error(&self, action: &str, reason: &str) {
         set_text(self.result.body, &live::compose("", "", Some(reason)));
         set_text(
