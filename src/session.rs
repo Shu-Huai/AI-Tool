@@ -48,8 +48,35 @@ pub fn begin_run(vault: &mut Vault, id: &str, run_id: &str, at: u64) -> vault::R
     vault.begin_run(id, run_id, at).map(|_| ())
 }
 
+/// 生成成功：先把答复作为唯一的新消息落进去，再标完成。
+/// 步骤不能反，否则「完成但没有答复」和「有答复但仍生成中」都会出现。
+pub fn complete(vault: &mut Vault, id: &str, answer: &str, at: u64) -> vault::Result<()> {
+    vault.append(id, Role::Assistant, answer, at)?;
+    vault.finish_run(id, RunPhase::Completed, None, at).map(|_| ())
+}
+
+/// 生成失败：原因记在 `run.reason`，不进消息列表——它不是模型的答复。
+pub fn fail(vault: &mut Vault, id: &str, reason: &str, at: u64) -> vault::Result<()> {
+    vault
+        .finish_run(id, RunPhase::Failed, Some(reason), at)
+        .map(|_| ())
+}
+
+/// 用户取消：只结束仍在生成的那次运行，已完成或已失败的原样留着。
+pub fn cancel(vault: &mut Vault, id: &str, at: u64) -> vault::Result<()> {
+    let Some(session) = vault.load(id)? else {
+        return Ok(());
+    };
+    if !session.run.is_running() {
+        return Ok(());
+    }
+    vault.finish_run(id, RunPhase::Cancelled, None, at).map(|_| ())
+}
+
 /// 小窗关闭时登记槽位，供 3 分钟内恢复。
+/// 还在生成就先取消，避免下次读到的会话停在「生成中」。
 pub fn close(vault: &mut Vault, entry: Entry, id: &str, at: u64) -> vault::Result<()> {
+    cancel(vault, id, at)?;
     vault.close_slot(entry, id, at)
 }
 
@@ -180,5 +207,96 @@ mod tests {
         assert_eq!(again.id, first.id);
         assert_eq!(again.run.phase, RunPhase::Failed);
         assert_eq!(again.run.reason.as_deref(), Some(INTERRUPTED));
+    }
+
+    #[test]
+    fn complete_appends_the_answer_and_marks_completed() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let session = begin(&mut vault, Entry::Translate, "Hello", 1_000).expect("开始");
+        begin_run(&mut vault, &session.id, "3", 1_100).expect("开跑");
+
+        complete(&mut vault, &session.id, "你好", 2_000).expect("完成");
+
+        let read = vault.load(&session.id).expect("读").expect("存在");
+        assert_eq!(read.run.phase, RunPhase::Completed);
+        assert_eq!(read.messages.len(), 2);
+        assert_eq!(read.messages[1].role, Role::Assistant);
+        assert_eq!(read.messages[1].text, "你好");
+    }
+
+    #[test]
+    fn fail_records_the_reason_without_an_assistant_message() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let session = begin(&mut vault, Entry::Translate, "Hello", 1_000).expect("开始");
+        begin_run(&mut vault, &session.id, "4", 1_100).expect("开跑");
+
+        fail(&mut vault, &session.id, "401 密钥无效", 2_000).expect("失败");
+
+        let read = vault.load(&session.id).expect("读").expect("存在");
+        assert_eq!(read.run.phase, RunPhase::Failed);
+        assert_eq!(read.run.reason.as_deref(), Some("401 密钥无效"));
+        assert_eq!(read.messages.len(), 1, "失败原因不是答复，不能进消息");
+    }
+
+    #[test]
+    fn cancel_is_idempotent_and_only_touches_a_streaming_run() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let session = begin(&mut vault, Entry::Translate, "Hello", 1_000).expect("开始");
+        begin_run(&mut vault, &session.id, "5", 1_100).expect("开跑");
+
+        cancel(&mut vault, &session.id, 2_000).expect("取消");
+        cancel(&mut vault, &session.id, 2_500).expect("再取消不报错");
+
+        let read = vault.load(&session.id).expect("读").expect("存在");
+        assert_eq!(read.run.phase, RunPhase::Cancelled);
+        assert_eq!(read.messages.len(), 1);
+    }
+
+    #[test]
+    fn cancel_leaves_a_completed_run_completed() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let session = begin(&mut vault, Entry::Translate, "Hello", 1_000).expect("开始");
+        begin_run(&mut vault, &session.id, "7", 1_100).expect("开跑");
+        complete(&mut vault, &session.id, "你好", 2_000).expect("完成");
+
+        cancel(&mut vault, &session.id, 2_500).expect("取消不报错");
+
+        let read = vault.load(&session.id).expect("读").expect("存在");
+        assert_eq!(read.run.phase, RunPhase::Completed, "已完成的不能被取消改写");
+        assert_eq!(read.messages.len(), 2, "取消不该丢答复");
+    }
+
+    #[test]
+    fn close_cancels_a_running_generation_then_writes_the_slot() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let session = begin(&mut vault, Entry::Translate, "Hello", 1_000).expect("开始");
+        begin_run(&mut vault, &session.id, "6", 1_100).expect("开跑");
+
+        close(&mut vault, Entry::Translate, &session.id, 5_000).expect("关闭");
+
+        let read = vault.load(&session.id).expect("读").expect("存在");
+        assert_eq!(read.run.phase, RunPhase::Cancelled, "关闭即取消");
+        let slot = vault.slot(Entry::Translate).expect("槽").expect("有槽");
+        assert_eq!(slot.session_id, session.id);
+        assert_eq!(slot.closed_at, 5_000);
+    }
+
+    #[test]
+    fn close_leaves_a_finished_run_alone() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let session = begin(&mut vault, Entry::Translate, "Hello", 1_000).expect("开始");
+        begin_run(&mut vault, &session.id, "8", 1_100).expect("开跑");
+        complete(&mut vault, &session.id, "你好", 2_000).expect("完成");
+
+        close(&mut vault, Entry::Translate, &session.id, 5_000).expect("关闭");
+
+        let read = vault.load(&session.id).expect("读").expect("存在");
+        assert_eq!(read.run.phase, RunPhase::Completed, "已完成不能被覆盖成取消");
     }
 }
