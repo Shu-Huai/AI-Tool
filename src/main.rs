@@ -7,6 +7,8 @@ mod java_worker;
 mod native_edit;
 mod process;
 mod selection;
+mod theme;
+mod ui;
 mod vault;
 
 use selection::{Outcome, Report, Request, Selection};
@@ -15,6 +17,8 @@ use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
+use theme::Theme;
+use ui::Painter;
 use windows_sys::core::{w, PCWSTR};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -147,6 +151,7 @@ struct App {
     selected: RefCell<Option<Selection>>,
     requests: SyncSender<Request>,
     reports: Receiver<Report>,
+    painter: Painter,
 }
 
 fn main() {
@@ -172,18 +177,19 @@ fn run() -> std::io::Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(std::ptr::null());
+        let painter = Painter::new(Theme::system())
+            .ok_or_else(|| std::io::Error::other("无法创建界面画刷，可能 GDI 资源不足"))?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             lpszClassName: CLASS,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_WINDOW + 1) as HBRUSH,
+            hbrBackground: painter.background_brush(),
             ..zeroed()
         };
         if RegisterClassW(&class) == 0 {
             return Err(std::io::Error::last_os_error());
         }
-
         let (requests, worker_requests) = mpsc::sync_channel(1);
         let (worker_reports, reports) = mpsc::channel();
         let control = create_window(
@@ -191,20 +197,32 @@ fn run() -> std::io::Result<()> {
             CLASS,
             "AI Tool 划词原型",
             WS_OVERLAPPEDWINDOW,
-            [CW_USEDEFAULT, CW_USEDEFAULT, 540, 245],
+            [CW_USEDEFAULT, CW_USEDEFAULT, 1, 1],
             null_mut(),
         )?;
+        // 窗口建出来才知道它在哪块屏、那块屏多少 DPI；
+        // 先用占位尺寸创建，再按真实 DPI 放大并居中。
+        place_process_window(control, ui::metric::CONTROL_SIZE);
         let clipboard_owner = control as usize;
         std::thread::spawn(move || {
             selection::run(worker_requests, worker_reports, clipboard_owner)
         });
+        let dpi = GetDpiForWindow(control).max(96);
+        let scale = |rect: [i32; 4]| -> [i32; 4] {
+            [
+                ui::scale(rect[0], dpi),
+                ui::scale(rect[1], dpi),
+                ui::scale(rect[2], dpi),
+                ui::scale(rect[3], dpi),
+            ]
+        };
         child(
             control,
             w!("STATIC"),
             "到其他应用拖选或双击一段测试文字。",
             0,
             0,
-            [16, 18, 470, 26],
+            scale([16, 18, 470, 26]),
         )?;
         let instructions = child(
             control,
@@ -212,31 +230,66 @@ fn run() -> std::io::Result<()> {
             "关闭此控制窗退出原型。",
             0,
             0,
-            [16, 48, 470, 26],
+            scale([16, 48, 470, 26]),
         )?;
-        let status = child(control, w!("STATIC"), "等待划词", 0, 0, [16, 83, 475, 42])?;
+        let status = create_window(
+            0,
+            w!("STATIC"),
+            "等待划词",
+            WS_CHILD | WS_VISIBLE,
+            scale([16, 83, 475, 42]),
+            control,
+        )?;
         child(
             control,
             w!("BUTTON"),
             "打开快捷小窗",
             QUICK,
             0,
-            [16, 133, 130, 32],
+            scale([16, 133, 130, 32]),
         )?;
-        child(control, w!("BUTTON"), "退出", EXIT, 0, [158, 133, 90, 32])?;
+        child(
+            control,
+            w!("BUTTON"),
+            "退出",
+            EXIT,
+            0,
+            scale([158, 133, 90, 32]),
+        )?;
 
         let bar = create_window(
             FLOAT_WINDOW_STYLE | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             CLASS,
             "划词工具条",
             WS_POPUP | WS_BORDER,
-            [0, 0, 244, 46],
+            scaled_rect([0, 0, ui::metric::BAR_SIZE.0, ui::metric::BAR_SIZE.1], dpi),
             null_mut(),
         )?;
         let buttons = [
-            child(bar, w!("BUTTON"), "翻译", TRANSLATE, 0, [6, 5, 73, 31])?,
-            child(bar, w!("BUTTON"), "搜索", SEARCH, 0, [85, 5, 73, 31])?,
-            child(bar, w!("BUTTON"), "解释", EXPLAIN, 0, [164, 5, 73, 31])?,
+            child(
+                bar,
+                w!("BUTTON"),
+                "翻译",
+                TRANSLATE,
+                0,
+                scaled_rect([6, 5, 73, 31], dpi),
+            )?,
+            child(
+                bar,
+                w!("BUTTON"),
+                "搜索",
+                SEARCH,
+                0,
+                scaled_rect([85, 5, 73, 31], dpi),
+            )?,
+            child(
+                bar,
+                w!("BUTTON"),
+                "解释",
+                EXPLAIN,
+                0,
+                scaled_rect([164, 5, 73, 31], dpi),
+            )?,
         ];
         let result = Panel::create("划词结果", "", ES_READONLY as u32)?;
         let quick = Panel::create("快捷聊天", "在此输入草稿。", 0)?;
@@ -257,8 +310,12 @@ fn run() -> std::io::Result<()> {
                 selected: RefCell::new(None),
                 requests,
                 reports,
+                painter,
             });
         });
+
+        // 状态行要在 App 装好之后才能拿到 Painter，所以放在这里而不是建控件时。
+        let _ = set_font(status, ui::metric::FONT_TITLE);
 
         let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0);
         if hook.is_null() {
@@ -427,15 +484,27 @@ impl App {
                 let lines = selection.text.lines().count();
                 let method = selection.method;
                 self.selected.replace(Some(selection));
-                position(self.bar, POINT { x, y }, (244, 44), true, true);
+                position(
+                    self.bar,
+                    POINT { x, y },
+                    (ui::metric::BAR_SIZE.0, ui::metric::BAR_SIZE.1),
+                    true,
+                    true,
+                );
                 let dpi = GetDpiForWindow(self.bar).max(96);
+                let button_width = ui::metric::BAR_SIZE.0 - ui::metric::SPACE_1 * 2;
+                let button_width = (button_width - ui::metric::SPACE_1 * 2) / 3;
                 for (index, button) in self.buttons.iter().enumerate() {
                     MoveWindow(
                         *button,
-                        scaled(6 + index as i32 * 79, dpi),
-                        scaled(5, dpi),
-                        scaled(73, dpi),
-                        scaled(31, dpi),
+                        scaled(
+                            ui::metric::SPACE_1
+                                + index as i32 * (button_width + ui::metric::SPACE_1),
+                            dpi,
+                        ),
+                        scaled(ui::metric::SPACE_1, dpi),
+                        scaled(button_width, dpi),
+                        scaled(ui::metric::MIN_TARGET, dpi),
                         1,
                     );
                 }
@@ -481,7 +550,10 @@ impl App {
                 selection.method
             ),
         );
-        set_text(self.result.window, &format!("{action} · 划词结果"));
+        set_text(
+            self.result.window,
+            &self.painter.title(&format!("{action} · 划词结果")),
+        );
         self.result.open(POINT {
             x: rect.left,
             y: rect.top - 8,
@@ -523,10 +595,31 @@ impl Panel {
             CLASS,
             title,
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
-            [0, 0, 420, 280],
+            {
+                // 窗口还没建出来，先按系统 DPI 放大；之后 open() 会再按所在显示器校正。
+                let dpi = GetDpiForSystem().max(96);
+                let (width, height) = ui::fit(ui::metric::PANEL_SIZE, dpi);
+                [0, 0, width, height]
+            },
             null_mut(),
         )?;
-        let pin_button = child(window, w!("BUTTON"), "固定", PIN, 0, [10, 8, 88, 28])?;
+        let dpi = GetDpiForWindow(window).max(96);
+        let pin_button = child(
+            window,
+            w!("BUTTON"),
+            "固定",
+            PIN,
+            0,
+            scaled_rect(
+                [
+                    ui::metric::PANEL_INSET,
+                    ui::metric::SPACE_2,
+                    ui::metric::PANEL_PIN_WIDTH,
+                    ui::metric::MIN_TARGET,
+                ],
+                dpi,
+            ),
+        )?;
         let body = create_window(
             WS_EX_CLIENTEDGE,
             w!("EDIT"),
@@ -539,16 +632,29 @@ impl Panel {
                 | ES_AUTOVSCROLL as u32
                 | ES_WANTRETURN as u32
                 | edit_style,
-            [10, 43, 390, 190],
+            scaled_rect(
+                [
+                    ui::metric::PANEL_INSET,
+                    ui::metric::PANEL_ROW,
+                    ui::metric::PANEL_SIZE.0 - ui::metric::PANEL_INSET * 3,
+                    ui::metric::PANEL_SIZE.1 - ui::metric::PANEL_ROW - ui::metric::PANEL_INSET,
+                ],
+                dpi,
+            ),
             window,
         )?;
         use_ui_font(body);
+        APP.with(|slot| {
+            if let Some(app) = slot.get() {
+                app.painter.apply_title_bar(window);
+            }
+        });
         Ok(Self {
             window,
             pin_button,
             body,
             pinned: Cell::new(false),
-            size: Cell::new((420, 280)),
+            size: Cell::new(ui::metric::PANEL_SIZE),
         })
     }
 
@@ -568,14 +674,14 @@ impl Panel {
         let mut client = RECT::default();
         GetClientRect(self.window, &mut client);
         let dpi = GetDpiForWindow(self.window).max(96);
-        let inset = scaled(10, dpi);
-        let row = scaled(43, dpi);
+        let inset = scaled(ui::metric::PANEL_INSET, dpi);
+        let row = scaled(ui::metric::PANEL_ROW, dpi);
         MoveWindow(
             self.pin_button,
             inset,
-            scaled(8, dpi),
-            scaled(88, dpi),
-            scaled(28, dpi),
+            scaled(ui::metric::SPACE_2, dpi),
+            scaled(ui::metric::PANEL_PIN_WIDTH, dpi),
+            scaled(ui::metric::MIN_TARGET, dpi),
             1,
         );
         MoveWindow(
@@ -643,6 +749,22 @@ unsafe extern "system" fn window_proc(
                 x: wparam as i32,
                 y: lparam as i32,
             }),
+            WM_ERASEBKGND => {
+                return app.painter.erase_background(window) as LRESULT;
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+                let surface = if message == WM_CTLCOLOREDIT {
+                    ui::Surface::Card
+                } else {
+                    ui::Surface::Bare
+                };
+                // WM_CTLCOLOR* 的 lparam 才是要上色的子控件；只有状态行用弱化色，
+                // 说明文字要保持正文色，否则浅紫底上的灰字对比度不够。
+                let target = lparam as HWND;
+                let muted = target == app.status;
+                let brush = app.painter.control_colors(wparam as HDC, surface, muted);
+                return brush as LRESULT;
+            }
             WM_TIMER if window == app.control => app.tick(),
             WM_HOTKEY if window == app.control && wparam == HOTKEY as usize => app.open_quick(),
             WM_MOUSEACTIVATE if window == app.bar => return MA_NOACTIVATE as LRESULT,
@@ -675,8 +797,8 @@ unsafe extern "system" fn window_proc(
                 let dpi = GetDpiForWindow(window).max(96);
                 let info = &mut *(lparam as *mut MINMAXINFO);
                 info.ptMinTrackSize = POINT {
-                    x: scaled(250, dpi),
-                    y: scaled(150, dpi),
+                    x: scaled(ui::metric::SPACE_6 * 8, dpi),
+                    y: scaled(ui::metric::SPACE_6 * 5, dpi),
                 };
             }
             WM_DPICHANGED if panel.is_some() => {
@@ -756,7 +878,46 @@ unsafe fn position(window: HWND, point: POINT, size: (i32, i32), topmost: bool, 
 }
 
 fn scaled(value: i32, dpi: u32) -> i32 {
-    (value * dpi as i32 + 48) / 96
+    ui::scale(value, dpi)
+}
+
+/// 把按 96 DPI 设计的逻辑矩形换算成当前 DPI 的物理矩形。
+fn scaled_rect(rect: [i32; 4], dpi: u32) -> [i32; 4] {
+    let [x, y, width, height] = rect;
+    [
+        scaled(x, dpi),
+        scaled(y, dpi),
+        scaled(width, dpi),
+        scaled(height, dpi),
+    ]
+}
+
+/// 把主窗按所在显示器的 DPI 放大，并摆到工作区正中。
+///
+/// `GetDpiForSystem` 返回的是登录时的系统 DPI，在多屏且缩放不一致时不可靠，
+/// 所以必须等窗口建出来、拿到它自己的 `GetDpiForWindow` 再换算。
+unsafe fn place_process_window(window: HWND, size: (i32, i32)) {
+    let dpi = GetDpiForWindow(window).max(96);
+    let (width, height) = ui::fit(size, dpi);
+    let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..zeroed()
+    };
+    let (x, y) = if GetMonitorInfoW(monitor, &mut info) == 0 {
+        (CW_USEDEFAULT, CW_USEDEFAULT)
+    } else {
+        ui::center(info.rcWork, (width, height))
+    };
+    SetWindowPos(
+        window,
+        null_mut(),
+        x,
+        y,
+        width,
+        height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
 }
 
 unsafe fn create_window(
@@ -806,13 +967,37 @@ unsafe fn child(
     Ok(window)
 }
 
+/// 把某个控件单独设成指定字号，用于需要强调的地方（状态行、标题）。
+unsafe fn set_font(window: HWND, points: i32) {
+    let dressed = APP.with(|slot| {
+        slot.get()
+            .map(|app| app.painter.dress_control(window, points))
+            .is_some()
+    });
+    if !dressed {
+        use_ui_font(window);
+    }
+}
+
+/// 控件建好后统一套主题字体。取不到画刷时退回系统默认字体，保证不至于没字。
 unsafe fn use_ui_font(window: HWND) {
-    SendMessageW(
-        window,
-        WM_SETFONT,
-        GetStockObject(DEFAULT_GUI_FONT) as usize,
-        1,
-    );
+    let painted = APP.with(|slot| {
+        slot.get()
+            .map(|app| {
+                app.painter.dress_control(window, ui::metric::FONT_BODY);
+            })
+            .is_some()
+    });
+    if !painted {
+        unsafe {
+            SendMessageW(
+                window,
+                WM_SETFONT,
+                GetStockObject(DEFAULT_GUI_FONT) as usize,
+                1,
+            );
+        }
+    }
 }
 
 unsafe fn set_text(window: HWND, text: &str) {
