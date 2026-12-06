@@ -229,7 +229,10 @@ fn run() -> std::io::Result<()> {
             match vault::Vault::open(&path) {
                 Ok(store) => Some(store),
                 Err(error) => {
-                    eprintln!("会话目录不可用（{}）：{error}", path.display());
+                    selection::diagnostic(&format!(
+                        "会话目录不可用（{}）：{error}",
+                        path.display()
+                    ));
                     None
                 }
             }
@@ -690,9 +693,9 @@ impl App {
         }
     }
 
-    /// 没开跑就失败的情况（没配置、配置读不出来），直接把原因写进面板。
     /// 把这次动作落到会话里：上一轮先收尾，再按 180 秒窗口续用或新建。
-    /// 记录失败只打日志，不挡翻译。
+    /// 本轮 `run_id` 随建会话一起登记，顺序由 `session::begin` 保证。
+    /// 失败原因写进诊断文件，release 版没有 stderr 可看。
     unsafe fn record_session(&self, entry: vault::Entry, run_id: &str, text: &str) {
         let mut slot = self.vault.borrow_mut();
         let Some(store) = slot.as_mut() else {
@@ -701,23 +704,21 @@ impl App {
         let at = vault::now_millis();
         if let Some(previous) = self.binding.borrow_mut().take() {
             if let Err(error) = session::cancel(store, &previous.id, at) {
-                eprintln!("收尾上一轮会话失败（{}）：{error}", previous.id);
+                selection::diagnostic(&format!("收尾上一轮会话失败（{}）：{error}", previous.id));
             }
         }
-        match session::begin(store, entry, text, at) {
+        match session::begin(store, entry, text, run_id, at) {
             Ok(session) => {
-                if let Err(error) = session::begin_run(store, &session.id, run_id, at) {
-                    eprintln!("登记生成开始失败（{}）：{error}", session.id);
-                }
                 *self.binding.borrow_mut() = Some(Binding {
                     entry,
                     id: session.id,
                 });
             }
-            Err(error) => eprintln!("创建会话失败：{error}"),
+            Err(error) => selection::diagnostic(&format!("创建会话失败：{error}")),
         }
     }
 
+    /// 没开跑就失败的情况（没配置、配置读不出来），直接把原因写进面板。
     unsafe fn finish_error(&self, action: &str, reason: &str) {
         set_text(self.result.body, &live::compose("", "", Some(reason)));
         set_text(
@@ -754,7 +755,7 @@ impl App {
             return;
         };
         if let Err(error) = session::complete(store, &binding.id, answer, vault::now_millis()) {
-            eprintln!("写入答复失败（{}）：{error}", binding.id);
+            selection::diagnostic(&format!("写入答复失败（{}）：{error}", binding.id));
         }
     }
 
@@ -768,7 +769,7 @@ impl App {
             return;
         };
         if let Err(error) = session::fail(store, &binding.id, reason, vault::now_millis()) {
-            eprintln!("登记失败原因失败（{}）：{error}", binding.id);
+            selection::diagnostic(&format!("登记失败原因失败（{}）：{error}", binding.id));
         }
     }
 
@@ -792,7 +793,7 @@ impl App {
         };
         // close 内部会先把仍在生成的记为 Cancelled，再写槽。
         if let Err(error) = session::close(store, binding.entry, &binding.id, vault::now_millis()) {
-            eprintln!("登记会话槽位失败（{}）：{error}", binding.id);
+            selection::diagnostic(&format!("登记会话槽位失败（{}）：{error}", binding.id));
         }
     }
 
