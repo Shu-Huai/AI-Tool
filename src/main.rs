@@ -170,6 +170,8 @@ struct App {
     run: Cell<u64>,
     /// 会话存储；目录打不开时为 None，只影响记录不影响翻译。
     vault: RefCell<Option<vault::Vault>>,
+    /// 谁在看哪条流。生成结束后按流整体撤销，迟到增量不会点亮视图。
+    audience: RefCell<audience::Audience>,
     /// 上一轮写进的是哪个会话，新一轮开始时先把它收尾。
     binding: RefCell<Option<Binding>>,
 }
@@ -365,6 +367,7 @@ fn run() -> std::io::Result<()> {
                 run: Cell::new(0),
                 vault: RefCell::new(sessions),
                 binding: RefCell::new(None),
+                audience: RefCell::new(audience::Audience::new()),
             });
         });
 
@@ -658,6 +661,8 @@ impl App {
             let _ = sender.send(event);
         });
         *self.live.borrow_mut() = Some(live::Live::start(id, ask, receiver, stop));
+        // 这条流现在由结果面板看着；完整窗口之后再追加自己的订阅。
+        self.audience.borrow_mut().watch("result", id);
         self.pump();
     }
 
@@ -666,32 +671,58 @@ impl App {
         let Some(step) = self.live.borrow_mut().as_mut().and_then(live::Live::absorb) else {
             return;
         };
+        let running = self.live.borrow().as_ref().map(|live| live.id);
         match step {
             live::Step::Repaint => {
                 let text = self.live.borrow().as_ref().map(live::Live::text);
-                if let Some(text) = text {
-                    set_text(self.result.body, &text);
+                if let (Some(text), Some(run)) = (text, running) {
+                    self.deliver(run, &text);
                 }
             }
             live::Step::Done(text, note) => {
-                set_text(self.result.body, &live::compose(&text, "", note.as_deref()));
+                if let Some(run) = running {
+                    self.deliver(run, &live::compose(&text, "", note.as_deref()));
+                }
                 set_text(self.status, "生成完成");
                 self.mark_done(&text);
             }
             live::Step::Failed(reason) => {
-                set_text(self.result.body, &live::compose("", "", Some(&reason)));
+                if let Some(run) = running {
+                    self.deliver(run, &live::compose("", "", Some(&reason)));
+                }
                 set_text(self.status, "生成失败");
                 self.mark_failed(&reason);
             }
         }
         // 终态一旦落地就丢掉这次生成，下一轮才不会读到旧正文。
+        // 先记下是哪条流结束了：收尾时还要按它去撤订阅。
         let finished = self
             .live
             .borrow()
             .as_ref()
-            .is_some_and(live::Live::is_finished);
-        if finished {
+            .filter(|live| live.is_finished())
+            .map(|live| live.id);
+        if let Some(run) = finished {
+            // 生成结束后不再有人关心这条流，迟到的增量不该点亮任何视图。
+            self.audience.borrow_mut().release_all(run);
             *self.live.borrow_mut() = None;
+        }
+    }
+
+    /// 把一段正文推给正在看这条流的所有视图。
+    ///
+    /// 视图此刻还是原生 `EDIT`，所以按名字查到控件再 `set_text`；
+    /// 换成 WebView 之后这里换成「把 HTML 丢给对应画面」，调用点不动。
+    unsafe fn deliver(&self, run: u64, text: &str) {
+        let views = self.audience.borrow().listening(run);
+        for view in views {
+            match view {
+                "result" => set_text(self.result.body, text),
+                other => {
+                    // 订阅了一个还不存在的视图说明接线漏了，写进诊断文件而不是静默。
+                    selection::diagnostic(&format!("订阅的视图没有出口（{other}）"));
+                }
+            }
         }
     }
 
@@ -785,8 +816,12 @@ impl App {
         let Some(binding) = self.binding.borrow_mut().take() else {
             return;
         };
+        let running = self.live.borrow().as_ref().map(|live| live.id);
         if let Some(live) = self.live.borrow().as_ref() {
             live.cancel();
+        }
+        if let Some(run) = running {
+            self.audience.borrow_mut().release_all(run);
         }
         *self.live.borrow_mut() = None;
         let mut slot = self.vault.borrow_mut();

@@ -34,6 +34,18 @@ impl Audience {
         }
     }
 
+    /// 这条流结束了：所有盯过它的视图都撤掉订阅。
+    ///
+    /// 生成结束后迟到的增量不该把视图重新点亮，也不该让下一次
+    /// `run` 复用同一个序号时误接到上一轮的尾巴上。
+    pub fn release_all(&mut self, run: u64) {
+        for entry in self.entries.iter_mut() {
+            if entry.1 == Some(run) {
+                entry.1 = None;
+            }
+        }
+    }
+
     /// 有哪些视图正在看这条流。按注册顺序返回，不重复。
     pub fn listening(&self, run: u64) -> Vec<ViewId> {
         self.entries
@@ -113,5 +125,17 @@ mod tests {
         audience.watch("result", 1);
         audience.watch("result", 1);
         assert_eq!(audience.listening(1), vec!["result"]);
+    }
+
+    #[test]
+    fn release_all_clears_every_view_of_that_run() {
+        let mut audience = Audience::new();
+        audience.watch("result", 4);
+        audience.watch("full", 4);
+        audience.watch("other", 5);
+        audience.release_all(4);
+        assert!(audience.listening(4).is_empty(), "同一条流的订阅应全部清掉");
+        // 别的流不受影响，否则一个面板结束会顺手掐掉另一条。
+        assert_eq!(audience.listening(5), vec!["other"]);
     }
 }
