@@ -390,6 +390,57 @@ const PANEL_SCRIPT: &str = r#"(function(){
   draft.addEventListener('keydown',function(event){
     if(event.key==='Enter'&&!event.shiftKey){ event.preventDefault(); send(); }
   });
+  // 无边框窗口没有系统边框可抓：页面铺满客户区，最外圈几个像素自己当拖拽边。
+  var EDGE=6,MIN_W=320,MIN_H=320;
+  var sizing=null;
+  function edgeAt(x,y){
+    var w=window.innerWidth,h=window.innerHeight;
+    var left=x<=EDGE,right=x>=w-EDGE,top=y<=EDGE,bottom=y>=h-EDGE;
+    if(!left&&!right&&!top&&!bottom){ return null; }
+    return {left:left,right:right,top:top,bottom:bottom};
+  }
+  function cursorFor(edge){
+    if(!edge){ return ''; }
+    if((edge.left&&edge.top)||(edge.right&&edge.bottom)){ return 'nwse-resize'; }
+    if((edge.right&&edge.top)||(edge.left&&edge.bottom)){ return 'nesw-resize'; }
+    if(edge.left||edge.right){ return 'ew-resize'; }
+    return 'ns-resize';
+  }
+  document.addEventListener('pointermove',function(event){
+    if(sizing){ return; }
+    document.body.style.cursor=cursorFor(edgeAt(event.clientX,event.clientY));
+  },true);
+  document.addEventListener('pointerdown',function(event){
+    if(event.button!==0){ return; }
+    var edge=edgeAt(event.clientX,event.clientY);
+    if(!edge){ return; }
+    event.preventDefault();
+    event.stopPropagation();
+    sizing={edge:edge,x:event.screenX,y:event.screenY,w:window.innerWidth,h:window.innerHeight};
+    document.body.style.cursor=cursorFor(edge);
+    if(document.body.setPointerCapture){ document.body.setPointerCapture(event.pointerId); }
+  },true);
+  document.addEventListener('pointermove',function(event){
+    if(!sizing){ return; }
+    var edge=sizing.edge;
+    var dx=event.screenX-sizing.x,dy=event.screenY-sizing.y;
+    var width=sizing.w,height=sizing.h;
+    if(edge.right){ width=Math.max(MIN_W,sizing.w+dx); }
+    if(edge.bottom){ height=Math.max(MIN_H,sizing.h+dy); }
+    if(edge.left){ width=Math.max(MIN_W,sizing.w-dx); }
+    if(edge.top){ height=Math.max(MIN_H,sizing.h-dy); }
+    post({kind:'resize',width:Math.round(width),height:Math.round(height),left:!!edge.left,top:!!edge.top});
+  },true);
+  document.addEventListener('pointerup',function(){
+    if(!sizing){ return; }
+    sizing=null;
+    document.body.style.cursor='';
+  },true);
+  document.addEventListener('pointercancel',function(){
+    if(!sizing){ return; }
+    sizing=null;
+    document.body.style.cursor='';
+  },true);
   var target=document.getElementById('target');
   if(target){
     target.addEventListener('change',function(){
@@ -817,6 +868,22 @@ mod tests {
         assert!(page.contains("data-action=\"save\""));
         assert!(page.contains("data-field=\"endpoint\""));
         assert!(page.contains("尚未接入"), "未实现的同步与搜索要如实标注：{page}");
+    }
+
+    #[test]
+    fn panel_page_lets_the_window_be_dragged_larger() {
+        let page = panel_page(&PanelPage {
+            kind: PanelKind::Translate,
+            source: "As you know",
+            target: "简体中文",
+            pinned: false,
+            answer: "",
+        });
+        // 无边框窗口没有系统边框，边缘拖拽要在页面里接住并回报尺寸。
+        assert!(page.contains("pointerdown"), "{page}");
+        assert!(page.contains("kind:'resize'"), "{page}");
+        assert!(page.contains("left:!!edge.left"), "{page}");
+        assert!(page.contains("nwse-resize"), "{page}");
     }
 
     #[test]

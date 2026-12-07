@@ -1176,6 +1176,14 @@ impl App {
                     }
                 }
             }
+            Some("resize") => {
+                // 页面报的是 CSS 像素，换算成物理像素再落到窗口上。
+                let width = message["width"].as_f64().unwrap_or(0.0).round() as i32;
+                let height = message["height"].as_f64().unwrap_or(0.0).round() as i32;
+                let left = message["left"].as_bool().unwrap_or(false);
+                let top = message["top"].as_bool().unwrap_or(false);
+                self.resize_panel(panel, width, height, left, top);
+            }
             Some("attach") => {
                 selection::diagnostic("小窗的附件按钮还没有接入");
             }
@@ -1256,6 +1264,33 @@ impl App {
         if let Err(error) = session::fail(store, &binding.id, reason, vault::now_millis()) {
             selection::diagnostic(&format!("登记失败原因失败（{}）：{error}", binding.id));
         }
+    }
+
+    /// 拖动边缘改刷窗口尺寸：左边/上边拖动时以右下角为锚点，窗口往左往上长。
+    unsafe fn resize_panel(&self, panel: &Panel, width: i32, height: i32, left: bool, top: bool) {
+        let pixels = GetDpiForWindow(panel.window).max(96);
+        let dpi = pixels as i32;
+        let width = scaled(width, pixels).max(scaled(320, pixels));
+        let height = scaled(height, pixels).max(scaled(320, pixels));
+        let mut rect = RECT::default();
+        if GetWindowRect(panel.window, &mut rect) == 0 {
+            return;
+        }
+        let x = if left { rect.right - width } else { rect.left };
+        let y = if top { rect.bottom - height } else { rect.top };
+        SetWindowPos(
+            panel.window,
+            null_mut(),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        // 记住逻辑尺寸，下次打开按这次调好的大小出现。
+        panel
+            .size
+            .set(((width * 96 + dpi / 2) / dpi, (height * 96 + dpi / 2) / dpi));
     }
 
     /// 收起一个窗口。两个小窗共用一个会话槽，先对上是哪个视图的会话再收尾，
