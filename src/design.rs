@@ -12,6 +12,9 @@ pub const CSS: &str = include_str!("../assets/ui.css");
 /// 小窗的初始逻辑尺寸：原型里浮窗宽 468。
 pub const PANEL_SIZE: (i32, i32) = (468, 600);
 
+/// 划词工具条的逻辑尺寸：原型浮条高 48，量出来约 296 宽。
+pub const BAR_SIZE: (i32, i32) = (296, 48);
+
 const ICONS: &[(&str, &str)] = &[
     ("plus", r#"<path d="M12 5v14M5 12h14"/>"#),
     ("find", r#"<circle cx="10.8" cy="10.8" r="5.6"/><path d="m15 15 4 4"/>"#),
@@ -403,6 +406,30 @@ const PANEL_SCRIPT: &str = r#"(function(){
   draft.focus();
 })();"#;
 
+/// 划词工具条：星标、翻译、搜索、解释、关闭。
+///
+/// 原型里它是一条浮在文档上的圆角条；这里的窗口无边框、大小正合这条，
+/// 圆角由窗口区域裁出来，页面只负责里面的内容。
+pub fn toolbar_page() -> String {
+    let inner = format!(
+        r#"<div class="selection-bar" aria-label="选区操作">{}{}{}{}<button class="icon-btn" type="button" data-action="hide" aria-label="关闭浮条" title="关闭浮条">{}</button></div>"#,
+        mark(),
+        button("翻译", "translate", Some("language"), "soft"),
+        button("搜索", "search", Some("find"), ""),
+        button("解释", "explain", Some("book"), ""),
+        icon("close"),
+    );
+    shell(&inner, TOOLBAR_SCRIPT)
+}
+
+const TOOLBAR_SCRIPT: &str = r#"(function(){
+  document.addEventListener('click',function(event){
+    var action=event.target.closest('[data-action]');
+    if(!action){ return; }
+    ipc.postMessage(JSON.stringify({kind:'bar',action:action.getAttribute('data-action')}));
+  });
+})();"#;
+
 /// 设置页的数据。模型供应商字段来自 `settings::Settings`。
 pub struct SettingsPage<'a> {
     pub endpoint: &'a str,
@@ -681,6 +708,23 @@ mod tests {
         assert!(page.contains("data-action=\"save\""));
         assert!(page.contains("data-field=\"endpoint\""));
         assert!(page.contains("尚未接入"), "未实现的同步与搜索要如实标注：{page}");
+    }
+
+    #[test]
+    fn toolbar_has_the_three_actions_and_a_close() {
+        let page = toolbar_page();
+        for action in ["translate", "search", "explain", "hide"] {
+            assert!(
+                page.contains(&format!("data-action=\"{action}\"")),
+                "工具条缺少 {action}"
+            );
+        }
+        for label in ["翻译", "搜索", "解释"] {
+            assert!(page.contains(label), "工具条缺少文案 {label}");
+        }
+        assert!(page.contains("selection-bar"), "工具条要用原型里的类名");
+        assert!(page.contains("kind:'bar'"), "工具条动作要带独立的消息类型");
+        assert!(!page.contains("id=\"titlebar\""), "工具条没有标题条");
     }
 
     #[test]

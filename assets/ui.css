@@ -173,3 +173,10 @@ h1, h2, h3, p, ul { margin: 0; }
 }
 
 .placeholder { color: var(--muted); font-size: 13px; line-height: 1.7; }
+
+/* 划词工具条：原型里是浮在文档上的圆角条，这里把它整窗铺满。 */
+.selection-bar { height: 48px; display: flex; align-items: center; gap: 3px; padding: 0 8px 0 9px; background: var(--surface); border: 1px solid #dbcee8; border-radius: 11px; }
+.selection-bar .mark { width: 22px; height: 22px; border-radius: 6px; margin-right: 5px; }
+.selection-bar .mark::before { width: 12px; height: 12px; }
+.selection-bar .btn { min-height: 36px; padding-inline: 9px; font-size: 12px; }
+.selection-bar .icon-btn { width: 30px; height: 30px; }

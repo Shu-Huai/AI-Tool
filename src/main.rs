@@ -43,6 +43,12 @@ const CLASS: PCWSTR = w!("AiToolSelectionSpike");
 const MOUSE_DOWN: u32 = WM_APP + 1;
 const MOUSE_UP: u32 = WM_APP + 2;
 const DEFERRED: u32 = WM_APP + 4;
+/// 划词工具条的动作：页面经 IPC 发来，回到消息循环再执行。
+const BAR_ACTION: u32 = WM_APP + 5;
+const BAR_TRANSLATE: usize = 1;
+const BAR_SEARCH: usize = 2;
+const BAR_EXPLAIN: usize = 3;
+const BAR_HIDE: usize = 4;
 const TRANSLATE: u16 = 101;
 const SEARCH: u16 = 102;
 const EXPLAIN: u16 = 103;
@@ -173,7 +179,10 @@ struct App {
     control: HWND,
     status: HWND,
     bar: HWND,
-    buttons: [HWND; 3],
+    /// 工具条的 WebView 只在这里持有：句柄丢给窗口后由它自己管生命周期，
+    /// 但对象一释放页面就没了，所以要留着。
+    #[allow(dead_code)]
+    bar_view: RefCell<Option<wry::WebView>>,
     result: Panel,
     quick: Panel,
     /// 完整窗口：首次打开才建，关闭只隐藏。
@@ -342,36 +351,29 @@ fn run() -> std::io::Result<()> {
             FLOAT_WINDOW_STYLE | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             CLASS,
             "划词工具条",
-            WS_POPUP | WS_BORDER,
-            scaled_rect([0, 0, ui::metric::BAR_SIZE.0, ui::metric::BAR_SIZE.1], dpi),
+            WS_POPUP,
+            scaled_rect([0, 0, design::BAR_SIZE.0, design::BAR_SIZE.1], dpi),
             null_mut(),
         )?;
-        let buttons = [
-            child(
-                bar,
-                w!("BUTTON"),
-                "翻译",
-                TRANSLATE,
-                0,
-                scaled_rect([6, 5, 73, 31], dpi),
-            )?,
-            child(
-                bar,
-                w!("BUTTON"),
-                "搜索",
-                SEARCH,
-                0,
-                scaled_rect([85, 5, 73, 31], dpi),
-            )?,
-            child(
-                bar,
-                w!("BUTTON"),
-                "解释",
-                EXPLAIN,
-                0,
-                scaled_rect([164, 5, 73, 31], dpi),
-            )?,
-        ];
+        // 无边框窗口，整块就是原型里那条浮条；圆角用窗口区域裁出来。
+        let bar_dpi = GetDpiForWindow(bar).max(96);
+        let bar_size = (
+            scaled(design::BAR_SIZE.0, bar_dpi),
+            scaled(design::BAR_SIZE.1, bar_dpi),
+        );
+        let radius = scaled(22, bar_dpi);
+        SetWindowRgn(
+            bar,
+            CreateRoundRectRgn(0, 0, bar_size.0 + 1, bar_size.1 + 1, radius, radius),
+            1,
+        );
+        let bar_view = build_view(
+            bar,
+            &design::toolbar_page(),
+            bar_size.0,
+            bar_size.1,
+            "bar",
+        );
         let result = Panel::create("result", "AI Tool", "", ES_READONLY as u32)?;
         let quick = Panel::create("quick", "快捷聊天", "", 0)?;
 
@@ -380,7 +382,7 @@ fn run() -> std::io::Result<()> {
                 control,
                 status,
                 bar,
-                buttons,
+                bar_view: RefCell::new(bar_view),
                 result,
                 quick,
                 full: full::Full::new(),
@@ -501,6 +503,21 @@ impl App {
         if let Some(result) = preferences::take_probe() {
             self.preferences.show_status(&result);
         }
+    }
+
+    /// 划词工具条发来的动作。不在网页回调里直接动窗口，回消息循环再执行。
+    fn bar_message(&self, message: &serde_json::Value) {
+        let code = match message.get("action").and_then(|action| action.as_str()) {
+            Some("translate") => BAR_TRANSLATE,
+            Some("search") => BAR_SEARCH,
+            Some("explain") => BAR_EXPLAIN,
+            Some("hide") => BAR_HIDE,
+            other => {
+                selection::diagnostic(&format!("工具条发来未知动作：{other:?}"));
+                return;
+            }
+        };
+        let _ = unsafe { PostMessageW(self.control, BAR_ACTION, code, 0) };
     }
 
     unsafe fn mouse_down(&self, point: POINT) {
@@ -629,27 +646,10 @@ impl App {
                 position(
                     self.bar,
                     POINT { x, y },
-                    (ui::metric::BAR_SIZE.0, ui::metric::BAR_SIZE.1),
+                    (design::BAR_SIZE.0, design::BAR_SIZE.1),
                     true,
                     true,
                 );
-                let dpi = GetDpiForWindow(self.bar).max(96);
-                let button_width = ui::metric::BAR_SIZE.0 - ui::metric::SPACE_1 * 2;
-                let button_width = (button_width - ui::metric::SPACE_1 * 2) / 3;
-                for (index, button) in self.buttons.iter().enumerate() {
-                    MoveWindow(
-                        *button,
-                        scaled(
-                            ui::metric::SPACE_1
-                                + index as i32 * (button_width + ui::metric::SPACE_1),
-                            dpi,
-                        ),
-                        scaled(ui::metric::SPACE_1, dpi),
-                        scaled(button_width, dpi),
-                        scaled(ui::metric::MIN_TARGET, dpi),
-                        1,
-                    );
-                }
                 format!(
                     "{method} 成功 · {count} 字符 · {lines} 行 · {} · {elapsed} ms",
                     if has_anchor {
@@ -1203,6 +1203,7 @@ unsafe fn build_view(
                         "result" | "quick" => app.panel_message(view, &message),
                         "full" => full::handle(app, &message),
                         "settings" => preferences::handle(app, &message),
+                        "bar" => app.bar_message(&message),
                         other => {
                             selection::diagnostic(&format!("页面消息来自未知视图（{other}）"));
                         }
@@ -1510,7 +1511,14 @@ unsafe extern "system" fn window_proc(
             WM_TIMER if window == app.control && wparam == 1 => app.tick(),
             WM_TIMER if window == app.control && wparam == STREAM_STEP => app.pump(),
             WM_HOTKEY if window == app.control && wparam == HOTKEY as usize => app.open_quick(),
-            WM_MOUSEACTIVATE if window == app.bar => return MA_NOACTIVATE as LRESULT,
+            BAR_ACTION if window == app.control => match wparam {
+                BAR_TRANSLATE => app.open_result(TRANSLATE),
+                BAR_SEARCH => app.open_result(SEARCH),
+                BAR_EXPLAIN => app.open_result(EXPLAIN),
+                _ => {
+                    ShowWindow(app.bar, SW_HIDE);
+                }
+            },
             WM_COMMAND if lparam != 0 => match low {
                 TRANSLATE | SEARCH | EXPLAIN => app.open_result(low),
                 PIN => {
