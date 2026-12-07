@@ -75,6 +75,14 @@ fn escape(text: &str) -> String {
 ///
 /// 颜色与圆角都从既有令牌取，避免页面里出现第二套数字。
 pub fn page(body: &str, appearance: Appearance) -> String {
+    document(&format!("<main id=\"content\">{body}</main>"), "", appearance)
+}
+
+/// 页面外壳：CSS 变量 + `<body>` 里原样放入 `inner`，再追加 `extra`。
+///
+/// 抽出来是因为快捷聊天要在正文下面再放一个输入框——外壳只有一份，
+/// 免得两套配色慢慢漂开。
+fn document(inner: &str, extra: &str, appearance: Appearance) -> String {
     let palette = appearance.palette();
     let css = format!(
         ":root{{--bg:{bg};--surface:{surface};--raised:{raised};--fg:{fg};\
@@ -124,12 +132,53 @@ pub fn page(body: &str, appearance: Appearance) -> String {
          table{{border-collapse:collapse;margin:0 0 var(--space-3)}}\
          th,td{{border:1px solid var(--border);padding:var(--space-1) var(--space-2)}}\
          ::selection{{background:var(--selection)}}\
-         </style></head><body><main id=\"content\">{body}</main></body></html>",
+         </style></head><body>{inner}{extra}</body></html>",
         scheme = match appearance {
             Appearance::Dark => "dark",
             Appearance::Light => "light",
         },
     )
+}
+
+/// 快捷聊天用的页面：上面是对话正文，下面是输入框。
+///
+/// 输入框交给 HTML 而不是原生 EDIT，是为了和完整窗口共用一套对话外观；
+/// 发送走 `ipc.postMessage`，正文仍由 `update_script` 整段替换。
+pub fn chat_page(appearance: Appearance) -> String {
+    let extra = "<style>\
+        #composer{position:fixed;left:0;right:0;bottom:0;display:flex;gap:var(--space-2);\
+        padding:var(--space-3);background:var(--surface);border-top:1px solid var(--border)}\
+        #draft{flex:1;resize:none;background:var(--bg);color:var(--fg);\
+        border:1px solid var(--border);border-radius:var(--radius);padding:var(--space-2);\
+        font-family:inherit;font-size:var(--font-body)}\
+        #send{background:var(--primary);color:var(--primary-text);border:0;\
+        border-radius:var(--radius);padding:0 var(--space-4);font-size:var(--font-body);cursor:pointer}\
+        body{padding-bottom:96px}\
+        </style><script>\
+        (function(){\
+          var draft=document.getElementById('draft');\
+          var composer=document.getElementById('composer');\
+          function submit(){\
+            var text=draft.value.trim();\
+            if(!text)return;\
+            ipc.postMessage(JSON.stringify({kind:'send',text:text}));\
+            draft.value='';\
+            draft.focus();\
+          }\
+          composer.addEventListener('submit',function(e){e.preventDefault();submit();});\
+          draft.addEventListener('keydown',function(e){\
+            if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();submit();}\
+          });\
+          draft.focus();\
+        })()</script>";
+    // 输入框和发送按钮必须真的在页面里：脚本找的是 #draft / #composer，
+    // 只有样式和脚本而没有这两个元素，页面就是一块点不动的白。
+    let inner = concat!(
+        "<main id=\"content\"><p class=\"placeholder\">问点什么，Ctrl+Enter 发送。</p></main>",
+        "<form id=\"composer\"><textarea id=\"draft\" rows=\"2\" placeholder=\"Ctrl+Enter 发送\"></textarea>",
+        "<button id=\"send\" type=\"submit\">发送</button></form>"
+    );
+    document(inner, extra, appearance)
 }
 
 /// 把已有页面的正文换成这段 HTML，并滚到底。
@@ -144,6 +193,14 @@ pub fn update_script(body: &str) -> String {
          if(m){{m.innerHTML={literal};}}\
          window.scrollTo(0,document.body.scrollHeight);}})()"
     )
+}
+
+/// 让页面里的某个控件拿到焦点。
+///
+/// 快捷聊天的输入框在 HTML 里，原生 `SetFocus` 够不着，只能让页面自己聚焦。
+pub fn focus_script(id: &str) -> String {
+    let literal = serde_json::to_string(id).unwrap_or_else(|_| "\"\"".to_owned());
+    format!("(function(){{var e=document.getElementById({literal});if(e){{e.focus();}}}})()")
 }
 
 #[cfg(test)]
@@ -165,6 +222,23 @@ mod tests {
     #[test]
     fn bold_becomes_strong() {
         assert_eq!(markdown("**hi**").trim(), "<p><strong>hi</strong></p>");
+    }
+
+    #[test]
+    fn focus_script_targets_the_draft_box() {
+        let script = focus_script("draft");
+        assert!(script.contains("getElementById(\"draft\")"), "{script}");
+        assert!(script.contains(".focus()"), "{script}");
+    }
+
+    #[test]
+    fn chat_page_has_a_draft_box_and_an_ipc_send_hook() {
+        let page = chat_page(Appearance::Dark);
+        // 容器名必须和 update_script 找的一致，否则流式正文全落空。
+        assert!(page.contains("id=\"content\""), "缺少正文容器");
+        assert!(page.contains("id=\"draft\""), "缺少输入框");
+        assert!(page.contains("ipc.postMessage"), "发送没有回传通道");
+        assert!(page.contains("ctrlKey"), "Ctrl+Enter 没接上");
     }
 
     #[test]

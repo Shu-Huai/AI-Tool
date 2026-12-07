@@ -23,6 +23,8 @@ pub enum Ask {
     Translate,
     Search,
     Explain,
+    /// 快捷聊天：用户直接输入问题，没有划词内容。
+    Chat,
 }
 
 impl Ask {
@@ -31,6 +33,7 @@ impl Ask {
             Ask::Translate => "翻译",
             Ask::Search => "搜索",
             Ask::Explain => "解释",
+            Ask::Chat => "对话",
         }
     }
 
@@ -40,6 +43,7 @@ impl Ask {
             Ask::Translate => "正在翻译…",
             Ask::Search => "正在检索…",
             Ask::Explain => "正在解释…",
+            Ask::Chat => "正在思考…",
         }
     }
 }
@@ -86,6 +90,9 @@ pub fn messages(ask: Ask, text: &str, language: &str) -> (String, String) {
         Ask::Explain => format!(
             "你是讲解助手。用{language}解释用户选中的文字：先说它是什么意思，\
              再说它在上下文里的作用。面向有一定基础的读者，不要把他已知的东西再讲一遍。"
+        ),
+        Ask::Chat => format!(
+            "你是对话助手。用户直接输入问题，你用{language}回答：先正面回答，必要的话再补依据；不确定的地方明确说不确定，不要编造。"
         ),
     };
     (system, text.trim().to_owned())
@@ -245,8 +252,19 @@ mod tests {
     }
 
     #[test]
+    fn chat_keeps_the_typed_question_as_is() {
+        let (system, user) = messages(Ask::Chat, "  什么是借用检查？  ", "简体中文");
+        assert!(system.contains("简体中文"), "回答语言要进提示词：{system}");
+        assert!(
+            !system.contains("选中"),
+            "快捷聊天没有选中内容，提示词不能按划词写：{system}"
+        );
+        assert_eq!(user, "什么是借用检查？", "用户消息应去掉首尾空白");
+    }
+
+    #[test]
     fn verbs_and_placeholders_cover_every_entry() {
-        for ask in [Ask::Translate, Ask::Search, Ask::Explain] {
+        for ask in [Ask::Translate, Ask::Search, Ask::Explain, Ask::Chat] {
             assert!(!ask.verb().is_empty());
             assert!(ask.placeholder().ends_with('…'));
         }
