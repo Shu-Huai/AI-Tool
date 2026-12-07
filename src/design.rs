@@ -347,6 +347,11 @@ pub fn panel_page(page: &PanelPage<'_>) -> String {
 }
 
 const PANEL_SCRIPT: &str = r#"(function(){
+  document.addEventListener('keydown',function(event){
+    if(event.key!=='Escape'){ return; }
+    event.preventDefault();
+    post({kind:'close'});
+  });
   var draft=document.getElementById('draft');
   var content=document.getElementById('content');
   var body=document.getElementById('float-body');
@@ -423,6 +428,11 @@ pub fn toolbar_page() -> String {
 }
 
 const TOOLBAR_SCRIPT: &str = r#"(function(){
+  document.addEventListener('keydown',function(event){
+    if(event.key!=='Escape'){ return; }
+    event.preventDefault();
+    ipc.postMessage(JSON.stringify({kind:'bar',action:'hide'}));
+  });
   document.addEventListener('click',function(event){
     var action=event.target.closest('[data-action]');
     if(!action){ return; }
@@ -605,6 +615,23 @@ const SETTINGS_SCRIPT: &str = r#"(function(){
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_and_toolbar_close_on_escape() {
+        let page = panel_page(&PanelPage {
+            kind: PanelKind::Quick,
+            source: "",
+            target: "",
+            pinned: false,
+            answer: "",
+            draft: "",
+        });
+        assert!(page.contains("event.key!=='Escape'"), "小窗要接住 Esc：{page}");
+        assert!(page.contains("post({kind:'close'})"));
+        let bar = toolbar_page();
+        assert!(bar.contains("event.key!=='Escape'"), "浮条也要接住 Esc：{bar}");
+        assert!(bar.contains("action:'hide'"));
+    }
 
     #[test]
     fn chat_page_has_every_hook_the_script_uses() {

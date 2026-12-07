@@ -49,6 +49,8 @@ const BAR_TRANSLATE: usize = 1;
 const BAR_SEARCH: usize = 2;
 const BAR_EXPLAIN: usize = 3;
 const BAR_HIDE: usize = 4;
+/// 全局 Esc：收起当前可见的小窗与浮条。
+const DISMISS: u32 = WM_APP + 6;
 const TRANSLATE: u16 = 101;
 const SEARCH: u16 = 102;
 const EXPLAIN: u16 = 103;
@@ -415,6 +417,11 @@ fn run() -> std::io::Result<()> {
         if hook.is_null() {
             return Err(std::io::Error::last_os_error());
         }
+        let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0);
+        if keyboard.is_null() {
+            let _ = UnhookWindowsHookEx(hook);
+            return Err(std::io::Error::last_os_error());
+        }
         let hint = if RegisterHotKey(control, HOTKEY, MOD_CONTROL | MOD_NOREPEAT, VK_F1 as u32) != 0
         {
             "Ctrl+F1 打开快捷小窗。关闭控制窗退出。"
@@ -461,6 +468,7 @@ fn run() -> std::io::Result<()> {
             }
             result = GetMessageW(&mut message, null_mut(), 0, 0);
         }
+        let _ = UnhookWindowsHookEx(keyboard);
         let _ = UnhookWindowsHookEx(hook);
         if result < 0 {
             Err(std::io::Error::last_os_error())
@@ -1169,6 +1177,28 @@ impl App {
             false
         }
     }
+
+    /// 有没有需要 Esc 收起的东西。
+    unsafe fn dismissable(&self) -> bool {
+        if !self.bar.is_null() && unsafe { IsWindowVisible(self.bar) } != 0 {
+            return true;
+        }
+        [self.result.window, self.quick.window]
+            .into_iter()
+            .any(|window| unsafe { IsWindowVisible(window) } != 0)
+    }
+
+    /// Esc：先收浮条，再关小窗。
+    unsafe fn dismiss(&self) {
+        if !self.bar.is_null() && unsafe { IsWindowVisible(self.bar) } != 0 {
+            unsafe { ShowWindow(self.bar, SW_HIDE) };
+        }
+        for window in [self.result.window, self.quick.window] {
+            if unsafe { IsWindowVisible(window) } != 0 {
+                unsafe { self.hide(window) };
+            }
+        }
+    }
 }
 
 /// 在已有窗口里建一个子 WebView。
@@ -1414,6 +1444,26 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     }
     CallNextHookEx(null_mut(), code, wparam, lparam)
 }
+/// Esc 全局收起：小窗是悬浮窗，焦点常在别的程序上，页面和消息循环都收不住。
+unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && wparam as u32 == WM_KEYDOWN {
+        let event = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        if event.vkCode == u32::from(VK_ESCAPE) {
+            let wanted = APP.with(|slot| {
+                slot.get().is_some_and(|app| unsafe { app.dismissable() })
+            });
+            if wanted {
+                APP.with(|slot| {
+                    if let Some(app) = slot.get() {
+                        let _ = unsafe { PostMessageW(app.control, DISMISS, 0, 0) };
+                    }
+                });
+                return 1;
+            }
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
 
 unsafe extern "system" fn window_proc(
     window: HWND,
@@ -1528,6 +1578,7 @@ unsafe extern "system" fn window_proc(
                     ShowWindow(app.bar, SW_HIDE);
                 }
             },
+            DISMISS if window == app.control => app.dismiss(),
             WM_COMMAND if lparam != 0 => match low {
                 TRANSLATE | SEARCH | EXPLAIN => app.open_result(low),
                 PIN => {
