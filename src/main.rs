@@ -11,6 +11,7 @@ mod native_edit;
 mod process;
 mod selection;
 mod session;
+mod tray;
 mod settings;
 mod theme;
 mod ui;
@@ -398,6 +399,10 @@ fn run() -> std::io::Result<()> {
             return Err(std::io::Error::last_os_error());
         }
         // 流式事件用单独的节拍搬运：30 毫秒一次，和划词轮互不影响。
+        // 托盘图标挂不上不算致命：窗口还能用，只是退出得靠任务栏。
+        if !tray::add(control) {
+            selection::diagnostic("托盘图标挂不上，关闭窗口后只能用任务管理器退出");
+        }
         if SetTimer(control, STREAM_STEP, 30, None) == 0 {
             let _ = UnhookWindowsHookEx(hook);
             return Err(std::io::Error::last_os_error());
@@ -667,6 +672,23 @@ impl App {
     }
 
     /// 把网络线程攒下的事件搬进正文。定时器每轮调一次。
+    /// 执行托盘菜单命令。退出是这里唯一的出口。
+    unsafe fn command(&self, command: tray::Command) {
+        match command {
+            tray::Command::Open => self.open_full(),
+            tray::Command::Quit => {
+                tray::remove(self.control);
+                DestroyWindow(self.control);
+            }
+        }
+    }
+
+    /// 打开完整窗口。这一步先只是把主窗口亮出来，Task 7 换成 WebView 画面。
+    unsafe fn open_full(&self) {
+        ShowWindow(self.control, SW_SHOWNORMAL);
+        SetForegroundWindow(self.control);
+    }
+
     unsafe fn pump(&self) {
         let Some(step) = self.live.borrow_mut().as_mut().and_then(live::Live::absorb) else {
             return;
@@ -1022,6 +1044,18 @@ unsafe extern "system" fn window_proc(
                 let brush = app.painter.control_colors(wparam as HDC, surface, muted);
                 return brush as LRESULT;
             }
+            WM_CLOSE if window == app.control => {
+                // 主窗口关闭只隐藏；真正退出走托盘菜单。
+                ShowWindow(window, SW_HIDE);
+            }
+            tray::MESSAGE if window == app.control => match wparam as u32 {
+                WM_RBUTTONUP | WM_LBUTTONUP => {
+                    if let Some(command) = tray::popup(app.control) {
+                        app.command(command);
+                    }
+                }
+                _ => return DefWindowProcW(window, message, wparam, lparam),
+            },
             WM_TIMER if window == app.control && wparam == 1 => app.tick(),
             WM_TIMER if window == app.control && wparam == STREAM_STEP => app.pump(),
             WM_HOTKEY if window == app.control && wparam == HOTKEY as usize => app.open_quick(),
@@ -1035,6 +1069,8 @@ unsafe extern "system" fn window_proc(
                 }
                 QUICK => app.open_quick(),
                 EXIT => {
+                    // 先撤图标再销毁窗口，否则任务栏会留一个点不动的图标。
+                    tray::remove(app.control);
                     DestroyWindow(app.control);
                 }
                 _ => return DefWindowProcW(window, message, wparam, lparam),
