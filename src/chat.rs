@@ -98,6 +98,32 @@ pub fn messages(ask: Ask, text: &str, language: &str) -> (String, String) {
     (system, text.trim().to_owned())
 }
 
+/// 把同一段对话里更早的轮次折进系统提示，让小窗能接着上次说。
+///
+/// 网关只稳定支持一条 user 消息，所以历史不进 `messages` 数组，
+/// 而是作为前言挂在 system 里：既保留上下文，也不改变原有请求形状。
+pub fn messages_with(
+    ask: Ask,
+    text: &str,
+    language: &str,
+    history: &[(bool, String)],
+) -> (String, String) {
+    let (system, user) = messages(ask, text, language);
+    if history.is_empty() {
+        return (system, user);
+    }
+    let mut said = String::new();
+    for (from_user, line) in history {
+        said.push_str(if *from_user { "用户：" } else { "助手：" });
+        said.push_str(line.trim());
+        said.push('\n');
+    }
+    let system = format!(
+        "{system}\n\n下面是这段对话里更早的内容，回答时要接着它，不要重复：\n{said}"
+    );
+    (system, user)
+}
+
 /// 一次生成的同步入口：建运行时、跑完、返回结果。
 ///
 /// 界面侧是 Win32 消息循环，调用方已经在自己开的线程里，所以这里用
@@ -106,6 +132,7 @@ pub fn once(
     settings: &Settings,
     ask: Ask,
     text: &str,
+    history: &[(bool, String)],
     on_delta: &mut dyn FnMut(&str),
     stop: &AtomicBool,
 ) -> Result<Report, String> {
@@ -118,13 +145,14 @@ pub fn once(
         .enable_all()
         .build()
         .map_err(|error| format!("建不了异步运行时：{error}"))?;
-    runtime.block_on(walk(settings, ask, text, on_delta, stop))
+    runtime.block_on(walk(settings, ask, text, history, on_delta, stop))
 }
 
 async fn walk(
     settings: &Settings,
     ask: Ask,
     text: &str,
+    history: &[(bool, String)],
     on_delta: &mut dyn FnMut(&str),
     stop: &AtomicBool,
 ) -> Result<Report, String> {
@@ -137,7 +165,7 @@ async fn walk(
         .client();
     let model = client.chat(settings.model.trim());
 
-    let (system, user) = messages(ask, text, &settings.language);
+    let (system, user) = messages_with(ask, text, &settings.language, history);
     let mut request = CompletionRequest::new(user).preamble(system);
     if let Some(params) = settings.extra_params() {
         request = request.additional_params(params);
@@ -206,6 +234,7 @@ pub fn run(
     settings: &Settings,
     ask: Ask,
     text: &str,
+    history: &[(bool, String)],
     id: u64,
     sender: &Sender<Event>,
     stop: &AtomicBool,
@@ -213,7 +242,7 @@ pub fn run(
     let mut send = |delta: &str| {
         let _ = sender.send(Event::Delta(id, delta.to_owned()));
     };
-    match once(settings, ask, text, &mut send, stop) {
+    match once(settings, ask, text, history, &mut send, stop) {
         Ok(report) => {
             let note = report
                 .truncated
@@ -271,13 +300,32 @@ mod tests {
     }
 
     #[test]
+    fn earlier_turns_ride_along_in_the_system_prompt() {
+        let (system, user) = messages_with(
+            Ask::Chat,
+            "那第二个呢？",
+            "简体中文",
+            &[
+                (true, "第一个是什么".to_owned()),
+                (false, "是 Alpha。".to_owned()),
+            ],
+        );
+        assert!(system.contains("用户：第一个是什么"), "{system}");
+        assert!(system.contains("助手：是 Alpha。"), "{system}");
+        assert!(system.contains("简体中文"), "{system}");
+        assert_eq!(user, "那第二个呢？");
+        // 没有历史时请求形状不变，避免打扰翻译这类单轮入口。
+        assert_eq!(messages_with(Ask::Chat, "x", "简体中文", &[]), messages(Ask::Chat, "x", "简体中文"));
+    }
+
+    #[test]
     fn a_missing_key_fails_before_touching_the_network() {
         let settings = Settings {
             api_key: "  ".to_owned(),
             ..Settings::default()
         };
         let stop = AtomicBool::new(false);
-        let error = once(&settings, Ask::Translate, "x", &mut |_| {}, &stop)
+        let error = once(&settings, Ask::Translate, "x", &[], &mut |_| {}, &stop)
             .expect_err("没有密钥就不该发请求");
         assert!(error.contains("api_key"), "错误要指出缺的是什么：{error}");
     }
@@ -323,6 +371,7 @@ mod tests {
             &settings,
             Ask::Translate,
             "The quick brown fox jumps over the lazy dog.",
+            &[],
             &mut |_| chunks += 1,
             &stop,
         )

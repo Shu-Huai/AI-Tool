@@ -173,6 +173,8 @@ struct Panel {
     kind: Cell<design::PanelKind>,
     /// 原文：小窗重画标题条和原文盒子时要用。
     source: RefCell<String>,
+    /// 这段对话已经说过的轮次（HTML 与纯文本各一份），重开时垫在回答上面。
+    history: RefCell<(String, String)>,
     /// 订阅表里的视图名："result" 或 "quick"。
     name: &'static str,
 }
@@ -782,15 +784,24 @@ impl App {
         let id = self.run.get() + 1;
         self.run.set(id);
         let session = self.record_session(entry, view, &id.to_string(), text, existing.as_deref());
+        let history = if view == "full" {
+            Vec::new()
+        } else {
+            self.recall(session.as_deref())
+        };
         if view == "full" {
             // 完整窗口画的是整段对话：装上新的用户消息与「正在思考…」，接着等增量。
             if let Some(session) = session {
                 full::render_session(self, &session);
             }
         } else {
-            self.view_panel(view).show(
-                &render::placeholder(ask.placeholder()),
-                &live::compose("", ask.placeholder(), None),
+            let said = design::history_block(&history);
+            let said_plain = plain_turns(&history);
+            let panel = self.view_panel(view);
+            panel.set_history(said.clone(), said_plain.clone());
+            panel.show(
+                &format!("{said}{}", render::placeholder(ask.placeholder())),
+                &format!("{said_plain}{}", live::compose("", ask.placeholder(), None)),
             );
         }
         let (sender, receiver) = mpsc::channel();
@@ -799,7 +810,7 @@ impl App {
         let ready = settings.clone();
         let question = text.to_owned();
         std::thread::spawn(move || {
-            let outcome = chat::run(&ready, ask, &question, id, &sender, &worker_stop);
+            let outcome = chat::run(&ready, ask, &question, &history, id, &sender, &worker_stop);
             let event = match outcome {
                 Ok((answer, note)) => chat::Event::Done(id, answer, note),
                 Err(reason) => chat::Event::Failed(id, reason),
@@ -904,12 +915,22 @@ impl App {
     ///
     /// 视图此刻还是原生 `EDIT`，所以按名字查到控件再 `set_text`；
     /// 换成 WebView 之后这里换成「把 HTML 丢给对应画面」，调用点不动。
+    /// 小窗画的是「历史 + 当前回答」，重开时也能看到之前说过什么。
+    unsafe fn emit(&self, view: &'static str, text: &str) {
+        let panel = self.view_panel(view);
+        let (said, said_plain) = panel.history();
+        panel.show(
+            &format!("{said}{}", render::markdown(text)),
+            &format!("{said_plain}{text}"),
+        );
+    }
+
     unsafe fn deliver(&self, run: u64, text: &str) {
         let views = self.audience.borrow().listening(run);
         for view in views {
             match view {
-                "result" => self.result.show(&render::markdown(text), text),
-                "quick" => self.quick.show(&render::markdown(text), text),
+                "result" => self.emit("result", text),
+                "quick" => self.emit("quick", text),
                 "full" => full::deliver(self, run, text),
                 other => {
                     // 订阅了一个还不存在的视图说明接线漏了，写进诊断文件而不是静默。
@@ -970,9 +991,11 @@ impl App {
         if view == "full" {
             full::notice(self, reason);
         } else {
-            self.view_panel(view).show(
-                &render::placeholder(reason),
-                &live::compose("", "", Some(reason)),
+            let panel = self.view_panel(view);
+            let (said, said_plain) = panel.history();
+            panel.show(
+                &format!("{said}{}", render::placeholder(reason)),
+                &format!("{said_plain}{}", live::compose("", "", Some(reason))),
             );
         }
         set_text(self.status, "生成失败");
@@ -981,6 +1004,22 @@ impl App {
     unsafe fn open_quick(&self) {
         let kind = design::PanelKind::Quick;
         self.quick.set_content(kind, "");
+        // 三分钟内重开就接着上次那段对话，超时 `resume` 返回空。
+        let previous = self
+            .vault
+            .borrow()
+            .as_ref()
+            .and_then(|vault| vault.resume(vault::Entry::Quick, vault::now_millis()).ok().flatten())
+            .map(|session| turns_of(&session))
+            .unwrap_or_default();
+        let said = if previous.is_empty() {
+            String::new()
+        } else {
+            let html = design::history_block(&previous);
+            self.quick
+                .set_history(html.clone(), plain_turns(&previous));
+            html
+        };
         let answer = if self
             .settings()
             .is_some_and(|settings| settings.is_configured())
@@ -989,6 +1028,7 @@ impl App {
         } else {
             render::placeholder("还没有配置密钥，点侧栏「设置」填好再发。")
         };
+        let answer = format!("{said}{answer}");
         let html = self.panel_html(&self.quick, kind, "", &answer);
         self.quick.reload(&html);
         if IsWindowVisible(self.quick.window) != 0 {
@@ -1001,6 +1041,26 @@ impl App {
             GetCursorPos(&mut point);
             self.quick.open(point);
         }
+    }
+
+    /// 按会话 id 取回已经说过的轮次；刚追加的那条用户消息不算历史。
+    fn recall(&self, id: Option<&str>) -> Vec<(bool, String)> {
+        let Some(id) = id else {
+            return Vec::new();
+        };
+        let session = self
+            .vault
+            .borrow()
+            .as_ref()
+            .and_then(|vault| vault.load(id).ok().flatten());
+        let Some(session) = session else {
+            return Vec::new();
+        };
+        let mut turns = turns_of(&session);
+        if matches!(turns.last(), Some((true, _))) {
+            turns.pop();
+        }
+        turns
     }
 
     /// 视图名到面板。名字是订阅表里的钥匙，写错会在 `deliver` 里落成诊断。
@@ -1312,6 +1372,7 @@ impl Panel {
             size: Cell::new(design::PANEL_SIZE),
             kind: Cell::new(design::PanelKind::Quick),
             source: RefCell::new(String::new()),
+            history: RefCell::new((String::new(), String::new())),
             name,
         })
     }
@@ -1425,6 +1486,39 @@ impl Panel {
         self.kind.set(kind);
         *self.source.borrow_mut() = source.to_owned();
     }
+
+    /// 记下已经说过的轮次；渲染当前回答时垫在它前面。
+    fn set_history(&self, html: String, plain: String) {
+        *self.history.borrow_mut() = (html, plain);
+    }
+
+    fn history(&self) -> (String, String) {
+        self.history.borrow().clone()
+    }
+}
+
+/// 会话里的用户/助手轮次；系统提示与通知不参与小窗的历史。
+fn turns_of(session: &vault::Session) -> Vec<(bool, String)> {
+    session
+        .messages
+        .iter()
+        .filter_map(|message| match message.role {
+            vault::Role::User => Some((true, message.text.clone())),
+            vault::Role::Assistant => Some((false, message.text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 纯文本兜底：渲染层起不来时，`EDIT` 里也看得出之前说过什么。
+fn plain_turns(turns: &[(bool, String)]) -> String {
+    let mut text = String::new();
+    for (from_user, line) in turns {
+        text.push_str(if *from_user { "用户：" } else { "助手：" });
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

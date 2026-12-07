@@ -191,6 +191,7 @@ fn test(app: &App) {
             &settings,
             crate::chat::Ask::Chat,
             "只回复两个字：可用",
+            &[],
             &mut |_| {},
             &stop,
         )

@@ -609,6 +609,29 @@ const SETTINGS_SCRIPT: &str = r#"(function(){
   };
 })();"#;
 
+/// 小窗里已经说过的轮次：用户原话与助手回答各画一段。
+///
+/// 重开小窗（三分钟内）时把它垫在当前回答上面，用户才看得出这是同一段对话；
+/// 助手正文走 Markdown，用户原话按纯文本转义，避免把划进来的字符当成标记。
+pub fn history_block(turns: &[(bool, String)]) -> String {
+    let mut html = String::new();
+    for (from_user, text) in turns {
+        if *from_user {
+            html.push_str(&format!(
+                "<div class=\"user-bubble\">{}</div>",
+                escape(text)
+            ));
+        } else {
+            html.push_str(&format!(
+                "<div class=\"assistant-row\"><div class=\"mark\">{}</div><div class=\"response\">{}</div></div>",
+                mark(),
+                crate::render::markdown(text)
+            ));
+        }
+    }
+    html
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +788,20 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn history_block_shows_both_sides_of_an_earlier_turn() {
+        let turns = vec![
+            (true, "Selection & capture".to_owned()),
+            (false, "**捕获**选中文本".to_owned()),
+        ];
+        let html = history_block(&turns);
+        assert!(html.contains("Selection &amp; capture"), "{html}");
+        assert!(html.contains("<strong>捕获</strong>"), "{html}");
+        assert!(html.contains("class=\"user-bubble\""), "{html}");
+        assert!(html.contains("class=\"assistant-row\""), "{html}");
+        assert!(history_block(&[]).is_empty());
+    }
+
     fn toolbar_has_the_three_actions_and_a_close() {
         let page = toolbar_page();
         for action in ["translate", "search", "explain", "hide"] {
