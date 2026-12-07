@@ -233,3 +233,78 @@ h1, h2, h3, p, ul { margin: 0; }
   .btn:active, .icon-btn:active, .side-row:active, .send:active,
   .side-row:hover { transform: none; }
 }
+
+/* 小窗里更早的几轮：折成一行，点开细看。 */
+.earlier {
+  margin: 0 0 12px;
+}
+
+.earlier-title {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 0 0 6px 2px;
+}
+
+.earlier-turn {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 9px;
+  margin-bottom: 6px;
+  overflow: hidden;
+}
+
+.earlier-turn summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+  transition: background .15s ease;
+}
+
+.earlier-turn summary::-webkit-details-marker {
+  display: none;
+}
+
+.earlier-turn summary::after {
+  content: "展开";
+  margin-left: auto;
+  flex: none;
+  font-size: 12px;
+  color: var(--primary);
+}
+
+.earlier-turn[open] summary::after {
+  content: "收起";
+}
+
+.earlier-turn summary:hover {
+  background: var(--primary-soft);
+}
+
+.earlier-peek {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.earlier-body {
+  border-top: 1px solid var(--line);
+  padding: 9px 10px 3px;
+}
+
+.earlier-src {
+  color: var(--muted);
+  font-size: 12px;
+  margin-bottom: 6px;
+  white-space: pre-wrap;
+}
+
+.earlier-answer {
+  font-size: 13px;
+  line-height: 1.7;
+  white-space: normal;
+}

@@ -609,6 +609,38 @@ const SETTINGS_SCRIPT: &str = r#"(function(){
   };
 })();"#;
 
+/// 面板里的更早几轮：各折成一行，点开才看原文与译文。
+///
+/// 小窗是窄条，一个提问一个回答堆成气泡很快就挤满；折成一行之后，
+/// 当前这轮才是主角，之前的翻译还是一条条能翻回去看。
+pub fn panel_history(pairs: &[(String, String)]) -> String {
+    if pairs.is_empty() {
+        return String::new();
+    }
+    let rows = pairs
+        .iter()
+        .map(|(source, answer)| {
+            format!(
+                r#"<details class="earlier-turn"><summary><span class="earlier-peek">{peek}</span></summary><div class="earlier-body"><div class="earlier-src">{source}</div><div class="earlier-answer">{answer}</div></div></details>"#,
+                peek = escape(&peek_line(source, 34)),
+                source = escape(source),
+                answer = crate::render::markdown(answer),
+            )
+        })
+        .collect::<String>();
+    format!(r#"<section class="earlier"><div class="earlier-title">更早的翻译</div>{rows}</section>"#)
+}
+
+/// 折行时显示的那半句：压掉换行与多余空白，超长就截断加省略号。
+fn peek_line(text: &str, width: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > width {
+        format!("{}…", flat.chars().take(width).collect::<String>())
+    } else {
+        flat
+    }
+}
+
 /// 小窗里已经说过的轮次：用户原话与助手回答各画一段。
 ///
 /// 重开小窗（三分钟内）时把它垫在当前回答上面，用户才看得出这是同一段对话；
@@ -788,6 +820,21 @@ mod tests {
     }
 
     #[test]
+    fn panel_history_folds_earlier_turns_into_one_line_rows() {
+        let pairs = vec![(
+            "As you know, the New York Times".to_owned(),
+            "**如你所知**，《纽约时报》".to_owned(),
+        )];
+        let html = panel_history(&pairs);
+        assert!(html.contains("class=\"earlier\""), "{html}");
+        assert!(html.contains("更早的翻译"), "{html}");
+        assert!(html.contains("earlier-peek"), "{html}");
+        assert!(html.contains("As you know"), "{html}");
+        assert!(html.contains("<strong>如你所知</strong>"), "{html}");
+        assert!(!html.contains("user-bubble"), "面板不再堆聊天气泡：{html}");
+        assert!(panel_history(&[]).is_empty());
+    }
+
     #[test]
     fn history_block_shows_both_sides_of_an_earlier_turn() {
         let turns = vec![

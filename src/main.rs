@@ -217,6 +217,8 @@ struct App {
     audience: RefCell<audience::Audience>,
     /// 上一轮写进的是哪个会话，新一轮开始时先把它收尾。
     binding: RefCell<Option<Binding>>,
+    /// 换语言重译时记下要改写的会话：这一轮的回答顶替上一版译文。
+    replacing: Cell<Option<String>>,
 }
 
 /// 面板当前展示的会话：来自哪个入口、会话 id、挂在哪个视图上。
@@ -411,6 +413,7 @@ fn run() -> std::io::Result<()> {
                 run: Cell::new(0),
                 vault: RefCell::new(sessions),
                 binding: RefCell::new(None),
+                replacing: Cell::new(None),
                 audience: RefCell::new(audience::Audience::new()),
             });
         });
@@ -755,12 +758,24 @@ impl App {
     /// 面板已经先显示占位文案再启动请求，所以用户点下按钮就有反馈，
     /// 不用等第一个字出来。
     unsafe fn ask(&self, ask: chat::Ask, entry: vault::Entry, view: &'static str, text: &str) {
-        self.start(ask, entry, view, text, None);
+        self.start(ask, entry, view, text, None, false);
     }
 
     /// 从完整窗口接着问：续在点开的那个会话上，不走入口槽位。
     unsafe fn ask_in(&self, id: &str, entry: vault::Entry, text: &str) {
-        self.start(chat::Ask::Chat, entry, "full", text, Some(id.to_owned()));
+        self.start(chat::Ask::Chat, entry, "full", text, Some(id.to_owned()), false);
+    }
+
+    /// 换目标语言后重译：不新开会话消息，结果顶替上一版译文。
+    unsafe fn retranslate(&self, view: &'static str, source: &str) {
+        self.start(
+            chat::Ask::Translate,
+            vault::Entry::Translate,
+            view,
+            source,
+            None,
+            true,
+        );
     }
 
     /// 两种发起方式的共同部分：`existing` 有值就续指定会话，没有就按入口槽位走。
@@ -771,6 +786,7 @@ impl App {
         view: &'static str,
         text: &str,
         existing: Option<String>,
+        replace: bool,
     ) {
         let action = ask.verb();
         // 上一轮还在跑就先叫停，避免两轮增量串在一个面板里。
@@ -799,8 +815,21 @@ impl App {
         }
         let id = self.run.get() + 1;
         self.run.set(id);
-        let session = self.record_session(entry, view, &id.to_string(), text, existing.as_deref());
-        let history = if view == "full" {
+        // 重译时不写新消息：这一轮只是把上一版译文换掉。
+        let session = if replace {
+            let id = self
+                .binding
+                .borrow()
+                .as_ref()
+                .filter(|binding| binding.view == view)
+                .map(|binding| binding.id.clone());
+            self.replacing.set(id.clone());
+            id
+        } else {
+            self.replacing.set(None);
+            self.record_session(entry, view, &id.to_string(), text, existing.as_deref())
+        };
+        let history = if view == "full" || replace {
             Vec::new()
         } else {
             self.recall(session.as_deref())
@@ -811,9 +840,14 @@ impl App {
                 full::render_session(self, &session);
             }
         } else {
-            let said = design::history_block(&history);
-            let said_plain = plain_turns(&history);
             let panel = self.view_panel(view);
+            // 小窗是窄条：更早的翻译折成一行行，聊天式的气泡留给快捷聊天。
+            let said = if panel.kind.get() == design::PanelKind::Quick {
+                design::history_block(&history)
+            } else {
+                design::panel_history(&pairs_of(&history))
+            };
+            let said_plain = plain_turns(&history);
             panel.set_history(said.clone(), said_plain.clone());
             panel.show(
                 &format!("{said}{}", render::placeholder(ask.placeholder())),
@@ -908,6 +942,7 @@ impl App {
                     self.deliver(run, &live::compose("", "", Some(&reason)));
                 }
                 set_text(self.status, "生成失败");
+                self.replacing.set(None);
                 self.mark_failed(&reason);
                 self.settle_full();
             }
@@ -1129,8 +1164,16 @@ impl App {
                 SendMessageW(panel.window, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
             }
             Some("target") => {
-                if let Some(language) = message["value"].as_str() {
-                    self.set_language(language);
+                let Some(language) = message["value"].as_str() else {
+                    return;
+                };
+                self.set_language(language);
+                // 换了目标语言就重译这一段：旧译文从界面上撤掉，只显示新语言。
+                if panel.kind.get() == design::PanelKind::Translate {
+                    let source = panel.source.borrow().clone();
+                    if !source.trim().is_empty() {
+                        self.retranslate(view, &source);
+                    }
                 }
             }
             Some("attach") => {
@@ -1180,11 +1223,23 @@ impl App {
         let Some(binding) = self.binding.borrow().clone() else {
             return;
         };
+        let replacing = self.replacing.take().filter(|id| *id == binding.id);
         let mut slot = self.vault.borrow_mut();
         let Some(store) = slot.as_mut() else {
             return;
         };
-        if let Err(error) = session::complete(store, &binding.id, answer, vault::now_millis()) {
+        let at = vault::now_millis();
+        let outcome = match replacing {
+            // 换目标语言重译：上一版译文直接改写，历史里不会留下同一段的两种译文。
+            Some(id) => session::replace_last_answer(store, &id, &self.run.get().to_string(), answer, at)
+                .and_then(|()| {
+                    store
+                        .finish_run(&id, vault::RunPhase::Completed, None, at)
+                        .map(|_| ())
+                }),
+            None => session::complete(store, &binding.id, answer, at),
+        };
+        if let Err(error) = outcome {
             selection::diagnostic(&format!("写入答复失败（{}）：{error}", binding.id));
         }
     }
@@ -1524,6 +1579,20 @@ fn turns_of(session: &vault::Session) -> Vec<(bool, String)> {
             _ => None,
         })
         .collect()
+}
+
+/// 把「用户/助手」轮次配成一段段问答，给面板折行显示用。
+fn pairs_of(turns: &[(bool, String)]) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut pending: Option<String> = None;
+    for (from_user, text) in turns {
+        if *from_user {
+            pending = Some(text.clone());
+        } else if let Some(source) = pending.take() {
+            pairs.push((source, text.clone()));
+        }
+    }
+    pairs
 }
 
 /// 纯文本兜底：渲染层起不来时，`EDIT` 里也看得出之前说过什么。

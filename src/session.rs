@@ -59,6 +59,42 @@ pub fn begin(
 /// 而这里续的是用户从历史里点开的那一个，不能被槽位或时间窗改写。
 /// 顺序与 `begin` 相同：先定本轮 `run_id`，再追加用户消息。
 /// 找不到这个会话时返回 `Ok(None)`，交给调用方提示。
+/// 换目标语言后重译：把最后一条助手消息改写成本次回答。
+///
+/// 同一条会话里只保留一条译文，历史面板不会出现同一段原文的两种译文。
+pub fn replace_last_answer(
+    vault: &mut Vault,
+    id: &str,
+    run_id: &str,
+    text: &str,
+    at: u64,
+) -> vault::Result<()> {
+    let Some(mut session) = vault.load(id)? else {
+        return Ok(());
+    };
+    match session
+        .messages
+        .iter_mut()
+        .rev()
+        .find(|message| message.role == Role::Assistant)
+    {
+        Some(last) => {
+            last.text = text.to_owned();
+            last.at = at;
+            last.run_id = Some(run_id.to_owned());
+        }
+        None => {
+            session.messages.push(vault::Message {
+                role: Role::Assistant,
+                text: text.to_owned(),
+                at,
+                run_id: Some(run_id.to_owned()),
+            });
+        }
+    }
+    vault.save(&mut session, at)
+}
+
 pub fn continue_with(
     vault: &mut Vault,
     id: &str,
@@ -146,6 +182,39 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn replace_last_answer_keeps_one_reply_per_question() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let at = crate::vault::now_millis();
+        let session = begin(&mut vault, Entry::Translate, "As you know", "1", at).expect("开一轮");
+        complete(&mut vault, &session.id, "如你所知", at + 10).expect("完成");
+        // 换目标语言重译：同一个提问只留一条答复。
+        replace_last_answer(&mut vault, &session.id, "2", "ご存知のとおり", at + 20)
+            .expect("重译回写");
+        let reloaded = vault.load(&session.id).expect("读回").expect("会话还在");
+        let replies = reloaded
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .collect::<Vec<_>>();
+        assert_eq!(replies.len(), 1, "只该留一条译文");
+        assert_eq!(replies[0].text, "ご存知のとおり");
+        assert_eq!(replies[0].run_id.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn replace_last_answer_starts_a_reply_when_there_is_none() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let at = crate::vault::now_millis();
+        let session = begin(&mut vault, Entry::Translate, "As you know", "1", at).expect("开一轮");
+        // 上一轮失败没有答复，重译得起一条新的。
+        replace_last_answer(&mut vault, &session.id, "2", "如你所知", at + 20).expect("补一条");
+        let reloaded = vault.load(&session.id).expect("读回").expect("会话还在");
+        assert_eq!(reloaded.messages.iter().filter(|m| m.role == Role::Assistant).count(), 1);
     }
 
     #[test]
