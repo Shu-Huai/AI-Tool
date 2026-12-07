@@ -71,6 +71,9 @@ thread_local! {
     /// 网页回调里不能直接建窗口：WebView2 在自己的回调里重入会拿到空白页。
     /// 这里记下要做的事，PostMessage 回消息循环里再做。
     static PENDING: std::cell::RefCell<Option<Deferred>> = const { std::cell::RefCell::new(None) };
+    /// 最近一次鼠标事件的系统时间（`MSLLHOOKSTRUCT.time`）。
+    /// `GetMessageTime` 在投递出来的消息里拿不到点击时刻，双击/三击的间隔就判不准。
+    static EVENT_TIME: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// 需要在消息循环里执行的界面动作。
@@ -559,7 +562,7 @@ impl App {
             MousePress {
                 point,
                 target,
-                time: GetMessageTime() as u32,
+                time: EVENT_TIME.with(std::cell::Cell::get),
             },
             window,
         )));
@@ -590,6 +593,15 @@ impl App {
             (GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi).max(1) as u32) / 2,
         );
         let stayed_on_control = press.target == end_target;
+        selection::diagnostic(&format!(
+            "手势 | drag={} previous={} stayed={} 间隔={}ms 位移=({},{})",
+            is_drag(press.point, point),
+            previous.is_some(),
+            stayed_on_control,
+            press.time.wrapping_sub(previous.map_or(press.time, |first| first.time)),
+            point.x - press.point.x,
+            point.y - press.point.y
+        ));
         if !selects_text(
             press,
             point,
@@ -601,6 +613,9 @@ impl App {
             }
             return;
         }
+        // 双击取词之后马上三击取段：把这次按下也留作「上一次点击」，
+        // 第三次才会被认成同一串连击，而不是从头开始。
+        self.previous_click.set(Some(press));
         set_text(self.status, "已检测到选区手势，正在读取…");
         self.pending.set(Some(Probe {
             request: Request {
@@ -677,6 +692,7 @@ impl App {
             Outcome::Protected => "已跳过密码控件".to_owned(),
             Outcome::Unavailable => "UI Automation 不可用".to_owned(),
         };
+        selection::diagnostic(&format!("读取 | {status}"));
         set_text(self.status, &format!("{status} · {}", report.window_class));
     }
 
@@ -1523,7 +1539,9 @@ fn plain_turns(turns: &[(bool, String)]) -> String {
 
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && matches!(wparam as u32, WM_LBUTTONDOWN | WM_LBUTTONUP) {
-        let point = (*(lparam as *const MSLLHOOKSTRUCT)).pt;
+        let event = *(lparam as *const MSLLHOOKSTRUCT);
+        let point = event.pt;
+        EVENT_TIME.with(|time| time.set(event.time));
         let message = if wparam as u32 == WM_LBUTTONDOWN {
             MOUSE_DOWN
         } else {
