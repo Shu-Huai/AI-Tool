@@ -13,6 +13,7 @@ mod session;
 mod settings;
 mod theme;
 mod ui;
+mod render;
 mod vault;
 
 use selection::{Outcome, Report, Request, Selection};
