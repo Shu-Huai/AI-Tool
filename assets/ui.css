@@ -123,11 +123,19 @@ h1, h2, h3, p, ul { margin: 0; }
 .files button .ico { width: 13px; height: 13px; }
 
 /* 小窗：浮窗整页铺满，标题条由页面自绘。 */
-.panel-page { display: flex; flex-direction: column; height: 100vh; background: var(--surface); }
+.panel-page {
+  display: flex; flex-direction: column; height: 100vh; background: var(--surface);
+  /* 原型的小窗是浮在桌面上的卡片：一圈浅紫描边 + 大圆角 + 柔和投影。
+     Windows 上圆角和投影由 DWM 负责（见 ui::float_window），这里的描边和
+     圆角保证即使 DWM 不生效也能看出卡片边界。 */
+  border: 1px solid #d9c9e7; border-radius: 13px; overflow: hidden;
+  box-shadow: 0 18px 40px rgba(66, 38, 92, .22);
+}
 .panel-page .titlebar { -webkit-app-region: drag; cursor: default; user-select: none; height: 45px; }
 .panel-page .titlebar button { -webkit-app-region: no-drag; }
 .float-body { padding: 13px 15px 12px; flex: 1; overflow-y: auto; min-height: 0; }
 .float-body .composer { margin-top: 12px; }
+.panel-page > .composer { margin: 0 15px 12px; flex: none; }
 .source-box { font-size: 12px; line-height: 1.6; padding: 9px 11px; margin-bottom: 12px; background: #f7f2fb; border-radius: 8px; color: #534264; overflow-wrap: anywhere; }
 .source-box summary { cursor: pointer; color: #513477; font-weight: 650; margin-bottom: 3px; }
 .source-box summary::marker { color: var(--primary); }

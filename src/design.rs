@@ -318,14 +318,14 @@ pub fn panel_page(page: &PanelPage<'_>) -> String {
   <div class="float-body" id="float-body">
     {body}{languages}
     <div class="response" id="content">{answer}</div>
-    <form class="composer" id="composer">
-      <textarea id="draft" rows="2" placeholder="{draft}" aria-label="追问"></textarea>
-      <div class="compose-actions"><div>
-        <button class="icon-btn" type="button" title="添加附件" aria-label="添加附件" data-action="attach">{clip}</button>
-        <button class="btn subtle" type="button" data-action="search-toggle" aria-pressed="false">{globe}<span>搜索</span></button>
-      </div><button class="btn solid send" type="submit" aria-label="发送" title="发送">{up}</button></div>
-    </form>
   </div>
+  <form class="composer" id="composer">
+    <textarea id="draft" rows="2" placeholder="{draft}" aria-label="追问"></textarea>
+    <div class="compose-actions"><div>
+      <button class="icon-btn" type="button" title="添加附件" aria-label="添加附件" data-action="attach">{clip}</button>
+      <button class="btn subtle" type="button" data-action="search-toggle" aria-pressed="false">{globe}<span>搜索</span></button>
+    </div><button class="btn solid send" type="submit" aria-label="发送" title="发送">{up}</button></div>
+  </form>
   <footer class="float-footer"><span class="sub" id="pin-state">{footer_state}</span>
     <button class="btn soft" type="button" data-action="continue">{open}<span>在完整窗口继续</span></button></footer>
 </article>"#,

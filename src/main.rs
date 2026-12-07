@@ -361,12 +361,15 @@ fn run() -> std::io::Result<()> {
             scaled(design::BAR_SIZE.0, bar_dpi),
             scaled(design::BAR_SIZE.1, bar_dpi),
         );
-        let radius = scaled(22, bar_dpi);
-        SetWindowRgn(
-            bar,
-            CreateRoundRectRgn(0, 0, bar_size.0 + 1, bar_size.1 + 1, radius, radius),
-            1,
-        );
+        // 优先让 DWM 画圆角和阴影；老系统上它不生效，再退回自己裁区域。
+        if !ui::float_window(bar) {
+            let radius = scaled(22, bar_dpi);
+            SetWindowRgn(
+                bar,
+                CreateRoundRectRgn(0, 0, bar_size.0 + 1, bar_size.1 + 1, radius, radius),
+                1,
+            );
+        }
         let bar_view = build_view(
             bar,
             &design::toolbar_page(),
@@ -1265,6 +1268,12 @@ impl Panel {
         use_ui_font(body);
         // 正文一开始就藏起来：渲染层能起就它铺满，起不来再把 EDIT 露出来。
         ShowWindow(body, SW_HIDE);
+        // 建窗时 APP 还没装好，圆角/阴影直接交给 DWM；它不生效时记一笔，
+        // 页面里还有描边和圆角兜底，至少不是一块糊在桌面上的白板。
+        if !ui::float_window(window) {
+            selection::diagnostic("DWM 不接受窗口圆角，小窗退回直角");
+            ui::round_window(window);
+        }
         App::with(|app| app.painter.apply_title_bar(window));
         Ok(Self {
             window,
