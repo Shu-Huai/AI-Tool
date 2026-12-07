@@ -188,3 +188,48 @@ h1, h2, h3, p, ul { margin: 0; }
 .selection-bar .mark::before { width: 12px; height: 12px; }
 .selection-bar .btn { min-height: 36px; padding-inline: 9px; font-size: 12px; }
 .selection-bar .icon-btn { width: 30px; height: 30px; }
+
+/* 交互状态：原型是静态稿，这里补上悬浮、按下与焦点的真实手感。 */
+.btn, .icon-btn, .side-row, .find, .chip, .source-box summary, .send,
+.user-bubble, .assistant-row, .response, .settings-section, .field, .notice {
+  transition: background-color .16s ease, color .16s ease, border-color .16s ease,
+              box-shadow .16s ease, transform .12s ease;
+}
+
+.btn:active, .icon-btn:active, .side-row:active, .send:active { transform: scale(.96); }
+
+.btn:focus-visible, .icon-btn:focus-visible, .side-row:focus-visible,
+.find:focus-within, .source-box summary:focus-visible, .send:focus-visible {
+  outline: 2px solid var(--primary); outline-offset: 1px;
+}
+
+.line-btn:hover { background: #f7f3fd; border-color: #c9b6e6; }
+.soft:hover { background: #e7d9ff; }
+.subtle { color: var(--muted); }
+.subtle:hover { background: #f3eefb; color: var(--primary-strong); }
+.subtle[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-strong); }
+
+.composer { transition: border-color .16s ease, box-shadow .16s ease; }
+.composer:focus-within { border-color: #c3a8ea; box-shadow: 0 0 0 3px rgba(109,54,212,.12); }
+
+.send:hover { background: var(--primary-strong); box-shadow: 0 5px 14px rgba(109,54,212,.30); }
+.send:active { box-shadow: 0 2px 6px rgba(109,54,212,.24); }
+
+.side-row:hover { transform: translateX(1px); }
+
+.source-box summary:hover { color: var(--primary-strong); }
+
+/* 划词工具条：平时素面，悬浮才亮。 */
+.selection-bar .btn { background: transparent; color: var(--ink); }
+.selection-bar .btn:hover { background: var(--primary-soft); color: var(--primary-strong); }
+.selection-bar .btn:active { background: #e2d2ff; }
+.selection-bar .icon-btn:hover { background: #fbebf3; color: var(--pink); }
+.selection-bar .icon-btn:active { background: #f6dce8; }
+
+@media (prefers-reduced-motion: reduce) {
+  .btn, .icon-btn, .side-row, .find, .chip, .source-box summary, .send,
+  .user-bubble, .assistant-row, .response, .settings-section, .field, .notice,
+  .composer { transition: none; }
+  .btn:active, .icon-btn:active, .side-row:active, .send:active,
+  .side-row:hover { transform: none; }
+}

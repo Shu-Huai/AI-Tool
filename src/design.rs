@@ -419,7 +419,7 @@ pub fn toolbar_page() -> String {
     let inner = format!(
         r#"<div class="selection-bar" aria-label="选区操作">{}{}{}{}<button class="icon-btn" type="button" data-action="hide" aria-label="关闭浮条" title="关闭浮条">{}</button></div>"#,
         mark(),
-        button("翻译", "translate", Some("language"), "soft"),
+        button("翻译", "translate", Some("language"), ""),
         button("搜索", "search", Some("find"), ""),
         button("解释", "explain", Some("book"), ""),
         icon("close"),
@@ -752,6 +752,15 @@ mod tests {
         assert!(page.contains("selection-bar"), "工具条要用原型里的类名");
         assert!(page.contains("kind:'bar'"), "工具条动作要带独立的消息类型");
         assert!(!page.contains("id=\"titlebar\""), "工具条没有标题条");
+    }
+
+    #[test]
+    fn translate_button_is_plain_until_hovered() {
+        let page = toolbar_page();
+        assert!(
+            page.contains(r#"class="btn " type="button" data-action="translate""#),
+            "翻译按钮不该默认带 soft 底色，只在悬浮时才亮"
+        );
     }
 
     #[test]
