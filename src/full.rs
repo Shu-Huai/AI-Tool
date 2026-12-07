@@ -1,22 +1,23 @@
 //! 完整窗口：左边历史会话，右边当前对话。
 //!
-//! 窗口与 WebView 的接线在这里；页面的 HTML 由纯函数拼出来，排序、相对时间、
-//! 转义这些能在普通单测里钉住，不依赖真实窗口。
+//! 窗口与 WebView 的接线在这里；页面的 HTML 由纯函数拼出来，
+//! 排序、分组、转义这些能在普通单测里钉住，不依赖真实窗口。
 //!
 //! 与两个小窗的差别：完整窗口是正常激活的普通窗口，关闭只隐藏；
 //! 从历史点开一个会话只建立订阅，不重新发起生成；继续输入续在同一个会话上。
 
 use super::{build_view, create_window, place_process_window, App, CLASS};
-use crate::render::{self, Appearance};
+use crate::design::{self, ChatPage};
 use crate::selection;
 use crate::vault::{self, Entry, Role, RunPhase, Session, SessionSummary};
 use std::cell::{Cell, RefCell};
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-/// 完整窗口比小窗大：左右分栏，尺寸不跟小窗令牌走。
-const SIZE: (i32, i32) = (960, 640);
+/// 完整窗口的初始逻辑尺寸：原型里窗口宽 1120，左栏 242。
+const SIZE: (i32, i32) = (1120, 760);
 
 /// 完整窗口本体：一个窗口 + 一层 WebView。没有原生 `EDIT` 兜底——
 /// 这里的画面（历史列表 + 分栏）没有纯文本等价物，起不来就直接报错。
@@ -66,11 +67,19 @@ pub fn open(app: &App) -> bool {
     let current = app.full.current.borrow().clone();
     match current {
         Some(id) => render_session(app, id.as_str()),
-        None => app
-            .full
-            .run_script(&transcript_script("<p class=\"placeholder\">从左边的历史里选一个会话。</p>")),
+        None => show(
+            app,
+            "新建会话",
+            &design::welcome(),
+        ),
     }
     true
+}
+
+/// 打开设置页（由左侧「设置」或托盘菜单触发）。
+pub fn open_settings(app: &App) {
+    // 从网页点击进来时还在 WebView2 的回调里，建窗口要挪回消息循环。
+    unsafe { app.defer_settings() };
 }
 
 /// 把左侧历史列表按最近更新重画一遍。
@@ -82,11 +91,17 @@ pub fn render_history(app: &App) {
 
 /// 打开一个历史会话：渲染全部消息；还在生成就只订阅，不重新发起。
 pub fn render_session(app: &App, id: &str) {
-    let loaded = app.vault.borrow().as_ref().and_then(|store| store.load(id).ok().flatten());
+    let loaded = app
+        .vault
+        .borrow()
+        .as_ref()
+        .and_then(|store| store.load(id).ok().flatten());
     let Some(session) = loaded else {
-        app.full.run_script(&transcript_script(
-            "<p class=\"placeholder\">这个会话已经不在磁盘上了，刷新一下列表再看。</p>",
-        ));
+        show(
+            app,
+            "会话不见了",
+            r#"<p class="notice">这个会话已经不在磁盘上了，刷新一下列表再看。</p>"#,
+        );
         selection::diagnostic(&format!("完整窗口要打开的会话不存在（{id}）"));
         return;
     };
@@ -97,11 +112,21 @@ pub fn render_session(app: &App, id: &str) {
         }
     }
     *app.full.current.borrow_mut() = Some(session.id.clone());
-    let html = transcript_html(&session, None, vault::now_millis());
+    let title = session_title(&session);
+    let html = transcript_html(&session, None);
     *app.full.session.borrow_mut() = Some(session);
-    app.full.run_script(&transcript_script(&html));
+    show(app, &title, &html);
     // 左侧高亮要跟着换，不然点开的和亮着的不是一个。
     render_history(app);
+}
+
+/// 清空右栏，回到「新建会话」。
+pub fn new_session(app: &App) {
+    app.full.current.replace(None);
+    app.full.session.replace(None);
+    show(app, "新建会话", &design::welcome());
+    render_history(app);
+    app.full.run_script("document.getElementById('draft').focus();");
 }
 
 /// 流式增量到了：把当前会话连同这段还在长的正文一起重画。
@@ -113,11 +138,11 @@ pub fn deliver(app: &App, run: u64, text: &str) {
     if session.run.run_id != run.to_string() {
         return;
     }
-    let html = transcript_html(&session, Some(text), vault::now_millis());
+    let html = transcript_html(&session, Some(text));
     full.run_script(&transcript_script(&html));
 }
 
-/// 页面发来的消息：`{"kind":"open","id":"…"}` 或 `{"kind":"send","text":"…"}`。
+/// 页面发来的消息：打开会话、发消息、新建、设置等。
 pub fn handle(app: &App, message: &serde_json::Value) {
     match message["kind"].as_str() {
         Some("open") => {
@@ -133,6 +158,20 @@ pub fn handle(app: &App, message: &serde_json::Value) {
                 }
             }
         }
+        Some("new") => new_session(app),
+        Some("settings") => open_settings(app),
+        Some("attach") => notice(app, "附件功能还没接入：现在只能把问题打在输入框里。"),
+        Some("search-toggle") => {
+            let on = message["on"].as_bool().unwrap_or(false);
+            if on {
+                notice(app, "搜索开关已记下，但这一轮还没有接入联网检索。");
+            }
+        }
+        Some("diagnostic") => {
+            if let Some(text) = message["text"].as_str() {
+                selection::diagnostic(&format!("完整窗口：{text}"));
+            }
+        }
         other => selection::diagnostic(&format!(
             "完整窗口发来一条看不懂的消息，已忽略（{other:?}）"
         )),
@@ -142,7 +181,8 @@ pub fn handle(app: &App, message: &serde_json::Value) {
 /// 在当前打开的会话上接着问：续同一个会话，不走入口槽位。
 pub fn send(app: &App, text: &str) {
     let Some(id) = app.full.current.borrow().clone() else {
-        notice(app, "先从左边的历史里点开一个会话，再接着问。");
+        // 新建会话里直接问：按快捷聊天入口建一条，和从托盘开小窗等价。
+        unsafe { app.ask(crate::chat::Ask::Chat, Entry::Quick, "full", text) };
         return;
     };
     let entry = app
@@ -203,11 +243,20 @@ unsafe fn create(app: &App) -> bool {
     };
     // 窗口建出来才知道它在哪块屏；先按逻辑尺寸放大再居中。
     place_process_window(window, SIZE);
+    // 标题栏也按界面的浅色处理，否则深色标题挂在浅色页面上很跳。
+    app.painter.apply_title_bar(window);
     let mut client = RECT::default();
     GetClientRect(window, &mut client);
     let history = history_html(&sessions(app), None, vault::now_millis());
-    let transcript = "<p class=\"placeholder\">从左边的历史里选一个会话。</p>";
-    let html = page(&history, transcript, app.appearance());
+    let model = app.model_name();
+    let hint = app.compose_hint();
+    let html = page(&ChatPage {
+        model: &model,
+        history: &history,
+        title: "新建会话",
+        conversation: &design::welcome(),
+        hint: &hint,
+    });
     match build_view(window, &html, client.right, client.bottom, "full") {
         Some(view) => {
             *app.full.view.borrow_mut() = Some(view);
@@ -241,199 +290,156 @@ fn sessions(app: &App) -> Vec<SessionSummary> {
         .unwrap_or_default()
 }
 
-fn entry_label(entry: Entry) -> &'static str {
+fn entry_icon(entry: Entry) -> &'static str {
     match entry {
-        Entry::Translate => "翻译",
-        Entry::Search => "搜索",
-        Entry::Explain => "解释",
-        Entry::Quick => "快捷",
+        Entry::Translate => "language",
+        Entry::Search => "find",
+        Entry::Explain => "book",
+        Entry::Quick => "chat",
     }
 }
 
-/// 相对时间只给列表用：秒级新鲜度没有意义，分钟起步。
-pub fn relative_time(now: u64, at: u64) -> String {
-    if at == 0 {
-        return String::new();
+/// 本地日历日（1970 起的天数），用来把历史分成「今天」和「更早」。
+///
+/// 直接按毫秒除以一天是 UTC 的日界，在东八区会把凌晨的会话算到前一天。
+fn local_day(millis: u64) -> i64 {
+    // Unix 毫秒 → FILETIME（1601 起的 100 纳秒）。
+    let ticks = millis.saturating_add(11_644_473_600_000).saturating_mul(10_000);
+    let utc = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut system = SYSTEMTIME::default();
+    let mut date = SYSTEMTIME::default();
+    unsafe {
+        // SystemTimeToTzSpecificLocalTime 传空时区就按本机当前时区算。
+        if FileTimeToSystemTime(&utc, &mut system) == 0
+            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &system, &mut date) == 0
+        {
+            // 转不出来就退回 UTC 日界，分组的精度不如上面，但不至于整栏空掉。
+            return (millis / 86_400_000) as i64;
+        }
     }
-    let delta = now.saturating_sub(at);
-    if delta < 60_000 {
-        "刚刚".to_owned()
-    } else if delta < 3_600_000 {
-        format!("{} 分钟前", delta / 60_000)
-    } else if delta < 86_400_000 {
-        format!("{} 小时前", delta / 3_600_000)
+    let (year, month, day) = (
+        i64::from(date.wYear),
+        i64::from(date.wMonth),
+        i64::from(date.wDay),
+    );
+    // 公历日 → 1970 起的连续天数（Howard Hinnant 的 days_from_civil）。
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn session_title(session: &Session) -> String {
+    if session.title.trim().is_empty() {
+        "未命名会话".to_owned()
     } else {
-        format!("{} 天前", delta / 86_400_000)
+        session.title.trim().to_owned()
     }
 }
 
-/// 左侧历史列表：最近更新在前，空标题与富文本都要能安全显示。
+/// 左侧历史列表：最近更新在前，分成「今天 / 更早」两组。
 pub fn history_html(sessions: &[SessionSummary], current: Option<&str>, now: u64) -> String {
     if sessions.is_empty() {
-        return "<p class=\"placeholder\">还没有会话。在任何小窗里发一次生成就会出现在这里。</p>"
+        return "<p class=\"side-empty\">还没有会话。发一次翻译、搜索、解释或聊天，就会出现在这里。</p>"
             .to_owned();
     }
     let mut ordered: Vec<&SessionSummary> = sessions.iter().collect();
     ordered.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-    let mut out = String::new();
+    let today = local_day(now);
+    let mut recent = String::new();
+    let mut earlier = String::new();
     for session in ordered {
         let title = if session.title.trim().is_empty() {
             "未命名"
         } else {
             session.title.trim()
         };
-        let active = if current == Some(session.id.as_str()) {
-            " class=\"active\""
+        let row = format!(
+            "<button class=\"side-row\" type=\"button\" data-history=\"{id}\" aria-current=\"{active}\">{icon}<span>{title}</span></button>",
+            id = crate::render::escape(&session.id),
+            active = if current == Some(session.id.as_str()) { "true" } else { "false" },
+            icon = design::icon(entry_icon(session.entry)),
+            title = crate::render::escape(title),
+        );
+        if local_day(session.updated_at) == today {
+            recent.push_str(&row);
         } else {
-            ""
-        };
-        out.push_str(&format!(
-            "<li data-id=\"{id}\"{active}><span class=\"title\">{title}</span>\
-             <span class=\"meta\">{entry} · {time}</span></li>",
-            id = render::escape(&session.id),
-            title = render::escape(title),
-            entry = entry_label(session.entry),
-            time = relative_time(now, session.updated_at),
-        ));
+            earlier.push_str(&row);
+        }
+    }
+    let mut out = String::new();
+    if !recent.is_empty() {
+        out.push_str("<p class=\"history-group\">今天</p>");
+        out.push_str(&recent);
+    }
+    if !earlier.is_empty() {
+        out.push_str("<p class=\"history-group\">更早</p>");
+        out.push_str(&earlier);
     }
     out
 }
 
-/// 右侧对话：标题 + 逐条消息；`streaming` 有值就是这一轮还在长。
-pub fn transcript_html(session: &Session, streaming: Option<&str>, now: u64) -> String {
-    let title = if session.title.trim().is_empty() {
-        "未命名会话"
-    } else {
-        session.title.trim()
-    };
-    let mut out = format!(
-        "<h1 class=\"session-title\">{}</h1>\
-         <p class=\"placeholder\">{entry} · {time}</p>",
-        render::escape(title),
-        entry = entry_label(session.entry),
-        time = relative_time(now, session.created_at),
-    );
+/// 右侧对话：逐条消息；`streaming` 有值就是这一轮还在长。
+pub fn transcript_html(session: &Session, streaming: Option<&str>) -> String {
+    let mut out = String::new();
     for message in &session.messages {
         out.push_str(&match message.role {
             Role::User => format!(
-                "<div class=\"turn user\"><div class=\"bubble\">{}</div></div>",
-                render::markdown(&message.text)
+                "<div class=\"user-row\"><div class=\"user-bubble\">{}</div></div>",
+                crate::render::escape(&message.text)
             ),
-            Role::Assistant => format!(
-                "<div class=\"turn assistant\"><div class=\"bubble\">{}</div></div>",
-                render::markdown(&message.text)
-            ),
+            Role::Assistant => assistant(&crate::render::markdown(&message.text)),
             Role::Tool | Role::Notice => format!(
-                "<p class=\"placeholder\">{}</p>",
-                render::escape(&message.text)
+                "<p class=\"notice\">{}</p>",
+                crate::render::escape(&message.text)
             ),
         });
     }
     if let Some(text) = streaming {
         if text.trim().is_empty() {
-            out.push_str("<div class=\"turn assistant\"><div class=\"bubble placeholder\">正在思考…</div></div>");
+            out.push_str(
+                "<div class=\"assistant-row\">\
+                 <span class=\"mark\"></span>\
+                 <div class=\"response\"><p class=\"sub\">正在思考…<span class=\"stream\"></span></p></div></div>",
+            );
         } else {
-            out.push_str(&format!(
-                "<div class=\"turn assistant\"><div class=\"bubble\">{}</div></div>",
-                render::markdown(text)
-            ));
+            out.push_str(&assistant(&format!(
+                "{}<span class=\"stream\"></span>",
+                crate::render::markdown(text)
+            )));
         }
     }
     out.push_str(&match session.run.phase {
         RunPhase::Failed => format!(
-            "<p class=\"placeholder\">这一轮失败：{}</p>",
-            render::escape(session.run.reason.as_deref().unwrap_or("未记录原因"))
+            "<p class=\"notice\">这一轮失败：{}</p>",
+            crate::render::escape(session.run.reason.as_deref().unwrap_or("未记录原因"))
         ),
-        RunPhase::Cancelled => "<p class=\"placeholder\">这一轮已取消。</p>".to_owned(),
+        RunPhase::Cancelled => "<p class=\"notice\">这一轮已取消。</p>".to_owned(),
         _ => String::new(),
     });
     out
 }
 
-/// 完整窗口的整页：左栏历史、右栏对话与输入框。
-pub fn page(history: &str, transcript: &str, appearance: Appearance) -> String {
-    let palette = appearance.palette();
-    let hex = |color: crate::theme::Rgb| {
-        format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
-    };
-    let extra = format!(
-        "<style>\
-         body{{margin:0;padding:0;height:100vh;overflow:hidden}}\
-         #shell{{display:grid;grid-template-columns:300px 1fr;height:100vh}}\
-         #history{{background:var(--surface);border-right:1px solid var(--border);\
-         overflow-y:auto;padding:var(--space-3)}}\
-         #history h2{{font-size:var(--font-body);color:var(--muted);margin:0 0 var(--space-3);\
-         font-weight:600}}\
-         #sessions{{list-style:none;margin:0;padding:0}}\
-         #sessions li{{padding:var(--space-2);border-radius:var(--radius);cursor:pointer;\
-         display:flex;flex-direction:column;gap:4px}}\
-         #sessions li:hover{{background:var(--raised)}}\
-         #sessions li.active{{background:{active};color:{active_text}}}\
-         #sessions .title{{font-size:var(--font-body);overflow:hidden;\
-         text-overflow:ellipsis;white-space:nowrap}}\
-         #sessions .meta{{font-size:12px;color:var(--muted)}}\
-         #sessions li.active .meta{{color:{active_text};opacity:.8}}\
-         #pane{{display:flex;flex-direction:column;min-width:0}}\
-         #content{{flex:1;overflow-y:auto;padding:var(--space-4)}}\
-         .session-title{{font-size:var(--font-title);margin:0 0 var(--space-1)}}\
-         .turn{{margin:0 0 var(--space-3)}}\
-         .turn .bubble{{padding:var(--space-2) var(--space-3);border-radius:var(--radius)}}\
-         .turn.user .bubble{{background:var(--raised)}}\
-         .turn.assistant .bubble{{background:var(--surface)}}\
-         #composer{{display:flex;gap:var(--space-2);padding:var(--space-3);\
-         background:var(--surface);border-top:1px solid var(--border)}}\
-         #draft{{flex:1;resize:none;background:var(--bg);color:var(--fg);\
-         border:1px solid var(--border);border-radius:var(--radius);padding:var(--space-2);\
-         font-family:inherit;font-size:var(--font-body)}}\
-         #send{{background:var(--primary);color:var(--primary-text);border:0;\
-         border-radius:var(--radius);padding:0 var(--space-4);font-size:var(--font-body);cursor:pointer}}\
-         </style>",
-        active = hex(palette.primary),
-        active_text = hex(palette.primary_text),
-    );
-    let extra = format!(
-        "{extra}<script>\
-        (function(){{\
-          var sessions=document.getElementById('sessions');\
-          var content=document.getElementById('content');\
-          sessions.addEventListener('click',function(e){{\
-            var item=e.target.closest('li[data-id]');\
-            if(!item)return;\
-            ipc.postMessage(JSON.stringify({{kind:'open',id:item.getAttribute('data-id')}}));\
-          }});\
-          var draft=document.getElementById('draft');\
-          var composer=document.getElementById('composer');\
-          function submit(){{\
-            var text=draft.value.trim();\
-            if(!text)return;\
-            ipc.postMessage(JSON.stringify({{kind:'send',text:text}}));\
-            draft.value='';\
-            draft.focus();\
-          }}\
-          composer.addEventListener('submit',function(e){{e.preventDefault();submit();}});\
-          draft.addEventListener('keydown',function(e){{\
-            if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){{e.preventDefault();submit();}}\
-          }});\
-          window.setHistory=function(html){{sessions.innerHTML=html;}};\
-          window.setTranscript=function(html){{content.innerHTML=html;content.scrollTop=content.scrollHeight;}};\
-          window.appendNotice=function(text){{\
-            var p=document.createElement('p');\
-            p.className='placeholder';\
-            p.textContent=text;\
-            content.appendChild(p);\
-            content.scrollTop=content.scrollHeight;\
-          }};\
-        }})()</script>"
-    );
-    let inner = format!(
-        "<div id=\"shell\"><aside id=\"history\"><h2>历史</h2>\
-         <ul id=\"sessions\">{history}</ul></aside>\
-         <section id=\"pane\"><main id=\"content\">{transcript}</main>\
-         <form id=\"composer\"><textarea id=\"draft\" rows=\"3\" \
-         placeholder=\"Ctrl+Enter 发送\"></textarea>\
-         <button id=\"send\" type=\"submit\">发送</button></form></section></div>"
-    );
-    render::document(&inner, &extra, appearance)
+/// 一条助手消息：标记 + 正文 + 复制按钮。
+fn assistant(html: &str) -> String {
+    format!(
+        "<div class=\"assistant-row\"><span class=\"mark\"></span>\
+         <div class=\"response\">{html}\
+         <div class=\"response-toolbar\">\
+         <button class=\"icon-btn\" type=\"button\" title=\"复制回复\" aria-label=\"复制回复\" data-action=\"copy\">{copy}</button>\
+         </div></div></div>",
+        copy = design::icon("copy")
+    )
+}
+
+/// 完整窗口的整页。
+pub fn page(view: &ChatPage<'_>) -> String {
+    design::chat_page(view)
 }
 
 fn history_script(html: &str) -> String {
@@ -444,6 +450,14 @@ fn history_script(html: &str) -> String {
 fn transcript_script(html: &str) -> String {
     let literal = serde_json::to_string(html).unwrap_or_else(|_| "\"\"".to_owned());
     format!("window.setTranscript({literal});")
+}
+
+/// 同时换标题和正文，并把滚动条放到底。
+fn show(app: &App, title: &str, html: &str) {
+    let title = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".to_owned());
+    let html = serde_json::to_string(html).unwrap_or_else(|_| "\"\"".to_owned());
+    app.full
+        .run_script(&format!("window.setConversation({title},{html});"));
 }
 
 #[cfg(test)]
@@ -487,8 +501,21 @@ mod tests {
 
         assert!(!html.contains("<img"), "{html}");
         assert!(html.contains("&lt;img"), "{html}");
-        assert!(html.contains("class=\"active\""), "{html}");
-        assert!(html.contains("刚刚"), "{html}");
+        assert!(html.contains("aria-current=\"true\""), "{html}");
+        assert!(html.contains("今天"), "{html}");
+    }
+
+    #[test]
+    fn history_groups_older_sessions_under_a_second_heading() {
+        // 2026-01-01 与 2026-01-03（UTC），中间隔了两天，必然分属两组。
+        let listing = [
+            summary("a", "很早", 1_767_225_600_000),
+            summary("b", "刚刚", 1_767_398_400_000),
+        ];
+        let html = history_html(&listing, None, 1_767_398_400_000);
+        let today = html.find("今天").expect("今天分组");
+        let earlier = html.find("更早").expect("更早分组");
+        assert!(today < earlier, "{html}");
     }
 
     #[test]
@@ -497,27 +524,17 @@ mod tests {
         assert!(html.contains("还没有会话"), "{html}");
     }
 
-    #[test]
-    fn relative_time_steps_from_minutes_to_days() {
-        assert_eq!(relative_time(1_000 + 30_000, 1_000), "刚刚");
-        assert_eq!(relative_time(1_000 + 5 * 60_000, 1_000), "5 分钟前");
-        assert_eq!(relative_time(1_000 + 3 * 3_600_000, 1_000), "3 小时前");
-        assert_eq!(relative_time(1_000 + 2 * 86_400_000, 1_000), "2 天前");
-        assert_eq!(relative_time(9_999, 0), "");
-    }
-
-    #[test]
-    fn transcript_renders_both_sides_and_the_running_round() {
-        let session = Session {
+    fn sample_session(entry: Entry, phase: RunPhase) -> Session {
+        Session {
             schema: vault::SCHEMA,
             id: "0000000001-00".to_owned(),
-            entry: Entry::Quick,
+            entry,
             title: "问个问题".to_owned(),
             revision: 2,
             created_at: 1_000,
             updated_at: 2_000,
             run: Run {
-                phase: RunPhase::Streaming,
+                phase,
                 run_id: "7".to_owned(),
                 reason: None,
             },
@@ -537,52 +554,44 @@ mod tests {
             ],
             references: Vec::new(),
             attachments: Vec::new(),
-        };
+        }
+    }
 
-        let html = transcript_html(&session, Some("还在长"), 3_000);
+    #[test]
+    fn transcript_renders_both_sides_and_the_running_round() {
+        let session = sample_session(Entry::Quick, RunPhase::Streaming);
 
-        assert!(html.contains("<code>代码</code>"), "{html}");
+        let html = transcript_html(&session, Some("还在长"));
+
+        // 用户原话按纯文本转义，助手正文才走 Markdown。
+        assert!(html.contains("`代码` 怎么读"), "{html}");
         assert!(html.contains("<strong>这样</strong>"), "{html}");
-        assert!(html.contains("turn user"), "{html}");
-        assert!(html.contains("turn assistant"), "{html}");
+        assert!(html.contains("user-bubble"), "{html}");
+        assert!(html.contains("assistant-row"), "{html}");
+        assert!(html.contains("class=\"stream\""), "流式正文要有光标");
         assert!(html.contains("还在长"), "流式正文要出现在最后");
+        assert!(html.contains("data-action=\"copy\""), "助手消息要能复制");
     }
 
     #[test]
     fn transcript_shows_the_reason_a_round_failed() {
-        let session = Session {
-            schema: vault::SCHEMA,
-            id: "0000000001-00".to_owned(),
-            entry: Entry::Explain,
-            title: "解释".to_owned(),
-            revision: 3,
-            created_at: 1_000,
-            updated_at: 2_000,
-            run: Run {
-                phase: RunPhase::Failed,
-                run_id: "8".to_owned(),
-                reason: Some("端点连不上".to_owned()),
-            },
-            messages: vec![Message {
-                role: Role::User,
-                text: "讲一下".to_owned(),
-                at: 1_500,
-                run_id: Some("8".to_owned()),
-            }],
-            references: Vec::new(),
-            attachments: Vec::new(),
-        };
-
-        let html = transcript_html(&session, None, 3_000);
-
+        let mut session = sample_session(Entry::Explain, RunPhase::Failed);
+        session.run.reason = Some("端点连不上".to_owned());
+        let html = transcript_html(&session, None);
         assert!(html.contains("这一轮失败：端点连不上"), "{html}");
     }
 
     #[test]
-    fn page_has_the_three_places_the_scripts_touch() {
-        let html = page("<li>a</li>", "<p>b</p>", Appearance::Dark);
+    fn page_has_the_hooks_the_scripts_touch() {
+        let html = page(&ChatPage {
+            model: "m",
+            history: "<p>今天</p>",
+            title: "t",
+            conversation: "<p>b</p>",
+            hint: "",
+        });
 
-        assert!(html.contains("id=\"sessions\""), "{html}");
+        assert!(html.contains("id=\"history\""), "{html}");
         assert!(html.contains("id=\"content\""), "{html}");
         assert!(html.contains("id=\"composer\""), "{html}");
         assert!(html.contains("window.setHistory"), "{html}");
@@ -590,9 +599,8 @@ mod tests {
     }
 
     #[test]
-    fn page_uses_the_requested_appearance() {
-        let dark = page("", "", Appearance::Dark);
-        let light = page("", "", Appearance::Light);
-        assert_ne!(dark, light, "两套配色不能生成同一份页面");
+    fn local_day_is_stable_for_the_same_moment() {
+        let moment = 1_767_398_400_000u64;
+        assert_eq!(local_day(moment), local_day(moment));
     }
 }

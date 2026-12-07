@@ -20,11 +20,15 @@ pub const MESSAGE: u32 = WM_APP + 16;
 const ICON_ID: u32 = 1;
 pub const OPEN_ID: usize = 1001;
 pub const QUIT_ID: usize = 1002;
+pub const QUICK_ID: usize = 1003;
+pub const SETTINGS_ID: usize = 1004;
 
 /// 托盘菜单里的命令。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Open,
+    Quick,
+    Settings,
     Quit,
 }
 
@@ -34,6 +38,8 @@ pub enum Command {
 pub fn command_from(lparam: LPARAM) -> Option<Command> {
     match lparam as usize {
         OPEN_ID => Some(Command::Open),
+        QUICK_ID => Some(Command::Quick),
+        SETTINGS_ID => Some(Command::Settings),
         QUIT_ID => Some(Command::Quit),
         _ => None,
     }
@@ -103,8 +109,12 @@ pub fn popup(window: HWND) -> Option<Command> {
             return None;
         }
         let open = wide("打开完整窗口");
+        let quick = wide("快捷聊天\tCtrl+F1");
+        let settings = wide("设置");
         let quit = wide("退出");
         AppendMenuW(menu, MF_STRING, OPEN_ID, open.as_ptr());
+        AppendMenuW(menu, MF_STRING, QUICK_ID, quick.as_ptr());
+        AppendMenuW(menu, MF_STRING, SETTINGS_ID, settings.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, QUIT_ID, quit.as_ptr());
         let mut point = POINT { x: 0, y: 0 };
@@ -132,6 +142,11 @@ mod tests {
     fn known_ids_map_to_commands() {
         assert_eq!(command_from(OPEN_ID as LPARAM), Some(Command::Open));
         assert_eq!(command_from(QUIT_ID as LPARAM), Some(Command::Quit));
+        assert_eq!(command_from(QUICK_ID as LPARAM), Some(Command::Quick));
+        assert_eq!(
+            command_from(SETTINGS_ID as LPARAM),
+            Some(Command::Settings)
+        );
     }
 
     #[test]

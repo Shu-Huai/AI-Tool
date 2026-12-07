@@ -3,12 +3,14 @@
 mod audience;
 mod chat;
 mod clipboard;
+mod design;
 mod full;
 mod ia2;
 mod java_bridge;
 mod java_worker;
 mod live;
 mod native_edit;
+mod preferences;
 mod process;
 mod selection;
 mod session;
@@ -40,6 +42,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const CLASS: PCWSTR = w!("AiToolSelectionSpike");
 const MOUSE_DOWN: u32 = WM_APP + 1;
 const MOUSE_UP: u32 = WM_APP + 2;
+const DEFERRED: u32 = WM_APP + 4;
 const TRANSLATE: u16 = 101;
 const SEARCH: u16 = 102;
 const EXPLAIN: u16 = 103;
@@ -57,6 +60,16 @@ const FLOAT_WINDOW_STYLE: u32 = if cfg!(feature = "inspectable-windows") {
 
 thread_local! {
     static APP: OnceCell<App> = const { OnceCell::new() };
+    /// 网页回调里不能直接建窗口：WebView2 在自己的回调里重入会拿到空白页。
+    /// 这里记下要做的事，PostMessage 回消息循环里再做。
+    static PENDING: std::cell::RefCell<Option<Deferred>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 需要在消息循环里执行的界面动作。
+enum Deferred {
+    Full,
+    FullSession(String),
+    Settings,
 }
 
 #[derive(Clone, Copy)]
@@ -142,12 +155,18 @@ mod gesture_tests {
 
 struct Panel {
     window: HWND,
-    pin_button: HWND,
+    /// 渲染层起不来时的纯文本兜底。
     body: HWND,
     /// 渲染层。起不来时为 None，正文退回 `body` 里的原生 `EDIT`。
     view: RefCell<Option<wry::WebView>>,
     pinned: Cell<bool>,
     size: Cell<(i32, i32)>,
+    /// 这个小窗显示的是哪种内容（翻译/搜索/解释/快捷聊天）。
+    kind: Cell<design::PanelKind>,
+    /// 原文：小窗重画标题条和原文盒子时要用。
+    source: RefCell<String>,
+    /// 订阅表里的视图名："result" 或 "quick"。
+    name: &'static str,
 }
 
 struct App {
@@ -159,6 +178,8 @@ struct App {
     quick: Panel,
     /// 完整窗口：首次打开才建，关闭只隐藏。
     full: full::Full,
+    /// 设置窗口：首次打开才建，关闭只隐藏。
+    preferences: preferences::Preferences,
     sequence: Cell<u64>,
     press: Cell<Option<(MousePress, HWND)>>,
     previous_click: Cell<Option<MousePress>>,
@@ -169,7 +190,7 @@ struct App {
     reports: Receiver<Report>,
     painter: Painter,
     /// 启动时读到的配置；读不出来就为 None，点翻译时提示去建配置文件。
-    settings: Option<settings::Settings>,
+    settings: RefCell<Option<settings::Settings>>,
     /// 当前这次生成在界面侧的状态。
     live: RefCell<Option<live::Live>>,
     /// 生成序号，用来丢弃上一轮迟到的增量。
@@ -351,8 +372,8 @@ fn run() -> std::io::Result<()> {
                 scaled_rect([164, 5, 73, 31], dpi),
             )?,
         ];
-        let result = Panel::create("划词结果", "", ES_READONLY as u32)?;
-        let quick = Panel::create("快捷聊天", "在此输入草稿。", 0)?;
+        let result = Panel::create("result", "AI Tool", "", ES_READONLY as u32)?;
+        let quick = Panel::create("quick", "快捷聊天", "", 0)?;
 
         APP.with(|slot| {
             let _ = slot.set(App {
@@ -363,6 +384,7 @@ fn run() -> std::io::Result<()> {
                 result,
                 quick,
                 full: full::Full::new(),
+                preferences: preferences::Preferences::new(),
                 sequence: Cell::new(0),
                 press: Cell::new(None),
                 previous_click: Cell::new(None),
@@ -372,22 +394,13 @@ fn run() -> std::io::Result<()> {
                 requests,
                 reports,
                 painter,
-                settings,
+                settings: RefCell::new(settings),
                 live: RefCell::new(None),
                 run: Cell::new(0),
                 vault: RefCell::new(sessions),
                 binding: RefCell::new(None),
                 audience: RefCell::new(audience::Audience::new()),
             });
-        });
-
-        // 渲染层要在 App 装好之后才建：起不来时窗口照常显示，正文退回纯文本。
-        APP.with(|slot| {
-            if let Some(app) = slot.get() {
-                let appearance = app.appearance();
-                let _ = app.result.attach(&render::page("", appearance), "result");
-                let _ = app.quick.attach(&render::chat_page(appearance), "quick");
-            }
         });
 
         // 状态行要在 App 装好之后才能拿到 Painter，所以放在这里而不是建控件时。
@@ -425,7 +438,12 @@ fn run() -> std::io::Result<()> {
             let _ = UnhookWindowsHookEx(hook);
             return Err(std::io::Error::last_os_error());
         }
-        ShowWindow(control, SW_SHOW);
+        // 打开主界面：控制窗只当消息泵，不显示。
+        APP.with(|slot| {
+            if let Some(app) = slot.get() {
+                app.open_full();
+            }
+        });
         let mut message: MSG = zeroed();
         let mut result = GetMessageW(&mut message, null_mut(), 0, 0);
         while result > 0 {
@@ -448,6 +466,43 @@ fn run() -> std::io::Result<()> {
 }
 
 impl App {
+    /// 取当前 App；还没装好时返回 None。
+    fn with<R>(f: impl FnOnce(&App) -> R) -> Option<R> {
+        APP.with(|slot| slot.get().map(f))
+    }
+
+    /// 现在的配置副本。保存后换掉内存里的这一份，下一轮直接用新的。
+    fn settings(&self) -> Option<settings::Settings> {
+        self.settings.borrow().clone()
+    }
+
+    fn set_settings(&self, next: settings::Settings) {
+        *self.settings.borrow_mut() = Some(next);
+    }
+
+    /// 顶栏显示的模型名。
+    fn model_name(&self) -> String {
+        self.settings()
+            .map(|settings| settings.model.trim().to_owned())
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| "未配置模型".to_owned())
+    }
+
+    /// 输入框下方的提示：没配密钥时说清楚，配好了就留空。
+    fn compose_hint(&self) -> String {
+        match self.settings() {
+            Some(settings) if settings.is_configured() => String::new(),
+            _ => "还没有配置密钥，点左下角「设置」填好再发。".to_owned(),
+        }
+    }
+
+    /// 设置页测完端点回来了：把结果写回页面。
+    unsafe fn report_probe(&self) {
+        if let Some(result) = preferences::take_probe() {
+            self.preferences.show_status(&result);
+        }
+    }
+
     unsafe fn mouse_down(&self, point: POINT) {
         let target = WindowFromPoint(point);
         let window = GetAncestor(target, GA_ROOT);
@@ -459,6 +514,7 @@ impl App {
                 self.result.window,
                 self.quick.window,
                 self.full.window(),
+                self.preferences.window(),
             ]
             .contains(&window)
         {
@@ -615,24 +671,55 @@ impl App {
         let Some(selection) = self.selected.take() else {
             return;
         };
-        let (ask, entry) = match id {
-            TRANSLATE => (chat::Ask::Translate, vault::Entry::Translate),
-            SEARCH => (chat::Ask::Search, vault::Entry::Search),
-            _ => (chat::Ask::Explain, vault::Entry::Explain),
+        let (ask, entry, kind) = match id {
+            TRANSLATE => (
+                chat::Ask::Translate,
+                vault::Entry::Translate,
+                design::PanelKind::Translate,
+            ),
+            SEARCH => (
+                chat::Ask::Search,
+                vault::Entry::Search,
+                design::PanelKind::Search,
+            ),
+            _ => (
+                chat::Ask::Explain,
+                vault::Entry::Explain,
+                design::PanelKind::Explain,
+            ),
         };
-        let action = ask.verb();
         let mut rect = RECT::default();
         GetWindowRect(self.bar, &mut rect);
         ShowWindow(self.bar, SW_HIDE);
-        set_text(
-            self.result.window,
-            &self.painter.title(&format!("{action} · 划词结果")),
+        self.result.set_content(kind, &selection.text);
+        let html = self.panel_html(
+            &self.result,
+            kind,
+            &selection.text,
+            &render::placeholder(ask.placeholder()),
         );
+        self.result.reload(&html);
         self.result.open(POINT {
             x: rect.left,
             y: rect.top - 8,
         });
         self.ask(ask, entry, "result", &selection.text);
+    }
+
+    /// 小窗整页的 HTML：标题、原文、正文与追问框都按当前内容来。
+    fn panel_html(&self, panel: &Panel, kind: design::PanelKind, source: &str, answer: &str) -> String {
+        let target = self
+            .settings()
+            .map(|settings| settings.language)
+            .unwrap_or_else(|| "简体中文".to_owned());
+        design::panel_page(&design::PanelPage {
+            kind,
+            source,
+            target: &target,
+            pinned: panel.pinned.get(),
+            answer,
+            draft: "追问…",
+        })
     }
 
     /// 拿着划到的文本发起一次真实生成，边收边画。
@@ -662,7 +749,7 @@ impl App {
         if let Some(previous) = self.live.borrow().as_ref() {
             previous.cancel();
         }
-        let Some(settings) = self.settings.clone() else {
+        let Some(settings) = self.settings() else {
             self.finish_error(
                 view,
                 action,
@@ -717,18 +804,16 @@ impl App {
     }
 
     /// 把网络线程攒下的事件搬进正文。定时器每轮调一次。
-    /// 系统配色决定页面用哪套变量。
-    fn appearance(&self) -> render::Appearance {
-        match self.painter.theme().mode() {
-            theme::Mode::Dark => render::Appearance::Dark,
-            theme::Mode::Light => render::Appearance::Light,
-        }
-    }
-
     /// 执行托盘菜单命令。退出是这里唯一的出口。
     unsafe fn command(&self, command: tray::Command) {
         match command {
             tray::Command::Open => self.open_full(),
+            tray::Command::Quick => self.open_quick(),
+            tray::Command::Settings => {
+                if !preferences::open(self) {
+                    selection::diagnostic("设置窗口没能打开");
+                }
+            }
             tray::Command::Quit => {
                 tray::remove(self.control);
                 DestroyWindow(self.control);
@@ -741,6 +826,24 @@ impl App {
         if !full::open(self) {
             selection::diagnostic("完整窗口没能打开");
         }
+    }
+
+    /// 网页回调里登记开窗，回到消息循环再建。
+    unsafe fn defer(&self, action: Deferred) {
+        PENDING.with(|slot| *slot.borrow_mut() = Some(action));
+        PostMessageW(self.control, DEFERRED, 0, 0);
+    }
+
+    unsafe fn defer_full(&self) {
+        self.defer(Deferred::Full);
+    }
+
+    unsafe fn defer_session(&self, id: &str) {
+        self.defer(Deferred::FullSession(id.to_owned()));
+    }
+
+    unsafe fn defer_settings(&self) {
+        self.defer(Deferred::Settings);
     }
 
     unsafe fn pump(&self) {
@@ -761,6 +864,7 @@ impl App {
                 }
                 set_text(self.status, "生成完成");
                 self.mark_done(&text);
+                self.settle_full();
             }
             live::Step::Failed(reason) => {
                 if let Some(run) = running {
@@ -768,6 +872,7 @@ impl App {
                 }
                 set_text(self.status, "生成失败");
                 self.mark_failed(&reason);
+                self.settle_full();
             }
         }
         // 终态一旦落地就丢掉这次生成，下一轮才不会读到旧正文。
@@ -851,38 +956,40 @@ impl App {
     }
 
     /// 没开跑就失败的情况（没配置、配置读不出来），直接把原因写进发起的视图。
-    unsafe fn finish_error(&self, view: &str, action: &str, reason: &str) {
+    unsafe fn finish_error(&self, view: &str, _action: &str, reason: &str) {
         if view == "full" {
             full::notice(self, reason);
         } else {
-            self.view_panel(view)
-                .show(&render::placeholder(reason), &live::compose("", "", Some(reason)));
-        }
-        if view == "result" {
-            set_text(
-                self.result.window,
-                &self.painter.title(&format!("{action} · 划词结果")),
+            self.view_panel(view).show(
+                &render::placeholder(reason),
+                &live::compose("", "", Some(reason)),
             );
         }
         set_text(self.status, "生成失败");
     }
 
     unsafe fn open_quick(&self) {
+        let kind = design::PanelKind::Quick;
+        self.quick.set_content(kind, "");
+        let answer = if self
+            .settings()
+            .is_some_and(|settings| settings.is_configured())
+        {
+            "<p class=\"sub\">问点什么：Enter 发送，Shift + Enter 换行。</p>".to_owned()
+        } else {
+            render::placeholder("还没有配置密钥，点侧栏「设置」填好再发。")
+        };
+        let html = self.panel_html(&self.quick, kind, "", &answer);
+        self.quick.reload(&html);
         if IsWindowVisible(self.quick.window) != 0 {
             let _ = SetForegroundWindow(self.quick.window);
+            if let Some(view) = self.quick.view.borrow().as_ref() {
+                let _ = view.evaluate_script(&render::focus_script("draft"));
+            }
         } else {
             let mut point = POINT::default();
             GetCursorPos(&mut point);
             self.quick.open(point);
-        }
-        // 输入框在页面里，原生 `SetFocus` 够不着，得让页面自己聚焦。
-        match self.quick.view.borrow().as_ref() {
-            Some(view) => {
-                let _ = view.evaluate_script(&render::focus_script("draft"));
-            }
-            None => {
-                SetFocus(self.quick.body);
-            }
         }
     }
 
@@ -895,6 +1002,79 @@ impl App {
         }
     }
 
+    /// 小窗页面发来的消息：发送、置顶、关闭、继续、拖动、换目标语言。
+    unsafe fn panel_message(&self, view: &'static str, message: &serde_json::Value) {
+        let panel = self.view_panel(view);
+        match message["kind"].as_str() {
+            Some("send") => {
+                let Some(text) = message["text"].as_str() else {
+                    return;
+                };
+                let text = text.trim();
+                if text.is_empty() {
+                    return;
+                }
+                let (ask, entry) = if view == "quick" {
+                    (chat::Ask::Chat, vault::Entry::Quick)
+                } else {
+                    match panel.kind.get() {
+                        design::PanelKind::Translate => {
+                            (chat::Ask::Translate, vault::Entry::Translate)
+                        }
+                        design::PanelKind::Search => (chat::Ask::Search, vault::Entry::Search),
+                        design::PanelKind::Explain => (chat::Ask::Explain, vault::Entry::Explain),
+                        design::PanelKind::Quick => (chat::Ask::Chat, vault::Entry::Quick),
+                    }
+                };
+                self.ask(ask, entry, view, text);
+            }
+            Some("pin") => panel.toggle_pin(),
+            Some("close") => self.hide(panel.window),
+            Some("continue") => {
+                // 这里还在 WebView2 的回调里，建窗口要挪回消息循环。
+                let binding = self.binding.borrow().clone();
+                match binding.filter(|binding| binding.view == view) {
+                    Some(binding) => self.defer_session(&binding.id),
+                    None => self.defer_full(),
+                }
+            }
+            Some("drag") => {
+                ReleaseCapture();
+                SendMessageW(panel.window, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
+            }
+            Some("target") => {
+                if let Some(language) = message["value"].as_str() {
+                    self.set_language(language);
+                }
+            }
+            Some("attach") => {
+                selection::diagnostic("小窗的附件按钮还没有接入");
+            }
+            Some("search-toggle") => {
+                selection::diagnostic("小窗的搜索开关还没有接入联网检索");
+            }
+            other => {
+                selection::diagnostic(&format!("小窗发来一条看不懂的消息，已忽略（{other:?}）"));
+            }
+        }
+    }
+
+    /// 翻译浮窗里换目标语言：写回配置，下次翻译按新语言来。
+    fn set_language(&self, language: &str) {
+        let Some(mut settings) = self.settings() else {
+            return;
+        };
+        if settings.language == language {
+            return;
+        }
+        settings.language = language.to_owned();
+        match settings.save_to(&settings::Settings::path()) {
+            Ok(()) => self.set_settings(settings),
+            Err(error) => selection::diagnostic(&format!("保存目标语言失败：{error}")),
+        }
+    }
+
+
     unsafe fn panel(&self, window: HWND) -> Option<&Panel> {
         [&self.result, &self.quick]
             .into_iter()
@@ -902,6 +1082,14 @@ impl App {
     }
 
     /// 生成成功：答复进会话，会话保持打开，槽位等关闭时才写。
+    /// 收尾后按会话文件重画完整窗口：流式光标要撤掉，正文以落盘为准。
+    unsafe fn settle_full(&self) {
+        let binding = self.binding.borrow().clone();
+        if let Some(binding) = binding.filter(|binding| binding.view == "full") {
+            full::render_session(self, &binding.id);
+        }
+    }
+
     unsafe fn mark_done(&self, answer: &str) {
         let Some(binding) = self.binding.borrow().clone() else {
             return;
@@ -1012,21 +1200,9 @@ unsafe fn build_view(
                 };
                 unsafe {
                     match view {
-                        "quick" => {
-                            if message["kind"] != "send" {
-                                return;
-                            }
-                            let Some(text) = message["text"].as_str() else {
-                                return;
-                            };
-                            let text = text.trim().to_owned();
-                            if text.is_empty() {
-                                return;
-                            }
-                            // 处理器在界面线程上被调，可以直接走 ask；它自己起工作线程。
-                            app.ask(chat::Ask::Chat, vault::Entry::Quick, "quick", &text);
-                        }
+                        "result" | "quick" => app.panel_message(view, &message),
                         "full" => full::handle(app, &message),
+                        "settings" => preferences::handle(app, &message),
                         other => {
                             selection::diagnostic(&format!("页面消息来自未知视图（{other}）"));
                         }
@@ -1042,41 +1218,34 @@ unsafe fn build_view(
             )),
         })
         .build_as_child(&handle)
+        .map_err(|error| {
+            selection::diagnostic(&format!("{view} 视图建不出来：{error}"));
+        })
         .ok()
 }
 
 impl Panel {
-    unsafe fn create(title: &str, text: &str, edit_style: u32) -> std::io::Result<Self> {
+    unsafe fn create(
+        name: &'static str,
+        title: &str,
+        text: &str,
+        edit_style: u32,
+    ) -> std::io::Result<Self> {
+        // 无边框：标题条画在页面里，拖动也由页面发消息来做。
         let window = create_window(
             FLOAT_WINDOW_STYLE,
             CLASS,
             title,
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+            WS_POPUP,
             {
-                // 窗口还没建出来，先按系统 DPI 放大；之后 open() 会再按所在显示器校正。
                 let dpi = GetDpiForSystem().max(96);
-                let (width, height) = ui::fit(ui::metric::PANEL_SIZE, dpi);
+                let (width, height) = ui::fit(design::PANEL_SIZE, dpi);
                 [0, 0, width, height]
             },
             null_mut(),
         )?;
-        let dpi = GetDpiForWindow(window).max(96);
-        let pin_button = child(
-            window,
-            w!("BUTTON"),
-            "固定",
-            PIN,
-            0,
-            scaled_rect(
-                [
-                    ui::metric::PANEL_INSET,
-                    ui::metric::SPACE_2,
-                    ui::metric::PANEL_PIN_WIDTH,
-                    ui::metric::MIN_TARGET,
-                ],
-                dpi,
-            ),
-        )?;
+        let mut client = RECT::default();
+        GetClientRect(window, &mut client);
         let body = create_window(
             WS_EX_CLIENTEDGE,
             w!("EDIT"),
@@ -1089,49 +1258,48 @@ impl Panel {
                 | ES_AUTOVSCROLL as u32
                 | ES_WANTRETURN as u32
                 | edit_style,
-            scaled_rect(
-                [
-                    ui::metric::PANEL_INSET,
-                    ui::metric::PANEL_ROW,
-                    ui::metric::PANEL_SIZE.0 - ui::metric::PANEL_INSET * 3,
-                    ui::metric::PANEL_SIZE.1 - ui::metric::PANEL_ROW - ui::metric::PANEL_INSET,
-                ],
-                dpi,
-            ),
+            [0, 0, client.right.max(1), client.bottom.max(1)],
             window,
         )?;
         use_ui_font(body);
-        APP.with(|slot| {
-            if let Some(app) = slot.get() {
-                app.painter.apply_title_bar(window);
-            }
-        });
+        // 正文一开始就藏起来：渲染层能起就它铺满，起不来再把 EDIT 露出来。
+        ShowWindow(body, SW_HIDE);
+        App::with(|app| app.painter.apply_title_bar(window));
         Ok(Self {
             window,
-            pin_button,
             body,
             view: RefCell::new(None),
             pinned: Cell::new(false),
-            size: Cell::new(ui::metric::PANEL_SIZE),
+            size: Cell::new(design::PANEL_SIZE),
+            kind: Cell::new(design::PanelKind::Quick),
+            source: RefCell::new(String::new()),
+            name,
         })
     }
 
-    /// 挂上 WebView 渲染层。失败就保持原生 `EDIT` 当兜底，不挡窗口。
-    unsafe fn attach(&self, html: &str, view: &'static str) -> bool {
+    /// 挂上 WebView 渲染层。失败就露出原生 `EDIT` 当兜底，不挡窗口。
+    unsafe fn attach(&self, html: &str) -> bool {
         if self.view.borrow().is_some() {
             return true;
         }
         let mut client = RECT::default();
         GetClientRect(self.window, &mut client);
-        let Some(render) = build_view(self.window, html, client.right, client.bottom, view) else {
+        let Some(render) = build_view(self.window, html, client.right, client.bottom, self.name)
+        else {
             selection::diagnostic("小窗的 WebView 起不来，退回纯文本正文");
+            ShowWindow(self.body, SW_SHOW);
             return false;
         };
         *self.view.borrow_mut() = Some(render);
-        // WebView 铺满正文区，原生 EDIT 留着但藏起来，两条路不打架。
         ShowWindow(self.body, SW_HIDE);
         self.layout();
         true
+    }
+
+    /// 换一整页：丢掉旧渲染层再建，省得逐字段对齐。
+    unsafe fn reload(&self, html: &str) -> bool {
+        *self.view.borrow_mut() = None;
+        self.attach(html)
     }
 
     /// 把正文换掉：有渲染层就走 HTML，没有就退回纯文本。
@@ -1151,14 +1319,12 @@ impl Panel {
         };
         let mut client = RECT::default();
         GetClientRect(self.window, &mut client);
-        let dpi = GetDpiForWindow(self.window).max(96);
-        let inset = scaled(ui::metric::PANEL_INSET, dpi);
-        let row = scaled(ui::metric::PANEL_ROW, dpi);
-        let width = (client.right - inset * 2).max(1) as u32;
-        let height = (client.bottom - row - inset).max(1) as u32;
         let _ = view.set_bounds(wry::Rect {
-            position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(inset, row)),
-            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(width, height)),
+            position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(0, 0)),
+            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(
+                client.right.max(1) as u32,
+                client.bottom.max(1) as u32,
+            )),
         });
     }
 
@@ -1171,29 +1337,26 @@ impl Panel {
             false,
         );
         let _ = SetForegroundWindow(self.window);
-        SetFocus(self.body);
+        // 输入框在页面里，原生 `SetFocus` 够不着，得让页面自己聚焦。
+        match self.view.borrow().as_ref() {
+            Some(view) => {
+                let _ = view.evaluate_script(&render::focus_script("draft"));
+            }
+            None => {
+                SetFocus(self.body);
+            }
+        }
     }
 
     unsafe fn layout(&self) {
         let mut client = RECT::default();
         GetClientRect(self.window, &mut client);
-        let dpi = GetDpiForWindow(self.window).max(96);
-        let inset = scaled(ui::metric::PANEL_INSET, dpi);
-        let row = scaled(ui::metric::PANEL_ROW, dpi);
-        MoveWindow(
-            self.pin_button,
-            inset,
-            scaled(ui::metric::SPACE_2, dpi),
-            scaled(ui::metric::PANEL_PIN_WIDTH, dpi),
-            scaled(ui::metric::MIN_TARGET, dpi),
-            1,
-        );
         MoveWindow(
             self.body,
-            inset,
-            row,
-            (client.right - inset * 2).max(1),
-            (client.bottom - row - inset).max(1),
+            0,
+            0,
+            client.right.max(1),
+            client.bottom.max(1),
             1,
         );
         self.fit_view();
@@ -1202,7 +1365,11 @@ impl Panel {
     unsafe fn toggle_pin(&self) {
         let pinned = !self.pinned.get();
         self.pinned.set(pinned);
-        set_text(self.pin_button, if pinned { "取消固定" } else { "固定" });
+        if let Some(view) = self.view.borrow().as_ref() {
+            let _ = view.evaluate_script(&format!(
+                "window.setPinned && window.setPinned({pinned});"
+            ));
+        }
         SetWindowPos(
             self.window,
             if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST },
@@ -1212,7 +1379,12 @@ impl Panel {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-        SetFocus(self.body);
+    }
+
+    /// 记下这一窗显示的是什么内容与哪段原文，重画时要用。
+    fn set_content(&self, kind: design::PanelKind, source: &str) {
+        self.kind.set(kind);
+        *self.source.borrow_mut() = source.to_owned();
     }
 }
 
@@ -1279,6 +1451,41 @@ unsafe extern "system" fn window_proc(
                 ShowWindow(window, SW_HIDE);
             }
             WM_SIZE if window == app.full.window() => full::layout(app),
+            WM_CLOSE if window == app.preferences.window() => {
+                // 设置窗口关闭也只隐藏，下次打开回到原处。
+                ShowWindow(window, SW_HIDE);
+            }
+            WM_SIZE if window == app.preferences.window() => preferences::layout(app),
+            WM_DPICHANGED if window == app.preferences.window() => {
+                let rect = &*(lparam as *const RECT);
+                SetWindowPos(
+                    window,
+                    null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                preferences::layout(app);
+            }
+            preferences::PROBE_DONE if window == app.control => app.report_probe(),
+            DEFERRED if window == app.control => {
+                let action = PENDING.with(|slot| slot.borrow_mut().take());
+                match action {
+                    Some(Deferred::Full) => app.open_full(),
+                    Some(Deferred::FullSession(id)) => {
+                        app.open_full();
+                        full::render_session(app, &id);
+                    }
+                    Some(Deferred::Settings) => {
+                        if !preferences::open(app) {
+                            selection::diagnostic("设置窗口没能打开");
+                        }
+                    }
+                    None => {}
+                }
+            }
             WM_DPICHANGED if window == app.full.window() => {
                 let rect = &*(lparam as *const RECT);
                 SetWindowPos(
@@ -1460,6 +1667,7 @@ unsafe fn place_process_window(window: HWND, size: (i32, i32)) {
         height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
+
 }
 
 unsafe fn create_window(
