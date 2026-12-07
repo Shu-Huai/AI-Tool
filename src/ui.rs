@@ -391,11 +391,13 @@ mod tests {
 /// 底色，也没有投影。这里把边框内嵌 1px 玻璃，DWM 才会给窗口投阴影，
 /// 再让窗口按 Win11 的圆角画。返回是否生效，失败时调用方还能自己裁区域。
 pub fn float_window(window: HWND) -> bool {
+    // 整块客户区都铺成 DWM 的玻璃层：窗口有阴影和圆角，系统不再额外
+    // 画一圈边框。页面的 1px 描边就是唯一那条边，不会里外两层。
     let margins = MARGINS {
-        cxLeftWidth: 1,
-        cxRightWidth: 1,
-        cyTopHeight: 1,
-        cyBottomHeight: 1,
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
     };
     unsafe {
         DwmExtendFrameIntoClientArea(window, &margins);
