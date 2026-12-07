@@ -3,6 +3,7 @@
 mod audience;
 mod chat;
 mod clipboard;
+mod full;
 mod ia2;
 mod java_bridge;
 mod java_worker;
@@ -156,6 +157,8 @@ struct App {
     buttons: [HWND; 3],
     result: Panel,
     quick: Panel,
+    /// 完整窗口：首次打开才建，关闭只隐藏。
+    full: full::Full,
     sequence: Cell<u64>,
     press: Cell<Option<(MousePress, HWND)>>,
     previous_click: Cell<Option<MousePress>>,
@@ -359,6 +362,7 @@ fn run() -> std::io::Result<()> {
                 buttons,
                 result,
                 quick,
+                full: full::Full::new(),
                 sequence: Cell::new(0),
                 press: Cell::new(None),
                 previous_click: Cell::new(None),
@@ -381,8 +385,8 @@ fn run() -> std::io::Result<()> {
         APP.with(|slot| {
             if let Some(app) = slot.get() {
                 let appearance = app.appearance();
-                let _ = app.result.attach(&render::page("", appearance));
-                let _ = app.quick.attach(&render::chat_page(appearance));
+                let _ = app.result.attach(&render::page("", appearance), "result");
+                let _ = app.quick.attach(&render::chat_page(appearance), "quick");
             }
         });
 
@@ -454,6 +458,7 @@ impl App {
                 self.bar,
                 self.result.window,
                 self.quick.window,
+                self.full.window(),
             ]
             .contains(&window)
         {
@@ -635,6 +640,23 @@ impl App {
     /// 面板已经先显示占位文案再启动请求，所以用户点下按钮就有反馈，
     /// 不用等第一个字出来。
     unsafe fn ask(&self, ask: chat::Ask, entry: vault::Entry, view: &'static str, text: &str) {
+        self.start(ask, entry, view, text, None);
+    }
+
+    /// 从完整窗口接着问：续在点开的那个会话上，不走入口槽位。
+    unsafe fn ask_in(&self, id: &str, entry: vault::Entry, text: &str) {
+        self.start(chat::Ask::Chat, entry, "full", text, Some(id.to_owned()));
+    }
+
+    /// 两种发起方式的共同部分：`existing` 有值就续指定会话，没有就按入口槽位走。
+    unsafe fn start(
+        &self,
+        ask: chat::Ask,
+        entry: vault::Entry,
+        view: &'static str,
+        text: &str,
+        existing: Option<String>,
+    ) {
         let action = ask.verb();
         // 上一轮还在跑就先叫停，避免两轮增量串在一个面板里。
         if let Some(previous) = self.live.borrow().as_ref() {
@@ -662,11 +684,18 @@ impl App {
         }
         let id = self.run.get() + 1;
         self.run.set(id);
-        self.record_session(entry, view, &id.to_string(), text);
-        self.view_panel(view).show(
-            &render::placeholder(ask.placeholder()),
-            &live::compose("", ask.placeholder(), None),
-        );
+        let session = self.record_session(entry, view, &id.to_string(), text, existing.as_deref());
+        if view == "full" {
+            // 完整窗口画的是整段对话：装上新的用户消息与「正在思考…」，接着等增量。
+            if let Some(session) = session {
+                full::render_session(self, &session);
+            }
+        } else {
+            self.view_panel(view).show(
+                &render::placeholder(ask.placeholder()),
+                &live::compose("", ask.placeholder(), None),
+            );
+        }
         let (sender, receiver) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
@@ -707,10 +736,11 @@ impl App {
         }
     }
 
-    /// 打开完整窗口。这一步先只是把主窗口亮出来，Task 7 换成 WebView 画面。
+    /// 打开完整窗口：交给 `full` 模块，首次打开才建窗口。
     unsafe fn open_full(&self) {
-        ShowWindow(self.control, SW_SHOWNORMAL);
-        SetForegroundWindow(self.control);
+        if !full::open(self) {
+            selection::diagnostic("完整窗口没能打开");
+        }
     }
 
     unsafe fn pump(&self) {
@@ -765,6 +795,7 @@ impl App {
             match view {
                 "result" => self.result.show(&render::markdown(text), text),
                 "quick" => self.quick.show(&render::markdown(text), text),
+                "full" => full::deliver(self, run, text),
                 other => {
                     // 订阅了一个还不存在的视图说明接线漏了，写进诊断文件而不是静默。
                     selection::diagnostic(&format!("订阅的视图没有出口（{other}）"));
@@ -776,10 +807,17 @@ impl App {
     /// 把这次动作落到会话里：上一轮先收尾，再按 180 秒窗口续用或新建。
     /// 本轮 `run_id` 随建会话一起登记，顺序由 `session::begin` 保证。
     /// 失败原因写进诊断文件，release 版没有 stderr 可看。
-    unsafe fn record_session(&self, entry: vault::Entry, view: &'static str, run_id: &str, text: &str) {
+    unsafe fn record_session(
+        &self,
+        entry: vault::Entry,
+        view: &'static str,
+        run_id: &str,
+        text: &str,
+        existing: Option<&str>,
+    ) -> Option<String> {
         let mut slot = self.vault.borrow_mut();
         let Some(store) = slot.as_mut() else {
-            return;
+            return None;
         };
         let at = vault::now_millis();
         if let Some(previous) = self.binding.borrow_mut().take() {
@@ -787,22 +825,39 @@ impl App {
                 selection::diagnostic(&format!("收尾上一轮会话失败（{}）：{error}", previous.id));
             }
         }
-        match session::begin(store, entry, text, run_id, at) {
-            Ok(session) => {
+        let resumed = match existing {
+            Some(id) => session::continue_with(store, id, run_id, text, at),
+            None => session::begin(store, entry, text, run_id, at).map(Some),
+        };
+        match resumed {
+            Ok(Some(session)) => {
+                let id = session.id.clone();
                 *self.binding.borrow_mut() = Some(Binding {
-                    entry,
-                    id: session.id,
+                    entry: session.entry,
+                    id: id.clone(),
                     view,
                 });
+                Some(id)
             }
-            Err(error) => selection::diagnostic(&format!("创建会话失败：{error}")),
+            Ok(None) => {
+                selection::diagnostic(&format!("要续的会话已经不在了（{existing:?}）"));
+                None
+            }
+            Err(error) => {
+                selection::diagnostic(&format!("创建会话失败：{error}"));
+                None
+            }
         }
     }
 
     /// 没开跑就失败的情况（没配置、配置读不出来），直接把原因写进发起的视图。
     unsafe fn finish_error(&self, view: &str, action: &str, reason: &str) {
-        self.view_panel(view)
-            .show(&render::placeholder(reason), &live::compose("", "", Some(reason)));
+        if view == "full" {
+            full::notice(self, reason);
+        } else {
+            self.view_panel(view)
+                .show(&render::placeholder(reason), &live::compose("", "", Some(reason)));
+        }
         if view == "result" {
             set_text(
                 self.result.window,
@@ -878,6 +933,10 @@ impl App {
     /// 免得关甲窗把乙窗的会话关掉。收尾时会取消在跑的生成再写槽位。
     unsafe fn hide(&self, window: HWND) {
         ShowWindow(window, SW_HIDE);
+        if window == self.full.window() {
+            // 完整窗口关闭只隐藏：会话留着，下次打开还在原处。
+            return;
+        }
         let view = if window == self.result.window {
             "result"
         } else if window == self.quick.window {
@@ -930,6 +989,7 @@ unsafe fn build_view(
     html: &str,
     width: i32,
     height: i32,
+    view: &'static str,
 ) -> Option<wry::WebView> {
     let raw = raw_window_handle::Win32WindowHandle::new(std::num::NonZeroIsize::new(
         window as isize,
@@ -939,26 +999,38 @@ unsafe fn build_view(
     );
     wry::WebViewBuilder::new()
         .with_html(html)
-        .with_ipc_handler(|request| {
-            // 页面只能通过这个入口说话：约定是 {"kind":"send","text":"…"}。
+        .with_ipc_handler(move |request| {
+            // 页面只能通过这个入口说话：小窗是 {"kind":"send","text":"…"}，
+            // 完整窗口另有 {"kind":"open","id":"…"}。按挂载的视图分派。
             let Ok(message) = serde_json::from_str::<serde_json::Value>(request.body()) else {
-                selection::diagnostic("快捷聊天发来一条看不懂的消息，已忽略");
+                selection::diagnostic(&format!("{view} 视图发来一条看不懂的消息，已忽略"));
                 return;
             };
-            if message["kind"] != "send" {
-                return;
-            }
-            let Some(text) = message["text"].as_str() else {
-                return;
-            };
-            let text = text.trim().to_owned();
-            if text.is_empty() {
-                return;
-            }
-            // 处理器在界面线程上被调，可以直接走 ask；它自己起工作线程。
             APP.with(|slot| {
-                if let Some(app) = slot.get() {
-                    unsafe { app.ask(chat::Ask::Chat, vault::Entry::Quick, "quick", &text) };
+                let Some(app) = slot.get() else {
+                    return;
+                };
+                unsafe {
+                    match view {
+                        "quick" => {
+                            if message["kind"] != "send" {
+                                return;
+                            }
+                            let Some(text) = message["text"].as_str() else {
+                                return;
+                            };
+                            let text = text.trim().to_owned();
+                            if text.is_empty() {
+                                return;
+                            }
+                            // 处理器在界面线程上被调，可以直接走 ask；它自己起工作线程。
+                            app.ask(chat::Ask::Chat, vault::Entry::Quick, "quick", &text);
+                        }
+                        "full" => full::handle(app, &message),
+                        other => {
+                            selection::diagnostic(&format!("页面消息来自未知视图（{other}）"));
+                        }
+                    }
                 }
             });
         })
@@ -1045,17 +1117,17 @@ impl Panel {
     }
 
     /// 挂上 WebView 渲染层。失败就保持原生 `EDIT` 当兜底，不挡窗口。
-    unsafe fn attach(&self, html: &str) -> bool {
+    unsafe fn attach(&self, html: &str, view: &'static str) -> bool {
         if self.view.borrow().is_some() {
             return true;
         }
         let mut client = RECT::default();
         GetClientRect(self.window, &mut client);
-        let Some(view) = build_view(self.window, html, client.right, client.bottom) else {
+        let Some(render) = build_view(self.window, html, client.right, client.bottom, view) else {
             selection::diagnostic("小窗的 WebView 起不来，退回纯文本正文");
             return false;
         };
-        *self.view.borrow_mut() = Some(view);
+        *self.view.borrow_mut() = Some(render);
         // WebView 铺满正文区，原生 EDIT 留着但藏起来，两条路不打架。
         ShowWindow(self.body, SW_HIDE);
         self.layout();
@@ -1201,6 +1273,24 @@ unsafe extern "system" fn window_proc(
             WM_CLOSE if window == app.control => {
                 // 主窗口关闭只隐藏；真正退出走托盘菜单。
                 ShowWindow(window, SW_HIDE);
+            }
+            WM_CLOSE if window == app.full.window() => {
+                // 完整窗口关闭也只隐藏，会话内容留着。
+                ShowWindow(window, SW_HIDE);
+            }
+            WM_SIZE if window == app.full.window() => full::layout(app),
+            WM_DPICHANGED if window == app.full.window() => {
+                let rect = &*(lparam as *const RECT);
+                SetWindowPos(
+                    window,
+                    null_mut(),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                full::layout(app);
             }
             tray::MESSAGE if window == app.control => match wparam as u32 {
                 WM_RBUTTONUP | WM_LBUTTONUP => {

@@ -56,7 +56,7 @@ pub fn placeholder(text: &str) -> String {
     format!("<p class=\"placeholder\">{}</p>", escape(text))
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
@@ -82,7 +82,7 @@ pub fn page(body: &str, appearance: Appearance) -> String {
 ///
 /// 抽出来是因为快捷聊天要在正文下面再放一个输入框——外壳只有一份，
 /// 免得两套配色慢慢漂开。
-fn document(inner: &str, extra: &str, appearance: Appearance) -> String {
+pub(crate) fn document(inner: &str, extra: &str, appearance: Appearance) -> String {
     let palette = appearance.palette();
     let css = format!(
         ":root{{--bg:{bg};--surface:{surface};--raised:{raised};--fg:{fg};\

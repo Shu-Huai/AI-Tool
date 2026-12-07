@@ -53,6 +53,29 @@ pub fn begin(
     vault.append(&session.id, Role::User, text, at)
 }
 
+/// 继续某一个指定会话（完整窗口用）：只认 id，不看恢复槽。
+///
+/// 与 `begin` 的唯一差别是「续哪个会话」：`begin` 按入口槽位在 180 秒内自动续，
+/// 而这里续的是用户从历史里点开的那一个，不能被槽位或时间窗改写。
+/// 顺序与 `begin` 相同：先定本轮 `run_id`，再追加用户消息。
+/// 找不到这个会话时返回 `Ok(None)`，交给调用方提示。
+pub fn continue_with(
+    vault: &mut Vault,
+    id: &str,
+    run_id: &str,
+    text: &str,
+    at: u64,
+) -> vault::Result<Option<Session>> {
+    let Some(session) = vault.load(id)? else {
+        return Ok(None);
+    };
+    if session.run.is_running() {
+        vault.finish_run(&session.id, RunPhase::Failed, Some(INTERRUPTED), at)?;
+    }
+    vault.begin_run(id, run_id, at)?;
+    vault.append(id, Role::User, text, at).map(Some)
+}
+
 /// 生成成功：先追加答复，再标完成。
 /// 顺序不能反，否则会出现「完成但没有答复」。
 /// 两步各落一次盘，中间崩溃会留下「有答复但仍生成中」——下次复用按中断处理，不会丢内容。
@@ -375,5 +398,59 @@ mod tests {
 
         let read = vault.load(&session.id).expect("读").expect("存在");
         assert_eq!(read.run.phase, RunPhase::Completed, "已完成不能被覆盖成取消");
+    }
+
+    #[test]
+    fn continue_with_reopens_the_chosen_session_without_a_slot() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let first = begin(&mut vault, Entry::Translate, "第一段", "1", 1_000).expect("开始");
+
+        // 完整窗口从历史里点开旧会话：既没有槽位，也可能早过了 180 秒。
+        let again = continue_with(&mut vault, &first.id, "2", "接着问", 1_000 + 999_000)
+            .expect("续上")
+            .expect("会话存在");
+
+        assert_eq!(again.id, first.id, "必须复用点开的那个会话，不能被槽位改写");
+        assert_eq!(again.run.run_id, "2", "新一轮要换成本轮的 run_id");
+        assert_eq!(again.run.phase, RunPhase::Streaming);
+        assert_eq!(again.messages.len(), 2);
+        assert_eq!(again.messages[1].role, Role::User);
+        assert_eq!(again.messages[1].text, "接着问");
+        assert_eq!(
+            again.messages[1].run_id.as_deref(),
+            Some("2"),
+            "用户消息要盖本轮的章"
+        );
+    }
+
+    #[test]
+    fn continue_with_an_unknown_id_says_there_is_nothing_to_continue() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+
+        // 格式合法但磁盘上没有这个会话，才是「没有可续的会话」。
+        let found = continue_with(&mut vault, "0000000003e8-00", "1", "你好", 1_000).expect("不报错");
+
+        assert!(found.is_none());
+    }
+
+    #[test]
+    fn continue_with_folds_a_stale_streaming_round_first() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let first = begin(&mut vault, Entry::Quick, "问", "2", 1_000).expect("开始");
+        drop(vault);
+
+        // 重新打开模拟上次进程被杀：会话停在 Streaming，没有槽位。
+        let mut vault = scratch.reopen();
+        let again = continue_with(&mut vault, &first.id, "3", "再问", 9_000)
+            .expect("续上")
+            .expect("会话存在");
+
+        // 旧轮先按中断收尾再开新轮，最终只剩本轮这一个活着的 run。
+        assert_eq!(again.run.run_id, "3");
+        assert_eq!(again.run.phase, RunPhase::Streaming);
+        assert_eq!(again.messages.len(), 2);
     }
 }
