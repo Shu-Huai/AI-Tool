@@ -124,11 +124,25 @@ pub fn page(body: &str, appearance: Appearance) -> String {
          table{{border-collapse:collapse;margin:0 0 var(--space-3)}}\
          th,td{{border:1px solid var(--border);padding:var(--space-1) var(--space-2)}}\
          ::selection{{background:var(--selection)}}\
-         </style></head><body>{body}</body></html>",
+         </style></head><body><main id=\"content\">{body}</main></body></html>",
         scheme = match appearance {
             Appearance::Dark => "dark",
             Appearance::Light => "light",
         },
+    )
+}
+
+/// 把已有页面的正文换成这段 HTML，并滚到底。
+///
+/// 流式输出每 30 毫秒来一段，整页重载会闪，所以只换 `<main>` 的内容。
+/// 正文用 `serde_json` 转义成 JS 字符串字面量——模型输出里带引号、
+/// 换行、`</script>` 都是常态，手拼字符串一定会漏。
+pub fn update_script(body: &str) -> String {
+    let literal = serde_json::to_string(body).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        "(function(){{var m=document.getElementById('content');\
+         if(m){{m.innerHTML={literal};}}\
+         window.scrollTo(0,document.body.scrollHeight);}})()"
     )
 }
 
@@ -154,6 +168,22 @@ mod tests {
     }
 
     #[test]
+    fn update_script_targets_the_content_element() {
+        let script = update_script("<p>x</p>");
+        assert!(script.contains("getElementById('content')"), "{script}");
+        assert!(script.contains(r#""<p>x</p>""#), "{script}");
+    }
+
+    #[test]
+    fn update_script_escapes_quotes_and_newlines() {
+        // 正文里出现引号与换行是常态，拼错就是整页白屏。
+        let script = update_script("他说 \"行\"\n第二行");
+        assert!(script.contains(r#"\"行\""#), "{script}");
+        assert!(script.contains(r#"\n"#), "{script}");
+        assert!(!script.contains("他说 \"行\"\n第二行\n"), "正文不该原样落进脚本");
+    }
+
+    #[test]
     fn raw_html_is_shown_as_text_not_run() {
         let html = markdown("<script>alert(1)</script>");
         assert!(
@@ -172,6 +202,7 @@ mod tests {
     #[test]
     fn page_embeds_the_body_and_theme_colors() {
         let html = page("<p>hello</p>", Appearance::Dark);
+        assert!(html.contains("<main id=\"content\"><p>hello</p></main>"), "{html}");
         assert!(html.contains("<p>hello</p>"), "{html}");
         assert!(html.contains("#0b0a12"), "深色背景色没进来：{html}");
         assert!(html.contains("color-scheme\" content=\"dark\""), "{html}");

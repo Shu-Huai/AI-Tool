@@ -143,6 +143,8 @@ struct Panel {
     window: HWND,
     pin_button: HWND,
     body: HWND,
+    /// 渲染层。起不来时为 None，正文退回 `body` 里的原生 `EDIT`。
+    view: RefCell<Option<wry::WebView>>,
     pinned: Cell<bool>,
     size: Cell<(i32, i32)>,
 }
@@ -370,6 +372,15 @@ fn run() -> std::io::Result<()> {
                 binding: RefCell::new(None),
                 audience: RefCell::new(audience::Audience::new()),
             });
+        });
+
+        // 渲染层要在 App 装好之后才建：起不来时窗口照常显示，正文退回纯文本。
+        APP.with(|slot| {
+            if let Some(app) = slot.get() {
+                let appearance = app.appearance();
+                let _ = app.result.attach(appearance);
+                let _ = app.quick.attach(appearance);
+            }
         });
 
         // 状态行要在 App 装好之后才能拿到 Painter，所以放在这里而不是建控件时。
@@ -647,8 +658,8 @@ impl App {
         let id = self.run.get() + 1;
         self.run.set(id);
         self.record_session(entry, &id.to_string(), text);
-        set_text(
-            self.result.body,
+        self.result.show(
+            &render::placeholder(ask.placeholder()),
             &live::compose("", ask.placeholder(), None),
         );
         let (sender, receiver) = mpsc::channel();
@@ -672,6 +683,14 @@ impl App {
     }
 
     /// 把网络线程攒下的事件搬进正文。定时器每轮调一次。
+    /// 系统配色决定页面用哪套变量。
+    fn appearance(&self) -> render::Appearance {
+        match self.painter.theme().mode() {
+            theme::Mode::Dark => render::Appearance::Dark,
+            theme::Mode::Light => render::Appearance::Light,
+        }
+    }
+
     /// 执行托盘菜单命令。退出是这里唯一的出口。
     unsafe fn command(&self, command: tray::Command) {
         match command {
@@ -739,7 +758,7 @@ impl App {
         let views = self.audience.borrow().listening(run);
         for view in views {
             match view {
-                "result" => set_text(self.result.body, text),
+                "result" => self.result.show(&render::markdown(text), text),
                 other => {
                     // 订阅了一个还不存在的视图说明接线漏了，写进诊断文件而不是静默。
                     selection::diagnostic(&format!("订阅的视图没有出口（{other}）"));
@@ -775,7 +794,8 @@ impl App {
 
     /// 没开跑就失败的情况（没配置、配置读不出来），直接把原因写进面板。
     unsafe fn finish_error(&self, action: &str, reason: &str) {
-        set_text(self.result.body, &live::compose("", "", Some(reason)));
+        self.result
+            .show(&render::placeholder(reason), &live::compose("", "", Some(reason)));
         set_text(
             self.result.window,
             &self.painter.title(&format!("{action} · 划词结果")),
@@ -867,6 +887,35 @@ impl App {
     }
 }
 
+/// 在已有窗口里建一个子 WebView。
+///
+/// wry 要的是 `HasWindowHandle`，而主程序手里只有一个裸 `HWND`，
+/// 所以借一个 `WindowHandle` 传进去；生命周期只覆盖 build 那一瞬。
+unsafe fn build_view(
+    window: HWND,
+    html: &str,
+    width: i32,
+    height: i32,
+) -> Option<wry::WebView> {
+    let raw = raw_window_handle::Win32WindowHandle::new(std::num::NonZeroIsize::new(
+        window as isize,
+    )?);
+    let handle = raw_window_handle::WindowHandle::borrow_raw(
+        raw_window_handle::RawWindowHandle::Win32(raw),
+    );
+    wry::WebViewBuilder::new()
+        .with_html(html)
+        .with_bounds(wry::Rect {
+            position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(0, 0)),
+            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(
+                width.max(1) as u32,
+                height.max(1) as u32,
+            )),
+        })
+        .build_as_child(&handle)
+        .ok()
+}
+
 impl Panel {
     unsafe fn create(title: &str, text: &str, edit_style: u32) -> std::io::Result<Self> {
         let window = create_window(
@@ -932,9 +981,57 @@ impl Panel {
             window,
             pin_button,
             body,
+            view: RefCell::new(None),
             pinned: Cell::new(false),
             size: Cell::new(ui::metric::PANEL_SIZE),
         })
+    }
+
+    /// 挂上 WebView 渲染层。失败就保持原生 `EDIT` 当兜底，不挡窗口。
+    unsafe fn attach(&self, appearance: render::Appearance) -> bool {
+        if self.view.borrow().is_some() {
+            return true;
+        }
+        let mut client = RECT::default();
+        GetClientRect(self.window, &mut client);
+        let shell = render::page("", appearance);
+        let Some(view) = build_view(self.window, &shell, client.right, client.bottom) else {
+            selection::diagnostic("小窗的 WebView 起不来，退回纯文本正文");
+            return false;
+        };
+        *self.view.borrow_mut() = Some(view);
+        // WebView 铺满正文区，原生 EDIT 留着但藏起来，两条路不打架。
+        ShowWindow(self.body, SW_HIDE);
+        self.layout();
+        true
+    }
+
+    /// 把正文换掉：有渲染层就走 HTML，没有就退回纯文本。
+    unsafe fn show(&self, html: &str, plain: &str) {
+        if let Some(view) = self.view.borrow().as_ref() {
+            let _ = view.evaluate_script(&render::update_script(html));
+            return;
+        }
+        set_text(self.body, plain);
+    }
+
+    /// 把渲染层的客户区尺寸对齐到当前窗口。
+    unsafe fn fit_view(&self) {
+        let slot = self.view.borrow();
+        let Some(view) = slot.as_ref() else {
+            return;
+        };
+        let mut client = RECT::default();
+        GetClientRect(self.window, &mut client);
+        let dpi = GetDpiForWindow(self.window).max(96);
+        let inset = scaled(ui::metric::PANEL_INSET, dpi);
+        let row = scaled(ui::metric::PANEL_ROW, dpi);
+        let width = (client.right - inset * 2).max(1) as u32;
+        let height = (client.bottom - row - inset).max(1) as u32;
+        let _ = view.set_bounds(wry::Rect {
+            position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(inset, row)),
+            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(width, height)),
+        });
     }
 
     unsafe fn open(&self, point: POINT) {
@@ -971,6 +1068,7 @@ impl Panel {
             (client.bottom - row - inset).max(1),
             1,
         );
+        self.fit_view();
     }
 
     unsafe fn toggle_pin(&self) {

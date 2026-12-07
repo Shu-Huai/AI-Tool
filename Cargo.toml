@@ -24,3 +24,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
 ] }
 pulldown-cmark = "0.13"
+# 小窗与完整窗口的渲染层。只取 wry 不取 Tauri：事件循环由我们自己跑
+# （tao 要独占主线程，`run_iteration` 已在 2.13 标了 deprecated）。
+wry = "0.58"
+raw-window-handle = "0.6"
