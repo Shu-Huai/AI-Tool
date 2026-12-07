@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod audience;
 mod chat;
 mod clipboard;
 mod ia2;
