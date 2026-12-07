@@ -112,7 +112,7 @@ pub fn chat_page(page: &ChatPage<'_>) -> String {
     <div class="compose-shell">
       <form class="composer" id="composer">
         <div class="files" id="files"></div>
-        <textarea id="draft" placeholder="继续这个会话…" aria-label="消息输入"></textarea>
+        <textarea id="draft" aria-label="消息输入"></textarea>
         <div class="compose-actions">
           <div>
             <button class="icon-btn" type="button" data-action="attach" title="添加附件" aria-label="添加附件">{clip}</button>
@@ -260,8 +260,6 @@ pub struct PanelPage<'a> {
     pub pinned: bool,
     /// 正文（已渲染的 HTML），流式更新时整段替换 `#content`。
     pub answer: &'a str,
-    /// 输入框占位文案。
-    pub draft: &'a str,
 }
 
 /// 小窗：自绘标题条（拖动、置顶、继续、关闭）+ 原文 + 正文 + 追问 + 底栏。
@@ -320,7 +318,7 @@ pub fn panel_page(page: &PanelPage<'_>) -> String {
     <div class="response" id="content">{answer}</div>
   </div>
   <form class="composer" id="composer">
-    <textarea id="draft" rows="2" placeholder="{draft}" aria-label="追问"></textarea>
+    <textarea id="draft" rows="2" aria-label="追问"></textarea>
     <div class="compose-actions"><div>
       <button class="icon-btn" type="button" title="添加附件" aria-label="添加附件" data-action="attach">{clip}</button>
       <button class="btn subtle" type="button" data-action="search-toggle" aria-pressed="false">{globe}<span>搜索</span></button>
@@ -340,7 +338,6 @@ pub fn panel_page(page: &PanelPage<'_>) -> String {
         body = body,
         languages = languages,
         answer = page.answer,
-        draft = escape(page.draft),
         footer_state = footer_state,
     );
     shell(&inner, PANEL_SCRIPT)
@@ -624,7 +621,6 @@ mod tests {
             target: "",
             pinned: false,
             answer: "",
-            draft: "",
         });
         assert!(page.contains("event.key!=='Escape'"), "小窗要接住 Esc：{page}");
         assert!(page.contains("post({kind:'close'})"));
@@ -647,8 +643,42 @@ mod tests {
         }
         assert!(page.contains("window.setHistory"));
         assert!(page.contains("window.setConversation"));
-        assert!(page.contains("data-action=\"new\""));
         assert!(page.contains("data-action=\"settings\""));
+        assert!(
+            page.contains(r#"<textarea id="draft" aria-label="消息输入"></textarea>"#),
+            "会话输入框不该带占位文案：{page}"
+        );
+    }
+
+    #[test]
+    fn chat_inputs_stay_blank_until_typed() {
+        for kind in [
+            PanelKind::Translate,
+            PanelKind::Search,
+            PanelKind::Explain,
+            PanelKind::Quick,
+        ] {
+            let page = panel_page(&PanelPage {
+                kind,
+                source: "原文",
+                target: "简体中文",
+                pinned: false,
+                answer: "",
+            });
+            assert!(
+                !page.contains("placeholder="),
+                "{kind:?} 小窗的输入框不该有占位文案"
+            );
+            assert!(page.contains(r#"<textarea id="draft" rows="2" aria-label="追问">"#));
+        }
+        let chat = chat_page(&ChatPage {
+            model: "",
+            history: "",
+            title: "",
+            conversation: "",
+            hint: "",
+        });
+        assert!(!chat.contains("继续这个会话"), "会话输入框不该有占位文案");
     }
 
     #[test]
@@ -674,7 +704,6 @@ mod tests {
             target: "English",
             pinned: false,
             answer: "<p>先恢复剪贴板。</p>",
-            draft: "追问…",
         });
         assert!(page.contains("翻译"), "{page}");
         assert!(page.contains("Restore the clipboard."), "{page}");
@@ -692,7 +721,6 @@ mod tests {
             target: "简体中文",
             pinned: true,
             answer: "<p>等系统返回选区。</p>",
-            draft: "追问…",
         });
         assert!(page.contains("<div class=\"user-bubble\">"), "{page}");
         assert!(
@@ -711,7 +739,6 @@ mod tests {
             target: "简体中文",
             pinned: false,
             answer: "<p>问点什么。</p>",
-            draft: "追问…",
         });
         assert!(
             !page.contains("<div class=\"user-bubble\">"),

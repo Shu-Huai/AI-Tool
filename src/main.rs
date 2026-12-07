@@ -729,7 +729,6 @@ impl App {
             target: &target,
             pinned: panel.pinned.get(),
             answer,
-            draft: "追问…",
         })
     }
 
