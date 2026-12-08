@@ -763,6 +763,7 @@ mod tests {
             ],
             references: Vec::new(),
             attachments: Vec::new(),
+            written: 0,
         }
     }
 
