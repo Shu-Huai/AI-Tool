@@ -10,6 +10,7 @@ const paths = {
   copy: '<rect x="8" y="8" width="11" height="11" rx="2"/><path d="M15 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>',
   pin: '<path d="m15 3 6 6-2 2-2-1-4 4v3l-2 2-7-7 2-2h3l4-4-1-2zm-7 13-5 5"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  chevron: '<path d="m6 9 6 6 6-6"/>',
   min: '<path d="M6 12h12"/>',
   max: '<rect x="6" y="6" width="12" height="12" rx="1"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="m10 4 4 0 .6 2 2 .9 2-.7 2 3.4-1.5 1.5v2l1.5 1.5-2 3.4-2-.7-2 .9-.6 2h-4l-.6-2-2-.9-2 .7-2-3.4 1.5-1.5v-2L3.4 9.6l2-3.4 2 .7 2-.9z"/>',
@@ -26,7 +27,9 @@ const paths = {
   power: '<path d="M12 3v9M7 6a7 7 0 1 0 10 0"/>',
 };
 const icon = (name) => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${paths[name] || paths.chat}</svg>`;
-const mark = '<span class="mark" aria-hidden="true"></span>';
+const mark = '<span class="mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 0 15.6 8.16 24 12 15.6 15.6 12 24 8.16 15.6 0 12 8.16 8.16Z"/></svg></span>';
+const select = (attributes, options) => `<span class="select-wrap"><select ${attributes}>${options}</select>${icon('chevron')}</span>`;
+const checkbox = (checked = false, toggle = false) => `<span class="check-wrap${toggle ? ' switch-wrap' : ''}"><input type="checkbox"${toggle ? ' role="switch"' : ''}${checked ? ' checked' : ''}>${icon('check')}</span>`;
 const tabs = [
   ['chat','完整窗口'],['selection','划词浮条'],['translate','翻译'],['search','搜索'],
   ['explain','解释'],['quick','快捷聊天'],['settings','设置'],['sync','同步冲突'],['tray','托盘'],
@@ -43,6 +46,7 @@ let files = [];
 let pinned = new Set();
 let threadDrafts = new Map();
 let activeTimer;
+let quickHotkey = 'Ctrl+F1';
 const inputSource = 'Restore the original clipboard before showing results. The history cleanup runs in the background.';
 const translated = '先恢复原来的剪贴板，再显示结果。剪贴板历史清理在后台进行。';
 const noteSource = '为什么恢复剪贴板后，Win+V 里还有可能留下刚复制的文字？';
@@ -108,7 +112,7 @@ function fullWindow() {
   <p class="history-group" style="margin-top:16px">更早</p>${rows(history.slice(4))}
   <div class="side-footer">${button('设置','settings','gear','subtle')}</div></aside>
   <section class="conversation"><div class="topline"><h1>${headings[from]}</h1>
-    <label class="sub">模型 <select class="btn line-btn model" aria-label="模型"><option>DeepSeek Chat</option><option>自定义模型</option></select></label></div>
+    <label class="sub">模型 ${select('class="btn line-btn model" aria-label="模型"', '<option>DeepSeek Chat</option><option>自定义模型</option>')}</label></div>
   <div class="feed">${from==='new' ? '' : `<div class="user-row"><div class="user-bubble">${question[from]}</div></div><div class="assistant-row">${mark}<div class="response">${answer[from]}${from==='search'?sourceLinks():''}
   <div class="response-toolbar">${smallButton('copy','复制回复','copy')}</div></div></div>`}${extras(from)}</div>
   <div class="compose-shell">${composer()}<div class="compose-meta"><span>Enter 发送 · Shift + Enter 换行</span></div></div>
@@ -116,7 +120,7 @@ function fullWindow() {
 }
 
 function underlay(selected) {
-  return `<article class="mock-doc"><header><span>${icon('book')}　原型开发笔记</span><span>—　□　×</span></header><div class="doc-body">
+  return `<article class="mock-doc"><header><span>${icon('book')}　原型开发笔记</span><span class="mock-controls">${icon('min')}${icon('max')}${icon('close')}</span></header><div class="doc-body">
     <div class="doc-label">桌面集成</div><h2>Clipboard and selection</h2>
     <p>When an application does not expose selected text, the selection tool may copy the text briefly and restore the previous clipboard content.</p>
     <p>${selected ? `<mark>${inputSource}</mark>` : inputSource}</p>
@@ -126,10 +130,14 @@ function underlay(selected) {
 
 function panel(key) {
   const title = {translate:'翻译',search:'搜索',explain:'解释',quick:'快捷聊天'}[key];
-  const languages = '<div class="languages"><label><select aria-label="源语言"><option>自动检测 · 英文</option><option>中文</option><option>英文</option></select></label> → <label><select aria-label="目标语言"><option>简体中文</option><option>英文</option><option>日语</option></select></label></div>';
+  const languages = `<div class="languages">
+    ${select('aria-label="源语言"', '<option>自动检测 · 英文</option><option>中文</option><option>英文</option>')}
+    ${icon('arrow')}
+    ${select('aria-label="目标语言"', '<option>简体中文</option><option>英文</option><option>日语</option>')}
+  </div>`;
   return `<article class="float ${key==='quick'?'quick':''}" aria-label="${title}">${chrome(title,true)}
   <div class="float-body">${key==='quick' ? `<div class="user-row"><div class="user-bubble">${question.quick}</div></div>` :
-     `<details class="source-box" open><summary>原文</summary>${question[key]}</details>`}
+     `<details class="source-box" open><summary>${icon('chevron')}原文</summary>${question[key]}</details>`}
   ${key==='translate' ? languages : ''}
   <div class="response">${answer[key]}${key==='search'?sourceLinks():''}</div>${extras(key)}${composer(true)}</div>
   <footer class="float-footer"><span class="sub">${pinned.has(key) ? '已置顶 · Esc 关闭' : 'Esc 关闭'}</span>
@@ -140,7 +148,7 @@ function desktop(key) {
   const toolbar = `<div class="selection-bar" aria-label="选区操作">${mark}${button('翻译','translate','language','soft')}
     ${button('搜索','search','find')}${button('解释','explain','book')}${smallButton('close','关闭浮条','hide')}</div>`;
   const tray = `<div class="tray"><div class="tray-head">${mark}AI Tool</div><button class="side-row" data-action="chat">${icon('open')} 打开完整窗口</button>
-    <button class="side-row" data-action="quick">${icon('chat')} 快捷聊天 <kbd style="margin-left:auto;color:var(--muted)">Ctrl+F1</kbd></button>
+    <button class="side-row" data-action="quick">${icon('chat')} 快捷聊天 <kbd style="margin-left:auto;color:var(--muted)">${quickHotkey}</kbd></button>
     <button class="side-row" data-action="settings">${icon('gear')} 设置</button><button class="side-row tray-quit" data-action="hide">${icon('power')} 退出</button></div>`;
   return `<section class="mock-desktop ${key==='tray'?'tray-desktop':''}">${underlay(key==='selection'||key==='translate')}
     <div class="taskbar"><div class="task-icons">${icon('max')}${icon('find')}${icon('folder')}<button class="icon-btn" title="系统托盘" aria-label="系统托盘" data-action="tray">${mark}</button></div><div class="task-clock">14:08<br>2026-12-07</div></div>
@@ -152,20 +160,22 @@ const group = (heading, body) => `<section class="settings-section"><h2>${headin
 const value = (content, type = 'text') => `<input type="${type}" value="${esc(content)}">`;
 const settingTabs = [['model','模型与搜索','gear'],['language','翻译','language'],['keys','快捷键与窗口','keyboard'],['sync','WebDAV 同步','sync']];
 function preferences() {
+  const probe = label => `<div class="probe-row">${button(label,'probe','sync','line-btn')}<span class="sub" role="status"></span></div>`;
   const sections = {
     model: group('模型供应商',
       field('API 端点', value('https://api.example.com/v1','url')) + field('API Key', '<div class="field-control"><input value="sample-key-only" type="password"><button class="btn line-btn" data-action="reveal" type="button">显示</button></div>') +
-      field('模型', value('deepseek-chat')) + field('额外请求参数', value('{"enable_thinking": false}'), '示例字段。实际参数按供应商填写。')) +
-      group('搜索工具', field('Tavily MCP', value('https://mcp.tavily.com/mcp/','url')) + field('Tavily Key', value('sample-search-key','password'))),
-    language: group('默认翻译语言', field('源语言','<select><option>自动检测</option><option>中文</option><option>英文</option></select>') +
-      field('目标语言','<select><option>根据源语言自动选择</option><option>简体中文</option><option>英文</option></select>','中文默认译成英文，其余默认译成中文。')) +
-      group('输出', field('保留段落与列表','<input type="checkbox" checked>') + field('首次翻译关闭推理','<input type="checkbox" checked>')),
-    keys: group('全局快捷键', field('快捷聊天', value('Ctrl+F1')) + field('恢复最近会话', '<input type="text" value="3 分钟" readonly>','关闭后计时。超时仍可从历史打开。')) +
-      group('浮窗', field('默认固定浮窗','<input type="checkbox">') + field('非固定窗口失焦关闭','<input type="checkbox" checked>')),
+      field('模型', value('deepseek-chat')) +
+      field('快捷功能禁用思考', checkbox(true,true), '用于快捷聊天、翻译、搜索和解释。完整窗口使用供应商默认设置。') +
+      probe('检测模型连通性') + probe('检测多模态（图片）')) +
+      group('联网搜索', field('Tavily API Key', value('sample-search-key','password')) + probe('检测搜索连通性')),
+    language: group('默认翻译语言', field('源语言', select('', '<option>自动检测</option><option>中文</option><option>英文</option>')) +
+      field('目标语言', select('', '<option>根据源语言自动选择</option><option>简体中文</option><option>英文</option>'),'中文默认译成英文，其余默认译成中文。')),
+    keys: group('全局快捷键', field('快捷聊天', `<input data-hotkey value="${quickHotkey}" readonly>`, '点击框后按下组合键。')) +
+      group('浮窗', field('恢复最近会话', '<input type="number" min="0" step="1" value="180">', '单位为秒，0 表示关闭自动恢复。')),
     sync: group('服务器',
       field('WebDAV 地址', value('https://dav.example.com/ai-tool/','url')) +
       field('用户名', value('desktop')) + field('WebDAV 密码', value('example-password','password')) +
-      field('自动同步','<input type="checkbox" checked>')) + '<p class="notice">同步配置包含模型 API Key。使用受信任的 WebDAV 服务。</p>' +
+      field('自动同步', checkbox(true))) + '<p class="notice">同步配置包含模型 API Key。使用受信任的 WebDAV 服务。</p>' +
       group('快捷键冲突', '<p class="field">本机保留现有快捷键，选择后再更新配置。</p><div class="conflict-choices"><label><input type="radio" name="conflict" checked> 本机 · Ctrl+F3</label><label><input type="radio" name="conflict"> 远端 · Ctrl+F2</label></div>'),
   };
   const title = settingTabs.find(([key])=>key===setting)?.[1] || '模型与搜索';
@@ -173,7 +183,6 @@ function preferences() {
     <button class="side-row back" data-action="chat">${icon('back')} 返回会话</button>${settingTabs.map(([key,label,i])=>
       `<button class="side-row" aria-current="${key===setting}" data-setting="${key}">${icon(i)}${label}</button>`).join('')}</nav>
     <section class="preferences"><h1>${title}</h1>${sections[setting] || sections.model}<footer class="prefs-footer"><span id="settings-status" class="sub" role="status"></span>
-      ${button(setting==='sync'?'测试连接':'测试端点','test','sync','line-btn')}
       ${button(setting==='sync'?'应用所选值':'保存设置','save',null,'solid')}</footer></section></div></article>`;
 }
 
@@ -182,7 +191,7 @@ function update() {
   $('#screens').innerHTML = tabs.map(([key,label]) => `<a href="?screen=${key}" data-go="${key}" aria-current="${key===screen?'page':'false'}">${label}</a>`).join('');
   if (params.has('sheet')) {
     $('#stage').innerHTML = `<section class="gallery"><h1>AI Tool · 界面图集</h1><div class="gallery-grid">${gallery.map(([key,label]) =>
-      `<figure><a href="screens/${key}.png"><img src="screens/${key}.png" width="540" height="338" alt="${label}"><figcaption>${label} ↗</figcaption></a></figure>`).join('')}</div></section>`;
+      `<figure><a href="screens/${key}.png"><img src="screens/${key}.png" width="540" height="338" alt="${label}"><figcaption>${label} ${icon('open')}</figcaption></a></figure>`).join('')}</div></section>`;
     return;
   }
   $('#stage').innerHTML = hiddenWindow && ['chat','settings','sync'].includes(screen) ? desktop('tray') :
@@ -229,7 +238,7 @@ document.addEventListener('click', (event) => {
     }
     case 'maximize': $('.window')?.classList.toggle('wide'); break;
     case 'reveal': { const input=item.previousElementSibling; input.type=input.type==='password'?'text':'password'; item.textContent=input.type==='password'?'显示':'隐藏'; break; }
-    case 'test': $('#settings-status').textContent='原型演示，未连接服务'; break;
+    case 'probe': item.closest('.probe-row').querySelector('[role=status]').textContent='原型演示，未连接服务'; break;
     case 'save': $('#settings-status').textContent='已在当前演示中应用'; break;
   }
 });
@@ -248,8 +257,21 @@ document.addEventListener('change', ({target}) => {
   }
 });
 document.addEventListener('keydown',(event) => {
+  const key=/^[a-z0-9]$|^F(?:[1-9]|10|11)$/i.test(event.key)?event.key.toUpperCase():
+    /^Digit[0-9]$/.test(event.code)?event.code.slice(-1):'';
+  const combination=key&&(event.ctrlKey||event.altKey)&&!event.metaKey&&!event.getModifierState('AltGraph')?
+    [event.ctrlKey&&'Ctrl',event.altKey&&'Alt',event.shiftKey&&'Shift',key].filter(Boolean).join('+'):'';
+  if (event.target.matches('[data-hotkey]') && event.key!=='Tab') {
+    event.preventDefault();
+    if (combination) {
+      event.target.value=quickHotkey=combination;
+      $('#settings-status').textContent='快捷键已在演示中生效';
+    }
+    if (combination || event.key==='Escape') event.target.blur();
+    return;
+  }
   if (event.key==='Escape' && !['chat','settings','sync'].includes(screen)) { hiddenWindow=true; update(); }
-  if (event.ctrlKey && event.key==='F1') { event.preventDefault(); go('quick'); $('.composer textarea')?.focus(); }
+  if (combination===quickHotkey) { event.preventDefault(); go('quick'); $('.composer textarea')?.focus(); }
   if (event.key==='Enter' && !event.shiftKey && event.target.matches('.composer textarea')) { event.preventDefault(); event.target.form.requestSubmit(); }
 });
 document.addEventListener('submit',(event) => {

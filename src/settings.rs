@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 /// 配置文件的结构版本，与 WebDAV 同步的兼容性判断相关。
 pub const SCHEMA: u32 = 1;
+pub const DEFAULT_RESTORE_SECONDS: u32 = 180;
 
 /// 写进配置里的默认端点。用户可以在 JSON 里改。
 const DEFAULT_ENDPOINT: &str = "https://api.commandcode.ai/provider/v1";
@@ -31,18 +32,16 @@ pub struct Settings {
     pub model: String,
     /// 翻译的目标语言，写进提示词。
     pub language: String,
-    /// 传给网关的 `reasoning_effort`。这个网关认 `"off"` 关推理，
-    /// 认不出 `"none"`（会 400）；关不掉时推理内容会占满 `max_tokens`。
+    pub source_language: String,
+    pub quick_hotkey: String,
+    pub restore_seconds: u32,
+    pub quick_disable_thinking: bool,
+    pub tavily_api_key: String,
+    /// 随旧版配置保留，当前版本的请求由发起窗口及快捷功能开关决定。
     pub reasoning: String,
     /// 单次回复的 token 上限。推理算在里面，所以不能给太小。
     pub max_tokens: u32,
-    /// 原样并进请求体的供应商扩展参数。
-    ///
-    /// 这是需求里「允许用户覆盖供应商扩展字段，基础请求字段有明确优先级」
-    /// 的落点：基础请求体由程序拼好，这里的每一键深合并到最后，同一键冲突
-    /// 时以这里为准。典型用法 `{"reasoning_effort": "off"}`——这个网关只认
-    /// `"off"` 关推理，而通用库默认发 `"none"`（会被 400 拒），只能靠这一层
-    /// 盖掉。留空表示不加任何扩展参数。
+    /// 兼容旧版 WebDAV 和本地设置，当前版本的请求不读取此字段。
     pub provider_params: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -53,15 +52,76 @@ impl Default for Settings {
             endpoint: DEFAULT_ENDPOINT.to_owned(),
             api_key: String::new(),
             model: DEFAULT_MODEL.to_owned(),
-            language: "简体中文".to_owned(),
-            reasoning: "off".to_owned(),
+            language: "auto".to_owned(),
+            source_language: "auto".to_owned(),
+            quick_hotkey: crate::hotkey::DEFAULT.to_owned(),
+            restore_seconds: DEFAULT_RESTORE_SECONDS,
+            quick_disable_thinking: true,
+            tavily_api_key: String::new(),
+            reasoning: String::new(),
             max_tokens: 2048,
             provider_params: serde_json::Map::new(),
         }
     }
 }
 
+/// 仅识别一整句换译指令，含有额外要求的内容仍可交给会话处理。
+pub fn requested_translation_language(text: &str) -> Option<&'static str> {
+    let text = text.trim().trim_end_matches(['。', '.', '！', '!']).trim_end();
+    let lower = text.to_ascii_lowercase();
+    let text = ["请帮我", "麻烦", "请", "帮我"].iter()
+        .find_map(|prefix| lower.strip_prefix(*prefix)).unwrap_or(&lower).trim_start();
+    let text = ["把这段", "把这句", "把原文", "将原文"].iter()
+        .find_map(|prefix| text.strip_prefix(*prefix)).unwrap_or(text).trim_start();
+    let language = [
+        "重新翻译成", "再翻译成", "翻译成", "翻译为", "改译成", "换译成",
+        "翻成", "译成", "换成", "改成", "translate it to ", "translate this to ",
+        "translate into ", "translate to ",
+    ].iter().find_map(|prefix| text.strip_prefix(*prefix))?.trim();
+    match language {
+        "德文" | "德语" | "german" | "deutsch" => Some("Deutsch"),
+        "英文" | "英语" | "english" => Some("English"),
+        "中文" | "汉语" | "简中" | "简体中文" | "简体" | "chinese" | "simplified chinese" => Some("简体中文"),
+        "繁中" | "繁体中文" | "繁體中文" | "繁体" | "traditional chinese" => Some("繁體中文"),
+        "日文" | "日语" | "日本語" | "japanese" => Some("日本語"),
+        "韩文" | "韩语" | "한국어" | "korean" => Some("한국어"),
+        "法文" | "法语" | "français" | "french" => Some("français"),
+        "西班牙文" | "西班牙语" | "español" | "spanish" => Some("español"),
+        "俄文" | "俄语" | "русский" | "russian" => Some("русский"),
+        _ => None,
+    }
+}
+
 impl Settings {
+    pub fn translation_source(&self, text: &str) -> &str {
+        if self.source_language != "auto" && !self.source_language.is_empty() {
+            return &self.source_language;
+        }
+        if text.chars().any(|ch| matches!(ch, '\u{3041}'..='\u{30fa}' | '\u{ff66}'..='\u{ff9f}')) {
+            return "日本語";
+        }
+        if text.chars().any(|ch| matches!(ch, '\u{ac00}'..='\u{d7a3}')) {
+            return "한국어";
+        }
+        let han = text.chars().filter(|ch| matches!(ch, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{323af}')).count();
+        let latin = text.chars().filter(|ch| ch.is_ascii_alphabetic()).count();
+        if han != 0 && han.saturating_mul(2) >= latin {
+            return "中文";
+        }
+        "auto"
+    }
+
+    pub fn translation_target(&self, text: &str) -> &str {
+        if self.language != "auto" && !self.language.is_empty() {
+            return &self.language;
+        }
+        if matches!(self.translation_source(text), "中文" | "简体中文" | "繁體中文") {
+            "English"
+        } else {
+            "简体中文"
+        }
+    }
+
     /// 配置文件该放哪：`%APPDATA%\AI Tool\settings.json`。
     ///
     /// 取不到 `APPDATA` 时退回当前目录，宁可放在旁边也不让程序起不来。
@@ -111,30 +171,26 @@ impl Settings {
         !self.api_key.trim().is_empty() && !self.endpoint.trim().is_empty()
     }
 
-    /// 最终交给模型层的扩展参数，带固定优先级。
-    ///
-    /// 优先级从低到高：模型层自己的默认 → `reasoning` 字段（当
-    /// `reasoning_effort` 发）→ `provider_params`（逐键覆盖，用户赢）。
-    /// 这样老配置文件只改 `reasoning` 就够用，需要更细的控制时再动
-    /// `provider_params`，两处写同一个键时以 `provider_params` 为准。
-    pub fn extra_params(&self) -> Option<serde_json::Value> {
-        let mut params = serde_json::Map::new();
-        let reasoning = self.reasoning.trim();
-        if !reasoning.is_empty() {
-            params.insert(
-                "reasoning_effort".to_owned(),
-                serde_json::Value::String(reasoning.to_owned()),
-            );
-        }
-        for (key, value) in &self.provider_params {
-            params.insert(key.clone(), value.clone());
-        }
-        if params.is_empty() {
-            None
-        } else {
-            Some(serde_json::Value::Object(params))
-        }
+    pub fn search_configured(&self) -> bool {
+        !self.tavily_api_key.trim().is_empty()
     }
+
+    pub fn restore_millis(&self) -> u64 {
+        u64::from(self.restore_seconds) * 1_000
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn translation_direction_uses_local_text_and_respects_overrides() {
+    let mut settings = Settings::default();
+    assert_eq!(settings.translation_target("你好，世界"), "English");
+    assert_eq!(settings.translation_target("Hello, world"), "简体中文");
+    assert_eq!(settings.translation_target("日本語の文章です"), "简体中文");
+    settings.source_language = "English".to_owned();
+    assert_eq!(settings.translation_target("你好"), "简体中文");
+    settings.language = "日本語".to_owned();
+    assert_eq!(settings.translation_target("你好"), "日本語");
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -159,6 +215,18 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_language_command_must_match_the_entire_message() {
+        for input in ["翻译成德文", "请把这段翻成德语。", "translate to German", "换成 Deutsch！"] {
+            assert_eq!(requested_translation_language(input), Some("Deutsch"), "{input}");
+        }
+        assert_eq!(requested_translation_language("再翻译成英语"), Some("English"));
+        assert_eq!(requested_translation_language("将原文译成繁体中文"), Some("繁體中文"));
+        for input in ["如何翻译成德文？", "翻译成德文并解释语法", "翻译成德文：这是新文本", "德文", "翻成未知语"] {
+            assert_eq!(requested_translation_language(input), None, "{input}");
+        }
+    }
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn scratch(name: &str) -> PathBuf {
@@ -183,7 +251,8 @@ mod tests {
         assert_eq!(settings.schema, SCHEMA);
         assert_eq!(settings.endpoint, DEFAULT_ENDPOINT);
         assert_eq!(settings.model, DEFAULT_MODEL);
-        assert_eq!(settings.reasoning, "off");
+        assert!(settings.quick_disable_thinking);
+        assert_eq!(settings.restore_millis(), 180_000);
         assert!(!settings.is_configured(), "默认没有密钥，不应被当成已配置");
         let _ = fs::remove_dir_all(dir);
     }
@@ -196,6 +265,8 @@ mod tests {
             api_key: "user-abc".to_owned(),
             language: "English".to_owned(),
             max_tokens: 512,
+            restore_seconds: 90,
+            quick_disable_thinking: false,
             ..Settings::default()
         };
         original.save_to(&path).expect("应能写入");
@@ -294,40 +365,11 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_field_lowers_to_reasoning_effort() {
-        let settings = Settings {
-            reasoning: "off".to_owned(),
-            ..Settings::default()
-        };
-        assert_eq!(
-            settings.extra_params(),
-            Some(serde_json::json!({"reasoning_effort": "off"}))
-        );
-    }
-
-    #[test]
-    fn provider_params_beat_the_reasoning_field_on_the_same_key() {
-        let mut params = serde_json::Map::new();
-        // 故意跟 reasoning 写反：扩展参数必须赢，否则「用户质覆盖」名不副实。
-        params.insert("reasoning_effort".to_owned(), "high".into());
-        let settings = Settings {
-            reasoning: "off".to_owned(),
-            provider_params: params,
-            ..Settings::default()
-        };
-        assert_eq!(
-            settings.extra_params(),
-            Some(serde_json::json!({"reasoning_effort": "high"})),
-            "同名键应以 provider_params 为准"
-        );
-    }
-
-    #[test]
-    fn no_reasoning_and_no_params_means_no_extension() {
-        let settings = Settings {
-            reasoning: String::new(),
-            ..Settings::default()
-        };
-        assert_eq!(settings.extra_params(), None, "都没配时不应发扩展参数");
+    fn old_settings_get_defaults_for_the_new_controls() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "reasoning": "high", "provider_params": {"reasoning_effort": "high"}
+        })).unwrap();
+        assert_eq!(settings.restore_seconds, DEFAULT_RESTORE_SECONDS);
+        assert!(settings.quick_disable_thinking);
     }
 }

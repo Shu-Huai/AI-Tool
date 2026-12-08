@@ -18,7 +18,7 @@
 
 ## 文件版本与本地状态
 
-远端 JSON 可使用下面的结构。字段名及取值是建议格式，尚未成为落盘协议。
+远端 JSON 使用下面的结构，示例仅列出部分设置字段。
 
 ```json
 {
@@ -26,8 +26,11 @@
   "document_id": "4cc8afa1-a713-4e3c-89fa-5590a17756ea",
   "revision": 7,
   "settings": {
-    "hotkeys": { "quick_chat": "Ctrl+F2" },
-    "translation": { "source_language": "auto", "target_language": "auto" }
+    "schema": 1,
+    "quick_hotkey": "Ctrl+F2",
+    "source_language": "auto",
+    "language": "auto",
+    "provider_params": { "reasoning_effort": "off" }
   }
 }
 ```
@@ -36,7 +39,7 @@
 
 ## 自动同步与并发
 
-1. 本地修改先原子持久化，并标记待同步。启动、联网恢复、设置变更后的防抖任务和定时拉取可以触发同步。同一份配置使用串行同步任务。
+1. 本地修改先原子持久化。开启自动同步后，启动、保存设置以及每 60 秒的定时任务会安排同步。断网时保留本机修改，恢复后由定时任务重试。界面可手动触发同步，同一时间只运行一个任务。
 2. `GET` 取得最新 JSON 和 ETag。现有文件用最近确认的基线、本机值和远端值逐字段三方合并。只有一侧修改时采用该侧，两侧改成同一值时自动合并，两侧改成不同值时记录冲突。
 3. 首次创建使用 `PUT` 加 `If-None-Match: *`。更新使用 `PUT` 加 `If-Match` 和刚读到的强 ETag。其他设备抢先写入时，服务端预期返回 `412`，客户端重新读取、合并、带条件重试。服务端不提供可靠的强 ETag 或忽略条件写入时，保留本地修改并暂停自动上传。 [HTTP 条件请求 RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#name-preconditions) · [WebDAV RFC 4918](https://www.rfc-editor.org/rfc/rfc4918)
 4. 发生冲突的字段暂不覆盖远端，设备可继续使用自己的有效本地值。无冲突字段仍可合并。重新拉取或上传其他字段时，继续保留冲突字段双方的值与原共同基线。用户选定结果后，针对最新远端状态再做一次带条件写入，成功后将冲突标记为已解决。

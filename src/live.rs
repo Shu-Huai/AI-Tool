@@ -4,9 +4,11 @@
 //! 这里只放纯逻辑（拼文本、判终态），不碰任何窗口句柄，方便单测。
 
 use crate::chat::{Ask, Event};
+use crate::vault::{Reference, TranslationDirection};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// 把一次生成的输出拼成面板正文。
 ///
@@ -39,11 +41,15 @@ pub enum Step {
 pub struct Live {
     pub id: u64,
     pub ask: Ask,
+    /// 原文所在轮次。重译的请求 ID 与原文轮次不同。
+    pub translation: Option<(TranslationDirection, String)>,
     receiver: Receiver<Event>,
     stop: Arc<AtomicBool>,
     answer: String,
-    note: Option<String>,
     finished: bool,
+    last_checkpoint: Option<Instant>,
+    references: Vec<Reference>,
+    references_changed: bool,
 }
 
 impl Live {
@@ -51,11 +57,14 @@ impl Live {
         Live {
             id,
             ask,
+            translation: None,
             receiver,
             stop,
             answer: String::new(),
-            note: None,
             finished: false,
+            last_checkpoint: None,
+            references: Vec::new(),
+            references_changed: false,
         }
     }
 
@@ -68,8 +77,32 @@ impl Live {
         self.stop.store(true, Ordering::Relaxed);
     }
 
-    pub fn text(&self) -> String {
-        compose(&self.answer, self.ask.placeholder(), self.note.as_deref())
+    pub fn progress(&self) -> &'static str {
+        if self.references.is_empty() {
+            self.ask.placeholder()
+        } else {
+            "正在根据来源整理答案…"
+        }
+    }
+
+    pub fn partial(&self) -> &str {
+        &self.answer
+    }
+
+    pub fn changed_references(&mut self) -> Option<&[Reference]> {
+        std::mem::take(&mut self.references_changed).then_some(self.references.as_slice())
+    }
+
+    pub fn references(&self) -> &[Reference] {
+        &self.references
+    }
+
+    pub fn checkpoint_due(&mut self) -> bool {
+        if self.answer.is_empty() || self.last_checkpoint.is_some_and(|at| at.elapsed() < Duration::from_millis(700)) {
+            return false;
+        }
+        self.last_checkpoint = Some(Instant::now());
+        true
     }
 
     /// 把通道里积压的事件全部吸收掉。返回本批里最需要处理的那一步。
@@ -78,8 +111,22 @@ impl Live {
     /// 终态优先——否则会先按半截内容重画一次再覆盖。
     pub fn absorb(&mut self) -> Option<Step> {
         let mut step = None;
-        while let Ok(event) = self.receiver.try_recv() {
+        loop {
+            let event = match self.receiver.try_recv() {
+                Ok(event) => event,
+                Err(TryRecvError::Disconnected) if !self.finished => {
+                    self.finished = true;
+                    return Some(Step::Failed("模型连接中断。".to_owned()));
+                }
+                Err(_) => break,
+            };
             match event {
+                Event::Sources(id, references) if id == self.id && !self.finished => {
+                    self.references = references;
+                    self.references_changed = true;
+                    step = Some(Step::Repaint);
+                }
+                Event::Sources(_, _) => {},
                 Event::Delta(id, text) => {
                     if id != self.id || self.finished {
                         continue;
@@ -95,9 +142,8 @@ impl Live {
                     }
                     // 终态里带着全文，以它为准，防止中间丢过某一批增量。
                     self.answer = answer;
-                    self.note = note;
                     self.finished = true;
-                    step = Some(Step::Done(self.answer.clone(), self.note.clone()));
+                    step = Some(Step::Done(self.answer.clone(), note));
                 }
                 Event::Failed(id, reason) => {
                     if id != self.id || self.finished {
@@ -129,9 +175,19 @@ mod tests {
         sender.send(Event::Delta(3, "敏捷的".to_owned())).unwrap();
         sender.send(Event::Delta(3, "棕色狐狸".to_owned())).unwrap();
         assert_eq!(live.absorb(), Some(Step::Repaint));
-        assert_eq!(live.text(), "敏捷的棕色狐狸");
+        assert_eq!(live.partial(), "敏捷的棕色狐狸");
         // 通道已经空了，再吸一次没有新东西。
         assert_eq!(live.absorb(), None);
+    }
+
+    #[test]
+    fn disconnected_worker_keeps_chunks_received_before_the_error() {
+        let (mut live, sender) = live(3);
+        sender.send(Event::Delta(3, "半截正文".to_owned())).unwrap();
+        drop(sender);
+        assert!(matches!(live.absorb(), Some(Step::Failed(_))));
+        assert_eq!(live.partial(), "半截正文");
+        assert!(live.is_finished());
     }
 
     #[test]
@@ -144,7 +200,7 @@ mod tests {
         // 同一批里给了终态，就直接报终态，不先画半截再覆盖。
         assert_eq!(live.absorb(), Some(Step::Done("完整答复".to_owned(), None)));
         assert!(live.is_finished());
-        assert_eq!(live.text(), "完整答复");
+        assert_eq!(live.partial(), "完整答复");
     }
 
     #[test]
@@ -158,7 +214,7 @@ mod tests {
             .unwrap();
         let _ = live.absorb();
         // 增量只是显示用，终态才作数。
-        assert_eq!(live.text(), "网关给的全文");
+        assert_eq!(live.partial(), "网关给的全文");
     }
 
     #[test]
@@ -170,7 +226,23 @@ mod tests {
             .unwrap();
         assert_eq!(live.absorb(), None);
         assert!(!live.is_finished());
-        assert_eq!(live.text(), Ask::Translate.placeholder());
+        assert!(live.partial().is_empty());
+        assert_eq!(live.progress(), Ask::Translate.placeholder());
+    }
+
+    #[test]
+    fn search_moves_to_writing_as_soon_as_sources_arrive() {
+        let (sender, receiver) = channel();
+        let mut live = Live::start(6, Ask::Search, receiver, Arc::new(AtomicBool::new(false)));
+        assert_eq!(live.progress(), "正在搜索…");
+        sender.send(Event::Sources(6, vec![Reference {
+            title: "文档".to_owned(),
+            url: "https://example.invalid".to_owned(),
+            run_id: "6".to_owned(),
+        }])).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert!(live.partial().is_empty());
+        assert_eq!(live.progress(), "正在根据来源整理答案…");
     }
 
     #[test]

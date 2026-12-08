@@ -1,0 +1,112 @@
+/* Shared by the desktop WebView and the interactive prototype. */
+.select-wrap {
+  position: relative;
+  display: inline-grid;
+  align-items: center;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.field .select-wrap { display: grid; }
+.select-wrap > select {
+  appearance: none;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 32px;
+  padding: 4px 30px 4px 10px;
+  border: 1px solid var(--field, var(--line));
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.select-wrap > select:disabled {
+  background: var(--sidebar);
+  color: var(--muted);
+  cursor: default;
+}
+.select-wrap > .ico {
+  position: absolute;
+  inline-size: 14px;
+  block-size: 14px;
+  inset-inline-end: 9px;
+  color: var(--muted);
+  pointer-events: none;
+}
+.select-wrap > select:disabled + .ico { opacity: .6; }
+
+@supports (appearance: base-select) and selector(::picker(select)) {
+  .select-wrap > select, .select-wrap > select::picker(select) { appearance: base-select; }
+  .select-wrap > select::picker-icon { display: none; }
+  .select-wrap > select:open {
+    border-color: var(--primary);
+  }
+  .select-wrap > select:open + .ico {
+    color: var(--primary-strong);
+    transform: rotate(180deg);
+  }
+  .select-wrap > select::picker(select) {
+    box-sizing: border-box;
+    inline-size: max(144px, anchor-size(self-inline));
+    min-inline-size: 0;
+    max-inline-size: calc(100dvw - 16px);
+    max-block-size: min(264px, 48dvh);
+    margin-block: 5px;
+    padding: 4px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--scroll-thumb, var(--field)) transparent;
+    border: 1px solid var(--field, var(--line));
+    border-radius: 10px;
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: 0 6px 22px color-mix(in srgb, var(--ink) 14%, transparent);
+  }
+  .select-wrap option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 7px;
+    min-block-size: 30px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    overflow-wrap: anywhere;
+  }
+  .select-wrap option:enabled:hover, .select-wrap option:focus-visible {
+    background: var(--accent-surface, var(--sidebar));
+  }
+  .select-wrap option:focus-visible {
+    outline: 1px solid var(--primary);
+    outline-offset: -1px;
+  }
+  .select-wrap option:checked {
+    background: var(--primary-soft);
+    color: var(--primary-strong);
+  }
+  .select-wrap option:disabled {
+    color: var(--muted);
+    cursor: default;
+  }
+  .select-wrap option::checkmark { display: none; }
+  .select-wrap option:checked::checkmark {
+    content: "";
+    display: block;
+    order: 1;
+    flex: none;
+    inline-size: 14px;
+    block-size: 14px;
+    background-color: currentColor;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='m5 12 4 4L19 6' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  }
+  @media (forced-colors: active) {
+    .select-wrap option:checked {
+      border: 1px solid Highlight;
+    }
+    .select-wrap option:checked::checkmark {
+      background-color: Highlight;
+      forced-color-adjust: none;
+    }
+  }
+}

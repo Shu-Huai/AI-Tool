@@ -1,0 +1,236 @@
+//! 单设备的配置同步调度，网络运行在后台线程，设置由主线程应用。
+
+use crate::settings::Settings;
+use crate::webdav::{Choice, Config, Device, Outcome};
+use serde_json::{json, Value};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+const POLL: Duration = Duration::from_secs(60);
+const DEBOUNCE: Duration = Duration::from_millis(700);
+
+struct Reply {
+    sent: Settings,
+    device: Device,
+    result: Result<Outcome, String>,
+}
+
+pub struct Controller {
+    device: RefCell<Device>,
+    status: RefCell<String>,
+    running: Cell<bool>,
+    due: Cell<Option<Instant>>,
+    sender: Sender<Reply>,
+    receiver: Receiver<Reply>,
+}
+
+impl Controller {
+    pub fn new() -> Self {
+        let (device, status) = match Device::load() {
+            Ok(device) => (device, "尚未同步。".to_owned()),
+            Err(error) => (Device::default(), error),
+        };
+        let due = device.config.enabled.then(Instant::now);
+        let (sender, receiver) = mpsc::channel();
+        Self {
+            device: RefCell::new(device),
+            status: RefCell::new(status),
+            running: Cell::new(false),
+            due: Cell::new(due),
+            sender, receiver,
+        }
+    }
+
+    pub fn configure(&self, config: Config, password: Option<&str>) -> Result<(), String> {
+        if self.running.get() {
+            return Err("当前正在同步，完成后可以修改连接配置。".to_owned());
+        }
+        let enabled = config.enabled;
+        let mut next = self.device.borrow().clone();
+        next.configure(config, password)?;
+        next.save()?;
+        self.device.replace(next);
+        self.set_status(if enabled { "连接已保存，等待自动同步。" } else { "连接已保存，自动同步未启用。" });
+        self.due.set(enabled.then(Instant::now));
+        Ok(())
+    }
+
+    pub fn local_changed(&self) {
+        if self.device.borrow().config.enabled {
+            self.due.set(Some(Instant::now() + DEBOUNCE));
+        }
+    }
+
+    pub fn request(&self, settings: Settings, choices: BTreeMap<String, Choice>) -> Result<(), String> {
+        if self.running.get() {
+            return Err("当前同步尚未结束。".to_owned());
+        }
+        let mut device = self.device.borrow().clone();
+        if device.config.url.is_empty() {
+            return Err("请先保存 WebDAV 地址。".to_owned());
+        }
+        if choices.keys().any(|path| !device.conflicts().iter().any(|conflict| &conflict.path == path)) {
+            return Err("冲突列表已变化，请重新选择。".to_owned());
+        }
+        self.running.set(true);
+        self.due.set(None);
+        self.set_status("正在连接 WebDAV…");
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let result = device.sync(&settings, &choices);
+            let _ = sender.send(Reply { sent: settings, device, result });
+        });
+        Ok(())
+    }
+
+    pub fn poll(
+        &self,
+        current: impl FnOnce() -> Option<Settings>,
+        apply: impl FnOnce(Settings) -> Result<Option<String>, String>,
+    ) -> bool {
+        if let Ok(reply) = self.receiver.try_recv() {
+            self.running.set(false);
+            let mut next_delay = POLL;
+            let outcome = reply.result.and_then(|outcome| {
+                let current = current().ok_or("无法读取本机设置。")?;
+                if reply.sent != current {
+                    next_delay = DEBOUNCE;
+                }
+                let merged = reapply_local(&reply.sent, &current, &outcome.settings)?;
+                let warning = if merged != current { apply(merged)? } else { None };
+                reply.device.save()?;
+                let count = reply.device.conflicts().len();
+                self.device.replace(reply.device);
+                let status = if count == 0 {
+                    "同步完成。".to_owned()
+                } else {
+                    format!("已同步可合并的设置，仍有 {count} 项冲突。")
+                };
+                let notes: Vec<_> = [Some(status), outcome.warning, warning].into_iter().flatten().collect();
+                Ok(notes.join(" "))
+            });
+            match outcome {
+                Ok(status) | Err(status) => self.set_status(&status),
+            }
+            self.due.set(self.device.borrow().config.enabled.then(|| Instant::now() + next_delay));
+            return true;
+        }
+        if !self.running.get() && self.due.get().is_some_and(|due| due <= Instant::now()) {
+            let result = current().ok_or_else(|| "无法读取本机设置。".to_owned())
+                .and_then(|settings| self.request(settings, BTreeMap::new()));
+            if let Err(error) = result {
+                self.set_status(&error);
+                self.due.set(Some(Instant::now() + POLL));
+            }
+            return true;
+        }
+        false
+    }
+
+    fn set_status(&self, text: &str) {
+        self.status.replace(text.to_owned());
+    }
+
+    pub fn view(&self, configure: bool) -> Value {
+        let device = self.device.borrow();
+        let conflicts: Vec<_> = device.conflicts().iter().map(|conflict| json!({
+            "path":conflict.path,
+            "label":field_label(&conflict.path),
+            "local":display_value(&conflict.path, conflict.local.as_ref()),
+            "remote":display_value(&conflict.path, conflict.remote.as_ref()),
+        })).collect();
+        json!({
+            "configure":configure,
+            "url":device.config.url,
+            "username":device.config.username,
+            "enabled":device.config.enabled,
+            "hasPassword":device.has_password(),
+            "running":self.running.get(),
+            "status":*self.status.borrow(),
+            "conflicts":conflicts,
+        })
+    }
+}
+
+fn field_label(path: &str) -> &str {
+    match path {
+        "/endpoint" => "模型端点",
+        "/api_key" => "模型 API Key",
+        "/tavily_api_key" => "Tavily API Key",
+        "/model" => "模型",
+        "/reasoning" => "推理强度",
+        "/quick_hotkey" => "快捷聊天热键",
+        "/restore_seconds" => "恢复最近会话时长（秒）",
+        "/quick_disable_thinking" => "快捷功能禁用思考",
+        "/language" => "译文语言",
+        "/source_language" => "源语言",
+        path => path,
+    }
+}
+
+fn display_value(path: &str, value: Option<&Value>) -> String {
+    let Some(value) = value else { return "已删除".to_owned(); };
+    let secret = matches!(path, "/api_key" | "/tavily_api_key")
+        || (path.starts_with("/provider_params") && value.is_string())
+        || path.is_empty() || value.is_object() || value.is_array();
+    if secret {
+        if value.as_str() == Some("") { "未填写".to_owned() } else { "已设置（内容隐藏）".to_owned() }
+    } else {
+        value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())
+    }
+}
+
+/// 同步期间本机发生的编辑优先保留，其余字段可正常合并。
+fn reapply_local(base: &Settings, current: &Settings, merged: &Settings) -> Result<Settings, String> {
+    fn rebase(base: Option<&Value>, current: Option<&Value>, merged: Option<&Value>) -> Option<Value> {
+        if base == current {
+            return merged.cloned();
+        }
+        if let (Some(Value::Object(base)), Some(Value::Object(current)), Some(Value::Object(merged))) =
+            (base, current, merged)
+        {
+            let keys: BTreeSet<_> = base.keys().chain(current.keys()).chain(merged.keys()).collect();
+            let fields = keys.into_iter().filter_map(|key| {
+                rebase(base.get(key), current.get(key), merged.get(key)).map(|value| (key.clone(), value))
+            }).collect();
+            return Some(Value::Object(fields));
+        }
+        current.cloned()
+    }
+
+    let encode = |settings: &Settings| serde_json::to_value(settings).map_err(|_| "无法合并本机设置。".to_owned());
+    let values = [encode(base)?, encode(current)?, encode(merged)?];
+    let settings = rebase(Some(&values[0]), Some(&values[1]), Some(&values[2])).ok_or("设置合并结果为空。")?;
+    serde_json::from_value(settings).map_err(|_| "无法读回合并后的设置。".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edit_during_sync_survives_while_unrelated_remote_values_are_applied() {
+        let original = Settings::default();
+        let mut current = original.clone();
+        current.model = "local-new".to_owned();
+        current.provider_params.insert("custom".to_owned(), 2.into());
+        let mut remote = original.clone();
+        remote.language = "English".to_owned();
+        remote.provider_params.insert("other".to_owned(), 3.into());
+        let result = reapply_local(&original, &current, &remote).unwrap();
+        assert_eq!(result.model, "local-new");
+        assert_eq!(result.language, "English");
+        assert_eq!(result.provider_params["custom"], 2);
+        assert_eq!(result.provider_params["other"], 3);
+    }
+
+    #[test]
+    fn conflict_values_for_credentials_are_never_rendered() {
+        for path in ["/api_key", "/tavily_api_key", "/provider_params/token", ""] {
+            assert!(!display_value(path, Some(&json!("synthetic-secret"))).contains("synthetic-secret"));
+        }
+        assert_eq!(display_value("/quick_hotkey", Some(&json!("Ctrl+F2"))), "Ctrl+F2");
+    }
+}

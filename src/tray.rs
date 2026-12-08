@@ -5,15 +5,16 @@
 use std::cell::RefCell;
 use std::mem::size_of;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, SetForegroundWindow,
-    TrackPopupMenu, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-    WM_APP,
+    CreateIconFromResourceEx, HICON, LoadIconW, IDI_APPLICATION, WM_APP,
 };
+
+mod menu;
+pub use menu::{menu_message, popup};
 
 /// 托盘图标发回窗口的消息号。
 pub const MESSAGE: u32 = WM_APP + 16;
@@ -48,6 +49,24 @@ pub fn command_from(lparam: LPARAM) -> Option<Command> {
 thread_local! {
     /// 托盘图标只能有一个；重复 add 会留下一堆删不掉的僵尸。
     static ADDED: RefCell<bool> = const { RefCell::new(false) };
+    static APP_ICON: HICON = load_icon();
+}
+
+fn load_icon() -> HICON {
+    // app.ico 只有一帧，22 字节的目录后是 Win32 图标资源。
+    let frame = &include_bytes!("../assets/app.ico")[22..];
+    unsafe {
+        let icon = CreateIconFromResourceEx(frame.as_ptr(), frame.len() as u32, 1, 0x0003_0000, 0, 0, 0);
+        if icon.is_null() {
+            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+        } else {
+            icon
+        }
+    }
+}
+
+pub fn icon() -> HICON {
+    APP_ICON.with(|icon| *icon)
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -61,8 +80,7 @@ fn icon_data(window: HWND) -> NOTIFYICONDATAW {
     data.uID = ICON_ID;
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = MESSAGE;
-    // 用系统默认应用图标，省掉自带 .ico 资源。
-    data.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), 32512 as *const u16) };
+    data.hIcon = icon();
     let tip = wide(tooltip_default());
     let take = tip.len().min(data.szTip.len());
     data.szTip[..take].copy_from_slice(&tip[..take]);
@@ -96,42 +114,6 @@ pub fn remove(window: HWND) {
     data.uFlags = 0;
     unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
     ADDED.with(|added| *added.borrow_mut() = false);
-}
-
-/// 在鼠标位置弹菜单，返回用户选了什么。
-///
-/// 返回 `None` 表示用户点了空白处取消。`SetForegroundWindow` 不是装饰：
-/// 少了它菜单会在点击别处后不消失。
-pub fn popup(window: HWND) -> Option<Command> {
-    unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return None;
-        }
-        let open = wide("打开完整窗口");
-        let quick = wide("快捷聊天\tCtrl+F1");
-        let settings = wide("设置");
-        let quit = wide("退出");
-        AppendMenuW(menu, MF_STRING, OPEN_ID, open.as_ptr());
-        AppendMenuW(menu, MF_STRING, QUICK_ID, quick.as_ptr());
-        AppendMenuW(menu, MF_STRING, SETTINGS_ID, settings.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(menu, MF_STRING, QUIT_ID, quit.as_ptr());
-        let mut point = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut point);
-        SetForegroundWindow(window);
-        let picked = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-            point.x,
-            point.y,
-            0,
-            window,
-            std::ptr::null(),
-        );
-        DestroyMenu(menu);
-        command_from(picked as isize as LPARAM)
-    }
 }
 
 #[cfg(test)]

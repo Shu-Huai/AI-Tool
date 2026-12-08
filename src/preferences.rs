@@ -1,4 +1,4 @@
-//! 设置窗口：模型、语言、密钥、同步，四组一页。
+//! 设置窗口：模型、翻译、快捷键与同步四个分类。
 //!
 //! 和完整窗口一样，首次打开才建；关掉只是隐藏。保存写回
 //! `%APPDATA%\AI Tool\settings.json`，界面里显示的都是这份文件的真值。
@@ -15,22 +15,58 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 /// 设置窗口的逻辑尺寸（原型 1120 宽，但设置页不需要那么宽）。
 const SIZE: (i32, i32) = (980, 700);
 
-/// 后台「测试端点」跑完后回界面线程的消息。
+/// 后台检测跑完后回界面线程的消息。
 pub const PROBE_DONE: u32 = WM_APP + 3;
 
-/// 「测试端点」的结果先放这儿，界面线程收到消息再来取。
-///
-/// 不能用 `APP` 这个 thread_local：工作线程看不到界面线程的那一份。
-static PROBE: std::sync::Mutex<Option<Result<String, String>>> = std::sync::Mutex::new(None);
+#[derive(Clone, Copy)]
+pub enum Probe {
+    Model,
+    Vision,
+    Search,
+}
 
-/// 取走最近一次探测结果；没有就返回 `None`。
-pub fn take_probe() -> Option<Result<String, String>> {
-    PROBE.lock().ok().and_then(|mut slot| slot.take())
+impl Probe {
+    const ALL: [Self; 3] = [Self::Model, Self::Vision, Self::Search];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Vision => "vision",
+            Self::Search => "search",
+        }
+    }
+
+    fn progress(self) -> &'static str {
+        match self {
+            Self::Model => "正在检测模型连通性…",
+            Self::Vision => "正在发送内置测试图片…",
+            Self::Search => "正在检测 Tavily 搜索…",
+        }
+    }
+
+    async fn run(self, settings: &Settings) -> Result<String, String> {
+        match self {
+            Self::Model | Self::Vision => crate::chat::probe_model(settings, matches!(self, Self::Vision)).await,
+            Self::Search => {
+                let sources = crate::tavily::search(&settings.tavily_api_key, "Windows clipboard Microsoft Support").await?;
+                Ok(format!("搜索连通性检测通过，收到 {} 条结果。", sources.len()))
+            }
+        }
+    }
+}
+
+type ProbeResult = (Probe, Result<String, String>);
+static PROBES: std::sync::Mutex<Vec<ProbeResult>> = std::sync::Mutex::new(Vec::new());
+
+pub fn take_probes() -> Vec<ProbeResult> {
+    PROBES.lock().map(|mut items| std::mem::take(&mut *items)).unwrap_or_default()
 }
 
 pub struct Preferences {
     window: Cell<HWND>,
     view: RefCell<Option<wry::WebView>>,
+    testing: [Cell<bool>; 3],
+    capturing_shortcut: Cell<bool>,
 }
 
 impl Preferences {
@@ -38,11 +74,17 @@ impl Preferences {
         Self {
             window: Cell::new(null_mut()),
             view: RefCell::new(None),
+            testing: Default::default(),
+            capturing_shortcut: Cell::new(false),
         }
     }
 
     pub fn window(&self) -> HWND {
         self.window.get()
+    }
+
+    pub fn capturing_shortcut(&self) -> bool {
+        self.capturing_shortcut.get()
     }
 
     fn run_script(&self, script: &str) {
@@ -54,6 +96,7 @@ impl Preferences {
     fn reload(&self, html: &str) {
         // 设置页每次打开都按当前配置重画：换掉整层渲染比逐字段对齐省事。
         *self.view.borrow_mut() = None;
+        self.capturing_shortcut.set(false);
         let Some(window) = Some(self.window.get()).filter(|window| !window.is_null()) else {
             return;
         };
@@ -68,50 +111,83 @@ impl Preferences {
         }
     }
 
-    pub fn show_status(&self, result: &Result<String, String>) {
+    fn status(&self, page: &str, tone: &str, text: &str) {
+        let args = [page, tone, text].map(|value| serde_json::Value::String(value.to_owned()));
+        self.run_script(&format!("window.setStatus({},{},{});", args[0], args[1], args[2]));
+    }
+
+    pub fn webdav_state(&self, state: &serde_json::Value) {
+        self.run_script(&format!("window.setWebDavState?.({state});"));
+    }
+
+    pub fn apply_settings(&self, settings: &Settings, active_shortcut: Option<&str>) {
+        let active = serde_json::json!(active_shortcut);
+        let fields = serde_json::to_value(settings).unwrap_or_default();
+        self.run_script(&format!("window.applySettingsFields?.({fields},{active});"));
+    }
+
+    fn webdav_error(&self, text: &str) {
+        let text = serde_json::Value::String(text.to_owned());
+        self.run_script(&format!("document.getElementById('dav-status').textContent={text};"));
+    }
+
+    fn probe_status(&self, probe: Probe, tone: &str, text: &str) {
+        let args = [probe.key(), tone, text].map(|value| serde_json::Value::String(value.to_owned()));
+        self.run_script(&format!("window.setProbeStatus?.({},{},{});", args[0], args[1], args[2]));
+    }
+
+    pub fn show_probe(&self, probe: Probe, result: &Result<String, String>) {
+        self.testing[probe as usize].set(false);
         let (tone, text) = match result {
-            Ok(answer) => ("ok", format!("端点可用，模型回了：{answer}")),
-            Err(reason) => ("error", format!("端点连不上：{reason}")),
+            Ok(text) => ("ok", text),
+            Err(error) => ("error", error),
         };
-        let text = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".to_owned());
-        let tone = serde_json::to_string(tone).unwrap_or_else(|_| "\"error\"".to_owned());
-        self.run_script(&format!("window.setStatus({tone},{text});"));
+        self.probe_status(probe, tone, text);
     }
 }
 
 /// 打开设置窗口：已有就前置并刷新，没有就创建。返回是否成功。
 pub fn open(app: &App) -> bool {
+    let visible;
     unsafe {
         if app.preferences.window.get().is_null() && !create(app) {
             return false;
         }
         let window = app.preferences.window.get();
-        ShowWindow(window, SW_SHOWNORMAL);
+        visible = IsWindowVisible(window) != 0;
+        ShowWindow(window, if IsIconic(window) != 0 { SW_RESTORE } else { SW_SHOW });
         let _ = SetForegroundWindow(window);
     }
-    render(app);
+    if !visible {
+        render(app);
+    }
     true
 }
 
 /// 按当前配置重画设置页。
 pub fn render(app: &App) {
     let settings = app.settings().unwrap_or_default();
+    let active_hotkey = app.shortcut_label();
+    let webdav_state = app.sync.view(true).to_string();
     let html = design::settings_page(&SettingsPage {
         endpoint: &settings.endpoint,
         api_key: &settings.api_key,
         model: &settings.model,
-        provider_params: &params_text(&settings),
+        quick_disable_thinking: settings.quick_disable_thinking,
         language: &settings.language,
+        source_language: &settings.source_language,
+        quick_hotkey: &settings.quick_hotkey,
+        restore_seconds: settings.restore_seconds,
+        active_hotkey: active_hotkey.as_deref(),
+        tavily_api_key: &settings.tavily_api_key,
+        webdav_state: &webdav_state,
         status: "",
     });
     app.preferences.reload(&html);
-}
-
-fn params_text(settings: &Settings) -> String {
-    if settings.provider_params.is_empty() {
-        String::new()
-    } else {
-        serde_json::to_string(&settings.provider_params).unwrap_or_default()
+    for probe in Probe::ALL {
+        if app.preferences.testing[probe as usize].get() {
+            app.preferences.probe_status(probe, "wait", probe.progress());
+        }
     }
 }
 
@@ -119,7 +195,40 @@ fn params_text(settings: &Settings) -> String {
 pub fn handle(app: &App, message: &serde_json::Value) {
     match message["kind"].as_str() {
         Some("save") => save(app, message),
-        Some("test") => test(app),
+        Some("probe") => {
+            if let Some(probe) = Probe::ALL.into_iter().find(|probe| message["probe"] == probe.key()) {
+                test(app, message, probe);
+            }
+        }
+        Some("capture-shortcut") => app.preferences.capturing_shortcut.set(message["active"] == true),
+        Some("set-shortcut") => set_shortcut(app, message),
+        Some("webdav-save") => {
+            let config = crate::webdav::Config {
+                url: message["url"].as_str().unwrap_or_default().to_owned(),
+                username: message["username"].as_str().unwrap_or_default().to_owned(),
+                enabled: message["enabled"] == true,
+            };
+            match app.sync.configure(config, message["password"].as_str()) {
+                Ok(()) => app.preferences.webdav_state(&app.sync.view(true)),
+                Err(error) => app.preferences.webdav_error(&error),
+            }
+        }
+        Some("webdav-now" | "webdav-resolve") => {
+            let choices = message["choices"].as_object().into_iter().flatten().filter_map(|(path, value)| {
+                let choice = match value.as_str()? {
+                    "local" => crate::webdav::Choice::Local,
+                    "remote" => crate::webdav::Choice::Remote,
+                    _ => return None,
+                };
+                Some((path.clone(), choice))
+            }).collect();
+            let result = app.settings().ok_or_else(|| "无法读取本机设置。".to_owned())
+                .and_then(|settings| app.sync.request(settings, choices));
+            match result {
+                Ok(()) => app.preferences.webdav_state(&app.sync.view(false)),
+                Err(error) => app.preferences.webdav_error(&error),
+            }
+        }
         Some("chat") => unsafe {
             ShowWindow(app.preferences.window.get(), SW_HIDE);
             app.defer_full();
@@ -133,71 +242,103 @@ pub fn handle(app: &App, message: &serde_json::Value) {
     }
 }
 
-/// 把页面上的值写回配置文件，成功后刷新内存里的那一份。
-fn save(app: &App, message: &serde_json::Value) {
+/// 只合并当前页提交的字段。测试与保存使用同一套模型字段校验。
+fn edited(app: &App, message: &serde_json::Value, page: &str) -> Result<Settings, String> {
     let text = |key: &str| message[key].as_str().unwrap_or("").trim().to_owned();
-    let endpoint = text("endpoint");
-    let api_key = text("api_key");
-    let model = text("model");
-    let language = text("language");
-    if endpoint.is_empty() || model.is_empty() {
-        app.preferences.show_status(&Err("端点与模型都要填。".to_owned()));
-        return;
+    let mut settings = app.settings().ok_or("无法读取本机设置。")?;
+    if page == "language" {
+        settings.language = text("language");
+        settings.source_language = text("source_language");
+        return Ok(settings);
     }
-    let raw = message["provider_params"].as_str().unwrap_or("").trim();
-    let provider_params = if raw.is_empty() {
-        serde_json::Map::new()
-    } else {
-        match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw) {
-            Ok(map) => map,
-            Err(error) => {
-                app.preferences
-                    .show_status(&Err(format!("额外请求参数不是合法的 JSON 对象：{error}")));
-                return;
-            }
-        }
-    };
-    let mut settings = app.settings().unwrap_or_default();
+    if page == "keys" {
+        settings.restore_seconds = text("restore_seconds").parse::<u32>()
+            .map_err(|_| "请输入有效的非负整数秒数，0 表示关闭自动恢复。".to_owned())?;
+        return Ok(settings);
+    }
+    let endpoint = text("endpoint");
+    let model = text("model");
+    if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) || model.is_empty() {
+        return Err("请填写以 HTTP 或 HTTPS 开头的 API 端点，以及模型名称。".to_owned());
+    }
     settings.endpoint = endpoint;
-    settings.api_key = api_key;
+    settings.api_key = text("api_key");
+    settings.tavily_api_key = text("tavily_api_key");
+    if let Some(disabled) = message["quick_disable_thinking"].as_bool() {
+        settings.quick_disable_thinking = disabled;
+    }
     settings.model = model;
-    settings.language = language;
-    settings.provider_params = provider_params;
-    let path = Settings::path();
-    match settings.save_to(&path) {
+    Ok(settings)
+}
+
+fn set_shortcut(app: &App, message: &serde_json::Value) {
+    let result = app.settings().ok_or_else(|| "无法读取本机设置。".to_owned()).and_then(|mut settings| {
+        settings.quick_hotkey = message["quick_hotkey"].as_str().unwrap_or_default().to_owned();
+        app.save_shortcut(settings)
+    });
+    match result {
         Ok(()) => {
-            app.set_settings(settings);
-            app.preferences
-                .show_status(&Ok(format!("已保存到 {}", path.display())));
+            if let Some(key) = app.shortcut_label() {
+                let key = serde_json::Value::String(key);
+                app.preferences.run_script(&format!("window.setHotkey({key});"));
+            }
+            app.preferences.status("keys", "ok", "快捷键已生效。");
         }
-        Err(error) => app
-            .preferences
-            .show_status(&Err(format!("写入 {} 失败：{error}", path.display()))),
+        Err(error) => {
+            app.preferences.run_script("window.finishHotkeyCapture?.();");
+            app.preferences.status("keys", "error", &error);
+        }
     }
 }
 
-/// 真的发一次最小请求，确认端点、密钥、模型三样都对得上。
-fn test(app: &App) {
-    let Some(settings) = app.settings() else {
-        app.preferences.show_status(&Err("读不到配置".to_owned()));
-        return;
+fn save(app: &App, message: &serde_json::Value) {
+    let page = match message["page"].as_str() {
+        Some(page @ ("model" | "language" | "keys")) => page,
+        _ => return,
     };
-    app.preferences
-        .run_script("window.setStatus(\"wait\",\"正在连接端点…\");");
+    let result = edited(app, message, page).and_then(|settings| {
+        settings.save_to(&Settings::path()).map_err(|error| format!("保存失败：{error}"))?;
+        app.set_settings(settings);
+        Ok(())
+    });
+    match result {
+        Ok(()) => app.preferences.status(page, "ok", "设置已保存。"),
+        Err(error) => app.preferences.status(page, "error", &error),
+    }
+}
+
+/// 检测使用当前表单值，允许模型、图片与搜索分别运行。
+fn test(app: &App, message: &serde_json::Value, probe: Probe) {
+    let testing = &app.preferences.testing[probe as usize];
+    if testing.get() {
+        return;
+    }
+    let settings = match if matches!(probe, Probe::Search) {
+        Ok(Settings {
+            tavily_api_key: message["tavily_api_key"].as_str().unwrap_or_default().trim().to_owned(),
+            ..Settings::default()
+        })
+    } else {
+        edited(app, message, "model")
+    } {
+        Ok(settings) => settings,
+        Err(error) => {
+            app.preferences.probe_status(probe, "error", &error);
+            return;
+        }
+    };
+    testing.set(true);
+    app.preferences.probe_status(probe, "wait", probe.progress());
     let control = app.control as isize;
     std::thread::spawn(move || {
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let probe = crate::chat::once(
-            &settings,
-            crate::chat::Ask::Chat,
-            "只回复两个字：可用",
-            &[],
-            &mut |_| {},
-            &stop,
-        )
-        .map(|report| report.answer.trim().to_owned());
-        if let Ok(mut slot) = PROBE.lock() {
-            *slot = Some(probe);
+        let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .map_err(|error| format!("无法启动连通性检测：{error}"))
+            .and_then(|runtime| runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(45), probe.run(&settings)).await
+                    .unwrap_or_else(|_| Err("检测超时，请检查服务地址或网络连接。".to_owned()))
+            }));
+        if let Ok(mut slot) = PROBES.lock() {
+            slot.push((probe, result));
         }
         unsafe { PostMessageW(control as HWND, PROBE_DONE, 0, 0) };
     });

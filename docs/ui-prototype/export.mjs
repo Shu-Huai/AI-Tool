@@ -70,6 +70,16 @@ try {
     await send('Page.navigate', {url:url.href});
     await retry(() => evaluate(`location.search === ${JSON.stringify(url.search)} && document.readyState === 'complete' && !!document.querySelector('#stage').firstElementChild`));
     await send('Runtime.evaluate', {expression:'document.fonts.ready',awaitPromise:true});
+    const svgControls = await evaluate(`(() => {
+      return [...document.querySelectorAll('.icon-btn,button.send')].every(button=>
+        button.getAttribute('aria-label') && button.querySelector('svg[aria-hidden=true]')) &&
+        [...document.querySelectorAll('select')].every(select=>
+          getComputedStyle(select).appearance==='none' && select.nextElementSibling?.matches('svg')) &&
+        [...document.querySelectorAll('input[type=checkbox]')].every(check=>
+          check.nextElementSibling?.matches('svg[aria-hidden=true]')) &&
+        [...document.querySelectorAll('.mark')].every(mark=>mark.querySelector('svg'));
+    })()`);
+    if (!svgControls) throw new Error(`A control is missing its SVG icon: ${query}`);
   }
   await navigate('screen=selection&export=1');
   await evaluate(`document.querySelector('[data-action=translate]').click()`);

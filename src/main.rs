@@ -1,25 +1,31 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod audience;
+mod attachments;
 mod chat;
 mod clipboard;
 mod design;
 mod full;
+mod hotkey;
 mod ia2;
 mod java_bridge;
 mod java_worker;
 mod live;
 mod native_edit;
+mod picker;
 mod preferences;
 mod process;
 mod selection;
 mod session;
 mod tray;
 mod settings;
+mod sync;
+mod tavily;
 mod theme;
 mod ui;
 mod render;
 mod vault;
+mod webdav;
 
 use selection::{Outcome, Report, Request, Selection};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -35,11 +41,15 @@ use windows_sys::core::{w, PCWSTR};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: PCWSTR = w!("AiToolSelectionSpike");
+const CONTROL_TITLE: PCWSTR = w!("AI Tool 划词原型");
+const SHOW_INSTANCE: u32 = WM_APP + 7;
 const MOUSE_DOWN: u32 = WM_APP + 1;
 const MOUSE_UP: u32 = WM_APP + 2;
 const DEFERRED: u32 = WM_APP + 4;
@@ -81,6 +91,14 @@ enum Deferred {
     Full,
     FullSession(String),
     Settings,
+    Attachments { view: &'static str, token: u64, remaining: usize, byte_budget: usize },
+}
+
+struct AttachmentReply {
+    view: &'static str,
+    token: u64,
+    sequence: u64,
+    files: Result<Vec<serde_json::Value>, String>,
 }
 
 #[derive(Clone, Copy)]
@@ -176,8 +194,9 @@ struct Panel {
     kind: Cell<design::PanelKind>,
     /// 原文：小窗重画标题条和原文盒子时要用。
     source: RefCell<String>,
-    /// 这段对话已经说过的轮次（HTML 与纯文本各一份），重开时垫在回答上面。
-    history: RefCell<(String, String)>,
+    session_id: RefCell<Option<String>>,
+    translation_round: RefCell<Option<String>>,
+    transcript: RefCell<PanelTranscript>,
     /// 订阅表里的视图名："result" 或 "quick"。
     name: &'static str,
 }
@@ -186,6 +205,7 @@ struct App {
     control: HWND,
     status: HWND,
     bar: HWND,
+    bar_source: Cell<HWND>,
     /// 工具条的 WebView 只在这里持有：句柄丢给窗口后由它自己管生命周期，
     /// 但对象一释放页面就没了，所以要留着。
     #[allow(dead_code)]
@@ -196,6 +216,12 @@ struct App {
     full: full::Full,
     /// 设置窗口：首次打开才建，关闭只隐藏。
     preferences: preferences::Preferences,
+    sync: sync::Controller,
+    attachment_sender: mpsc::Sender<AttachmentReply>,
+    attachment_replies: Receiver<AttachmentReply>,
+    attachment_jobs: RefCell<std::collections::BTreeMap<&'static str, u64>>,
+    attachment_sequence: Cell<u64>,
+    picker_open: Cell<bool>,
     sequence: Cell<u64>,
     press: Cell<Option<(MousePress, HWND)>>,
     previous_click: Cell<Option<MousePress>>,
@@ -207,6 +233,7 @@ struct App {
     painter: Painter,
     /// 启动时读到的配置；读不出来就为 None，点翻译时提示去建配置文件。
     settings: RefCell<Option<settings::Settings>>,
+    shortcut: Cell<Option<(i32, hotkey::Shortcut)>>,
     /// 当前这次生成在界面侧的状态。
     live: RefCell<Option<live::Live>>,
     /// 生成序号，用来丢弃上一轮迟到的增量。
@@ -224,7 +251,6 @@ struct App {
 /// 面板当前展示的会话：来自哪个入口、会话 id、挂在哪个视图上。
 #[derive(Clone)]
 struct Binding {
-    entry: vault::Entry,
     id: String,
     /// 视图名（`"result"` / `"quick"`）。两个小窗共用一个会话槽，
     /// 收尾时要先对上号，免得关甲窗把乙窗的会话关掉。
@@ -250,8 +276,32 @@ fn main() {
     }
 }
 
+struct InstanceLock(HANDLE);
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
 fn run() -> std::io::Result<()> {
     unsafe {
+        let instance_lock = CreateMutexW(std::ptr::null(), 0, w!("Local\\AiTool.Selection.Instance"));
+        if instance_lock.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
+        let _instance_lock = InstanceLock(instance_lock);
+        if already_running {
+            let existing = FindWindowW(CLASS, CONTROL_TITLE);
+            if !existing.is_null() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(existing, &mut pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(existing, SHOW_INSTANCE, 0, 0);
+            }
+            return Ok(());
+        }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(std::ptr::null());
         let painter = Painter::new(Theme::system())
@@ -261,6 +311,7 @@ fn run() -> std::io::Result<()> {
             hInstance: instance,
             lpszClassName: CLASS,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hIcon: tray::icon(),
             hbrBackground: painter.background_brush(),
             ..zeroed()
         };
@@ -371,7 +422,7 @@ fn run() -> std::io::Result<()> {
             scaled(design::BAR_SIZE.1, bar_dpi),
         );
         // 优先让 DWM 画圆角和阴影；老系统上它不生效，再退回自己裁区域。
-        if !ui::float_window(bar) {
+        if !ui::round_window(bar) {
             let radius = scaled(22, bar_dpi);
             SetWindowRgn(
                 bar,
@@ -381,7 +432,7 @@ fn run() -> std::io::Result<()> {
         }
         let bar_view = build_view(
             bar,
-            &design::toolbar_page(),
+            &design::toolbar_page(settings.as_ref().is_some_and(settings::Settings::search_configured)),
             bar_size.0,
             bar_size.1,
             "bar",
@@ -389,16 +440,24 @@ fn run() -> std::io::Result<()> {
         let result = Panel::create("result", "AI Tool", "", ES_READONLY as u32)?;
         let quick = Panel::create("quick", "快捷聊天", "", 0)?;
 
+        let (attachment_sender, attachment_replies) = mpsc::channel();
         APP.with(|slot| {
             let _ = slot.set(App {
                 control,
                 status,
                 bar,
+                bar_source: Cell::new(null_mut()),
                 bar_view: RefCell::new(bar_view),
                 result,
                 quick,
                 full: full::Full::new(),
                 preferences: preferences::Preferences::new(),
+                sync: sync::Controller::new(),
+                attachment_sender,
+                attachment_replies,
+                attachment_jobs: RefCell::new(std::collections::BTreeMap::new()),
+                attachment_sequence: Cell::new(0),
+                picker_open: Cell::new(false),
                 sequence: Cell::new(0),
                 press: Cell::new(None),
                 previous_click: Cell::new(None),
@@ -409,8 +468,9 @@ fn run() -> std::io::Result<()> {
                 reports,
                 painter,
                 settings: RefCell::new(settings),
+                shortcut: Cell::new(None),
                 live: RefCell::new(None),
-                run: Cell::new(0),
+                run: Cell::new(vault::now_millis()),
                 vault: RefCell::new(sessions),
                 binding: RefCell::new(None),
                 replacing: Cell::new(None),
@@ -430,21 +490,21 @@ fn run() -> std::io::Result<()> {
             let _ = UnhookWindowsHookEx(hook);
             return Err(std::io::Error::last_os_error());
         }
-        let hint = if RegisterHotKey(control, HOTKEY, MOD_CONTROL | MOD_NOREPEAT, VK_F1 as u32) != 0
-        {
-            "Ctrl+F1 打开快捷小窗。关闭控制窗退出。"
-        } else if RegisterHotKey(
-            control,
-            HOTKEY,
-            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-            VK_F1 as u32,
-        ) != 0
-        {
-            "Ctrl+F1 不可用。Ctrl+Shift+F1 打开快捷小窗。"
-        } else {
-            "热键不可用。可用此窗口按钮打开快捷小窗。"
-        };
-        set_text(instructions, hint);
+        App::with(|app| {
+            let configured = app.settings().unwrap_or_default().quick_hotkey;
+            for value in [configured.as_str(), hotkey::DEFAULT, hotkey::FALLBACK] {
+                let Ok(shortcut) = hotkey::Shortcut::parse(value) else { continue; };
+                if app.reserve_shortcut(HOTKEY, shortcut).is_ok() {
+                    app.shortcut.set(Some((HOTKEY, shortcut)));
+                    break;
+                }
+            }
+            let hint = match app.shortcut_label() {
+                Some(key) => format!("{key} 打开快捷聊天。"),
+                None => "全局快捷键不可用，可从托盘打开快捷聊天。".to_owned(),
+            };
+            set_text(instructions, &hint);
+        });
         if SetTimer(control, 1, 30, None) == 0 {
             let _ = UnhookWindowsHookEx(hook);
             return Err(std::io::Error::last_os_error());
@@ -469,6 +529,7 @@ fn run() -> std::io::Result<()> {
         while result > 0 {
             let escaped = message.message == WM_KEYDOWN
                 && message.wParam == usize::from(VK_ESCAPE)
+                && message.lParam & (1 << 30) == 0
                 && APP.with(|slot| slot.get().is_some_and(|app| app.escape(message.hwnd)));
             if !escaped {
                 TranslateMessage(&message);
@@ -498,7 +559,59 @@ impl App {
     }
 
     fn set_settings(&self, next: settings::Settings) {
+        let changed = self.settings.borrow().as_ref() != Some(&next);
+        let search = next.search_configured();
+        self.preferences.apply_settings(&next, self.shortcut_label().as_deref());
         *self.settings.borrow_mut() = Some(next);
+        if changed { self.sync.local_changed(); }
+        full::refresh_model(self);
+        let script = format!("window.setSearchAvailable?.({search});");
+        full::run_view_script(self, &script);
+        self.result.run_script(&script);
+        self.quick.run_script(&script);
+        if let Some(bar) = self.bar_view.borrow().as_ref() {
+            let _ = bar.evaluate_script(&script);
+        }
+    }
+
+    fn shortcut_label(&self) -> Option<String> {
+        self.shortcut.get().map(|(_, shortcut)| shortcut.label())
+    }
+
+    fn reserve_shortcut(&self, id: i32, shortcut: hotkey::Shortcut) -> Result<(), String> {
+        let registered = unsafe {
+            RegisterHotKey(self.control, id, shortcut.modifiers | MOD_NOREPEAT, shortcut.key)
+        };
+        if registered != 0 {
+            Ok(())
+        } else {
+            Err(format!("无法注册 {}，可能已被其他程序占用。", shortcut.label()))
+        }
+    }
+
+    fn save_shortcut(&self, mut settings: settings::Settings) -> Result<(), String> {
+        let shortcut = hotkey::Shortcut::parse(&settings.quick_hotkey)?;
+        settings.quick_hotkey = shortcut.label();
+        let previous = self.shortcut.get();
+        let next_id = if previous.is_some_and(|(id, _)| id == HOTKEY) { HOTKEY + 1 } else { HOTKEY };
+        let changed = !previous.is_some_and(|(_, active)| active == shortcut);
+        if changed {
+            self.reserve_shortcut(next_id, shortcut)?;
+        }
+        if let Err(error) = settings.save_to(&settings::Settings::path()) {
+            if changed {
+                unsafe { UnregisterHotKey(self.control, next_id) };
+            }
+            return Err(format!("保存失败：{error}"));
+        }
+        if changed {
+            if let Some((old_id, _)) = previous {
+                unsafe { UnregisterHotKey(self.control, old_id) };
+            }
+            self.shortcut.set(Some((next_id, shortcut)));
+        }
+        self.set_settings(settings);
+        Ok(())
     }
 
     /// 顶栏显示的模型名。
@@ -517,10 +630,10 @@ impl App {
         }
     }
 
-    /// 设置页测完端点回来了：把结果写回页面。
+    /// 把设置页检测结果写回发起检测的卡片。
     unsafe fn report_probe(&self) {
-        if let Some(result) = preferences::take_probe() {
-            self.preferences.show_status(&result);
+        for (probe, result) in preferences::take_probes() {
+            self.preferences.show_probe(probe, &result);
         }
     }
 
@@ -634,6 +747,10 @@ impl App {
     }
 
     unsafe fn tick(&self) {
+        self.receive_attachments();
+        if self.sync.poll(|| self.settings(), |next| self.apply_synced_settings(next)) {
+            self.preferences.webdav_state(&self.sync.view(false));
+        }
         while let Ok(report) = self.reports.try_recv() {
             let Some(active) = self.active.take() else {
                 continue;
@@ -662,6 +779,18 @@ impl App {
         }
     }
 
+    fn apply_synced_settings(&self, next: settings::Settings) -> Result<Option<String>, String> {
+        let warning = if self.settings().is_some_and(|local| local.quick_hotkey != next.quick_hotkey) {
+            match self.save_shortcut(next.clone()) {
+                Ok(()) => return Ok(None),
+                Err(error) => Some(format!("同步了热键设置，本机继续使用当前热键。{error}")),
+            }
+        } else { None };
+        next.save_to(&settings::Settings::path()).map_err(|error| format!("无法应用同步设置：{error}"))?;
+        self.set_settings(next);
+        Ok(warning)
+    }
+
     unsafe fn handle_report(&self, report: Report) {
         let elapsed = report.elapsed.as_millis();
         let status = match report.outcome {
@@ -674,6 +803,7 @@ impl App {
                 let lines = selection.text.lines().count();
                 let method = selection.method;
                 self.selected.replace(Some(selection));
+                self.bar_source.set(report.request.source as HWND);
                 position(
                     self.bar,
                     POINT { x, y },
@@ -700,20 +830,29 @@ impl App {
     }
 
     unsafe fn open_result(&self, id: u16) {
+        if id == SEARCH && !self.settings().is_some_and(|settings| settings.search_configured()) {
+            return;
+        }
         let Some(selection) = self.selected.take() else {
             return;
         };
+        if self.live.borrow().is_some() && IsWindowVisible(self.result.window) != 0 {
+            ShowWindow(self.bar, SW_HIDE);
+            self.finish_error("result", "", "上一轮还在生成，完成后可再次划词。");
+            return;
+        }
+        if IsWindowVisible(self.result.window) != 0 {
+            self.hide(self.result.window);
+        }
+        self.result.session_id.replace(None);
+        self.result.translation_round.replace(None);
         let (ask, entry, kind) = match id {
             TRANSLATE => (
                 chat::Ask::Translate,
                 vault::Entry::Translate,
                 design::PanelKind::Translate,
             ),
-            SEARCH => (
-                chat::Ask::Search,
-                vault::Entry::Search,
-                design::PanelKind::Search,
-            ),
+            SEARCH => (chat::Ask::Search, vault::Entry::Search, design::PanelKind::Search),
             _ => (
                 chat::Ask::Explain,
                 vault::Entry::Explain,
@@ -724,32 +863,38 @@ impl App {
         GetWindowRect(self.bar, &mut rect);
         ShowWindow(self.bar, SW_HIDE);
         self.result.set_content(kind, &selection.text);
-        let html = self.panel_html(
-            &self.result,
-            kind,
-            &selection.text,
-            &render::placeholder(ask.placeholder()),
-        );
+        let busy = self.live.borrow().is_some();
+        let transcript = PanelTranscript::from_question(&selection.text);
+        let question = if kind == design::PanelKind::Translate {
+            full::translation_turn(&selection.text, None, "", "selection")
+        } else {
+            transcript.before.clone()
+        };
+        let initial = if busy {
+            format!("{}{}", question, render::placeholder("上一轮还在生成，完成后可再次划词。"))
+        } else {
+            question
+        };
+        self.result.transcript.replace(transcript);
+        let html = self.panel_html(&self.result, kind, &initial);
         self.result.reload(&html);
         self.result.open(POINT {
             x: rect.left,
             y: rect.top - 8,
         });
-        self.ask(ask, entry, "result", &selection.text);
+        if !busy {
+            self.ask(ask, entry, "result", &selection.text, Vec::new());
+        }
     }
 
     /// 小窗整页的 HTML：标题、原文、正文与追问框都按当前内容来。
-    fn panel_html(&self, panel: &Panel, kind: design::PanelKind, source: &str, answer: &str) -> String {
-        let target = self
-            .settings()
-            .map(|settings| settings.language)
-            .unwrap_or_else(|| "简体中文".to_owned());
+    fn panel_html(&self, panel: &Panel, kind: design::PanelKind, conversation: &str) -> String {
+        let settings = self.settings().unwrap_or_default();
         design::panel_page(&design::PanelPage {
             kind,
-            source,
-            target: &target,
+            target: &settings.language,
             pinned: panel.pinned.get(),
-            answer,
+            conversation,
         })
     }
 
@@ -757,25 +902,21 @@ impl App {
     ///
     /// 面板已经先显示占位文案再启动请求，所以用户点下按钮就有反馈，
     /// 不用等第一个字出来。
-    unsafe fn ask(&self, ask: chat::Ask, entry: vault::Entry, view: &'static str, text: &str) {
-        self.start(ask, entry, view, text, None, false);
+    unsafe fn ask(&self, ask: chat::Ask, entry: vault::Entry, view: &'static str, text: &str, uploads: Vec<attachments::Upload>) -> bool {
+        self.start(ask, entry, view, text, None, None, uploads)
     }
 
     /// 从完整窗口接着问：续在点开的那个会话上，不走入口槽位。
-    unsafe fn ask_in(&self, id: &str, entry: vault::Entry, text: &str) {
-        self.start(chat::Ask::Chat, entry, "full", text, Some(id.to_owned()), false);
+    unsafe fn ask_in(&self, id: &str, entry: vault::Entry, text: &str, ask: chat::Ask, uploads: Vec<attachments::Upload>) -> bool {
+        self.start(ask, entry, "full", text, Some(id.to_owned()), None, uploads)
     }
 
     /// 换目标语言后重译：不新开会话消息，结果顶替上一版译文。
-    unsafe fn retranslate(&self, view: &'static str, source: &str) {
-        self.start(
-            chat::Ask::Translate,
-            vault::Entry::Translate,
-            view,
-            source,
-            None,
-            true,
-        );
+    unsafe fn retranslate(&self, view: &'static str, source: &str) -> bool {
+        let panel = self.view_panel(view);
+        let existing = panel.session_id.borrow().clone();
+        let round = panel.translation_round.borrow().clone();
+        self.start(chat::Ask::Translate, vault::Entry::Translate, view, source, existing, round, Vec::new())
     }
 
     /// 两种发起方式的共同部分：`existing` 有值就续指定会话，没有就按入口槽位走。
@@ -786,81 +927,113 @@ impl App {
         view: &'static str,
         text: &str,
         existing: Option<String>,
-        replace: bool,
-    ) {
+        replacing: Option<String>,
+        uploads: Vec<attachments::Upload>,
+    ) -> bool {
         let action = ask.verb();
-        // 上一轮还在跑就先叫停，避免两轮增量串在一个面板里。
-        if let Some(previous) = self.live.borrow().as_ref() {
-            previous.cancel();
-        }
-        let Some(settings) = self.settings() else {
-            self.finish_error(
-                view,
-                action,
-                "读不到配置文件，先去 %APPDATA%\\AI Tool\\settings.json 填好端点与密钥。",
-            );
-            return;
+        let Some(settings) = self.settings().filter(settings::Settings::is_configured) else {
+            self.finish_error(view, action, "先在设置里填写模型端点、API Key 和模型。");
+            return false;
         };
-        if !settings.is_configured() {
-            let path = settings::Settings::path();
-            self.finish_error(
-                view,
-                action,
-                &format!(
-                    "还没有配置密钥。打开 {} 填入 api_key 再试。",
-                    path.display()
-                ),
-            );
-            return;
+        if ask.searches() && !settings.search_configured() {
+            self.finish_error(view, action, "请先在模型与搜索中填写 Tavily API Key。");
+            return false;
+        }
+        if self.live.borrow().is_some() {
+            let replacing_current = replacing.is_some() && self.binding.borrow().as_ref()
+                .is_some_and(|binding| Some(&binding.id) == existing.as_ref() && binding.view == view)
+                && self.live.borrow().as_ref().is_some_and(|live| live.ask == chat::Ask::Translate);
+            if !replacing_current {
+                self.finish_error(view, action, "上一轮还在生成，完成后即可发送。");
+                return false;
+            }
+            self.stop_run();
         }
         let id = self.run.get() + 1;
+        let run_id = id.to_string();
         self.run.set(id);
-        // 重译时不写新消息：这一轮只是把上一版译文换掉。
-        let session = if replace {
-            let id = self
-                .binding
-                .borrow()
-                .as_ref()
-                .filter(|binding| binding.view == view)
-                .map(|binding| binding.id.clone());
-            self.replacing.set(id.clone());
-            id
-        } else {
-            self.replacing.set(None);
-            self.record_session(entry, view, &id.to_string(), text, existing.as_deref())
-        };
-        let history = if view == "full" || replace {
-            Vec::new()
-        } else {
-            self.recall(session.as_deref())
-        };
-        if view == "full" {
-            // 完整窗口画的是整段对话：装上新的用户消息与「正在思考…」，接着等增量。
-            if let Some(session) = session {
-                full::render_session(self, &session);
+        let session = if let (Some(session_id), Some(_)) = (&existing, &replacing) {
+            let result = self.vault.borrow_mut().as_mut().map(|store| {
+                store.begin_run(session_id, &run_id, vault::now_millis())
+            });
+            match result {
+                Some(Ok(session)) => {
+                    self.binding.replace(Some(Binding { id: session.id.clone(), view }));
+                    Some(session.id)
+                }
+                _ => None,
             }
         } else {
-            let panel = self.view_panel(view);
-            // 小窗是窄条：更早的翻译折成一行行，聊天式的气泡留给快捷聊天。
-            let said = if panel.kind.get() == design::PanelKind::Quick {
-                design::history_block(&history)
-            } else {
-                design::panel_history(&pairs_of(&history))
-            };
-            let said_plain = plain_turns(&history);
-            panel.set_history(said.clone(), said_plain.clone());
-            panel.show(
-                &format!("{said}{}", render::placeholder(ask.placeholder())),
-                &format!("{said_plain}{}", live::compose("", ask.placeholder(), None)),
-            );
+            self.record_session(entry, view, &run_id, text, existing.as_deref(), settings.restore_millis())
+        };
+        if session.is_none() && (view == "full" || existing.is_some() || !uploads.is_empty()) {
+            self.finish_error(view, action, "无法写入会话，请检查本地数据目录。");
+            return false;
+        }
+        self.replacing.set(replacing.clone());
+        let mut loaded = session.as_deref().and_then(|id| self.load_session(id));
+        if !uploads.is_empty() {
+            let stored = self.vault.borrow_mut().as_mut().zip(session.as_deref())
+                .map(|(vault, id)| vault.attach_to_run(id, &run_id, &uploads, vault::now_millis()));
+            match stored {
+                Some(Ok(saved)) => loaded = Some(saved),
+                _ => {
+                    let reason = "附件未能写入本地会话，这次请求未发送。";
+                    self.mark_failed(reason);
+                    self.finish_error(view, action, reason);
+                    return false;
+                }
+            }
+        }
+        // 每次翻译独立处理选区，只有追问及其他动作需要前文。
+        let mut context = Vec::new();
+        if ask != chat::Ask::Translate {
+            if let Some(session) = &loaded {
+                context = turns_of(session);
+                if matches!(context.last(), Some((true, _))) {
+                    context.pop();
+                }
+            }
         }
         let (sender, receiver) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let ready = settings.clone();
+        let translation = (ask == chat::Ask::Translate).then(|| vault::TranslationDirection {
+            source: settings.translation_source(text).to_owned(),
+            target: settings.translation_target(text).to_owned(),
+        });
+        let mut live = live::Live::start(id, ask, receiver, stop);
+        live.translation = translation.clone().map(|direction| {
+            (direction, replacing.as_deref().unwrap_or(&run_id).to_owned())
+        });
+        *self.live.borrow_mut() = Some(live);
+        self.audience.borrow_mut().watch(view, id);
+        if view == "full" {
+            if let Some(session) = &session {
+                full::render_session(self, session);
+            }
+        } else {
+            let panel = self.view_panel(view);
+            panel.session_id.replace(session.clone());
+            if ask == chat::Ask::Translate && replacing.is_none() {
+                panel.translation_round.replace(Some(run_id.clone()));
+            }
+            let transcript = if let Some(direction) = translation {
+                PanelTranscript::translating(loaded.as_ref(), replacing.as_deref().unwrap_or(&run_id), text, direction)
+            } else {
+                loaded.as_ref().map_or_else(|| PanelTranscript::from_question(text), PanelTranscript::from_session)
+            };
+            panel.transcript.replace(transcript);
+            let reply = full::reply("", &[], &run_id, Some(ask.placeholder()), None);
+            panel.show_answer(&reply, ask.placeholder(), true);
+            panel.run_script("window.setRunning(true);");
+        }
+        let origin = if view == "full" { chat::Origin::Full } else { chat::Origin::Quick };
         let question = text.to_owned();
+        let vault_root = self.vault.borrow().as_ref().map(|vault| vault.root().to_owned());
         std::thread::spawn(move || {
-            let outcome = chat::run(&ready, ask, &question, &history, id, &sender, &worker_stop);
+            let outcome = model_attachments(ask, &context, loaded.as_ref(), vault_root.as_deref(), &run_id, &uploads)
+                .and_then(|files| chat::run(&settings, origin, ask, &question, &context, &files, id, &sender, &worker_stop));
             let event = match outcome {
                 Ok((answer, note)) => chat::Event::Done(id, answer, note),
                 Err(reason) => chat::Event::Failed(id, reason),
@@ -868,10 +1041,8 @@ impl App {
             // 接收端随面板一起没了就丢掉，不必报错。
             let _ = sender.send(event);
         });
-        *self.live.borrow_mut() = Some(live::Live::start(id, ask, receiver, stop));
-        // 这条流现在由发起的视图看着；完整窗口之后再追加自己的订阅。
-        self.audience.borrow_mut().watch(view, id);
         self.pump();
+        true
     }
 
     /// 把网络线程攒下的事件搬进正文。定时器每轮调一次。
@@ -917,29 +1088,128 @@ impl App {
         self.defer(Deferred::Settings);
     }
 
+    fn message_uploads(&self, view: &str, message: &serde_json::Value) -> Option<Vec<attachments::Upload>> {
+        match attachments::parse_uploads(&message["attachments"]) {
+            Ok(files) => Some(files),
+            Err(error) => {
+                unsafe { self.finish_error(view, "", &error) };
+                None
+            }
+        }
+    }
+
+    fn pick_attachments(&self, view: &'static str, message: &serde_json::Value) {
+        let Some(token) = message["token"].as_u64() else { return; };
+        let remaining = message["remaining"].as_u64().unwrap_or_default()
+            .min(attachments::MAX_COUNT as u64) as usize;
+        let byte_budget = message["byteBudget"].as_u64().unwrap_or_default()
+            .min(attachments::MAX_TOTAL_BYTES as u64) as usize;
+        unsafe { self.defer(Deferred::Attachments { view, token, remaining, byte_budget }); }
+    }
+
+    unsafe fn open_attachment_picker(&self, view: &'static str, token: u64, remaining: usize, byte_budget: usize) {
+        let window = if view == "full" { self.full.window() } else { self.view_panel(view).window };
+        if IsWindowVisible(window) == 0 {
+            return;
+        }
+        let sequence = self.attachment_sequence.get().wrapping_add(1);
+        self.attachment_sequence.set(sequence);
+        self.attachment_jobs.borrow_mut().insert(view, sequence);
+        let paths = if self.picker_open.replace(true) {
+            Err("已有一个附件选择窗口。".to_owned())
+        } else {
+            let paths = picker::select(window);
+            self.picker_open.set(false);
+            paths
+        };
+        let sender = self.attachment_sender.clone();
+        std::thread::spawn(move || {
+            let files = paths.and_then(|paths| {
+                if paths.len() > remaining {
+                    return Err(format!("最多选择 {} 个附件。", attachments::MAX_COUNT));
+                }
+                let mut total = 0usize;
+                let mut files = Vec::new();
+                for path in paths {
+                    let file = attachments::read_upload(&path)?;
+                    let size = file.bytes().len();
+                    total += size;
+                    if total > byte_budget {
+                        return Err("待发送附件合计不能超过 8 MiB。".to_owned());
+                    }
+                    files.push(serde_json::json!({"name":file.name(),"size":size,"data":file.base64_data()}));
+                }
+                Ok(files)
+            });
+            let _ = sender.send(AttachmentReply { view, token, sequence, files });
+        });
+    }
+
+    fn receive_attachments(&self) {
+        while let Ok(reply) = self.attachment_replies.try_recv() {
+            let mut jobs = self.attachment_jobs.borrow_mut();
+            if jobs.get(reply.view) != Some(&reply.sequence) {
+                continue;
+            }
+            jobs.remove(reply.view);
+            drop(jobs);
+            let (message, files) = match reply.files {
+                Ok(files) => (serde_json::Value::Null, files),
+                Err(error) => (serde_json::Value::String(error), Vec::new()),
+            };
+            let files = serde_json::Value::Array(files);
+            let script = format!("window.addAttachments?.({},{message},{files});", reply.token);
+            if reply.view == "full" {
+                full::run_view_script(self, &script);
+            } else {
+                self.view_panel(reply.view).run_script(&script);
+            }
+        }
+    }
+
     unsafe fn pump(&self) {
         let Some(step) = self.live.borrow_mut().as_mut().and_then(live::Live::absorb) else {
             return;
         };
         let running = self.live.borrow().as_ref().map(|live| live.id);
+        let received = self.live.borrow_mut().as_mut().and_then(|live| live.changed_references()
+            .map(<[vault::Reference]>::to_vec));
+        if let (Some(run), Some(references)) = (running, received) {
+            if let Some(binding) = self.binding.borrow().as_ref() {
+                if let Some(store) = self.vault.borrow_mut().as_mut() {
+                    if let Err(error) = store.add_references(&binding.id, &run.to_string(), &references) {
+                        selection::diagnostic(&format!("保存来源失败：{error}"));
+                    }
+                }
+            }
+            full::update_references(self, run, &references);
+        }
         match step {
             live::Step::Repaint => {
-                let text = self.live.borrow().as_ref().map(live::Live::text);
-                if let (Some(text), Some(run)) = (text, running) {
-                    self.deliver(run, &text);
+                if let Some(live) = self.live.borrow_mut().as_mut() {
+                    if live.checkpoint_due() {
+                        self.checkpoint(live);
+                    }
+                }
+                if let Some(live) = self.live.borrow().as_ref() {
+                    self.deliver(live.id, live.partial(), Some(live.progress()), None);
                 }
             }
             live::Step::Done(text, note) => {
                 if let Some(run) = running {
-                    self.deliver(run, &live::compose(&text, "", note.as_deref()));
+                    self.deliver(run, &text, None, note.as_deref());
                 }
                 set_text(self.status, "生成完成");
-                self.mark_done(&text);
+                self.mark_done(&text, note.as_deref());
                 self.settle_full();
             }
             live::Step::Failed(reason) => {
+                let partial = self.live.borrow().as_ref().map(|live| {
+                    self.checkpoint(live);
+                    live.partial().to_owned()
+                }).unwrap_or_default();
                 if let Some(run) = running {
-                    self.deliver(run, &live::compose("", "", Some(&reason)));
+                    self.deliver(run, &partial, None, Some(&reason));
                 }
                 set_text(self.status, "生成失败");
                 self.replacing.set(None);
@@ -957,32 +1227,55 @@ impl App {
             .map(|live| live.id);
         if let Some(run) = finished {
             // 生成结束后不再有人关心这条流，迟到的增量不该点亮任何视图。
+            self.release_run_views(run);
             self.audience.borrow_mut().release_all(run);
             *self.live.borrow_mut() = None;
         }
     }
 
-    /// 把一段正文推给正在看这条流的所有视图。
-    ///
-    /// 视图此刻还是原生 `EDIT`，所以按名字查到控件再 `set_text`；
-    /// 换成 WebView 之后这里换成「把 HTML 丢给对应画面」，调用点不动。
-    /// 小窗画的是「历史 + 当前回答」，重开时也能看到之前说过什么。
-    unsafe fn emit(&self, view: &'static str, text: &str) {
-        let panel = self.view_panel(view);
-        let (said, said_plain) = panel.history();
-        panel.show(
-            &format!("{said}{}", render::markdown(text)),
-            &format!("{said_plain}{text}"),
-        );
+    fn release_run_views(&self, run: u64) {
+        for view in self.audience.borrow().listening(run) {
+            if view == "full" {
+                full::set_running(self, false);
+            } else {
+                self.view_panel(view).run_script("window.setRunning(false);");
+            }
+        }
     }
 
-    unsafe fn deliver(&self, run: u64, text: &str) {
+    unsafe fn cancel_from(&self, view: &'static str) {
+        let active = self.live.borrow().as_ref().map(|live| (live.id, live.partial().to_owned()));
+        let Some((run, partial)) = active else { return; };
+        if self.audience.borrow().listening(run).contains(&view) {
+            self.deliver(run, &partial, None, Some("这一轮已停止。"));
+            self.stop_run();
+        }
+    }
+
+    fn checkpoint(&self, live: &live::Live) {
+        if live.partial().is_empty() {
+            return;
+        }
+        let binding = self.binding.borrow();
+        let Some(binding) = binding.as_ref() else { return; };
+        let mut slot = self.vault.borrow_mut();
+        let Some(store) = slot.as_mut() else { return; };
+        if let Err(error) = store.checkpoint(&binding.id, &live.id.to_string(), live.partial()) {
+            selection::diagnostic(&format!("保存未完成的回复失败：{error}"));
+        }
+    }
+
+    /// 把当前回答、引用和状态一起推给订阅视图。
+    unsafe fn deliver(&self, run: u64, text: &str, progress: Option<&str>, note: Option<&str>) {
+        let active = self.live.borrow();
+        let sources: Vec<_> = active.as_ref().into_iter().flat_map(|live| live.references()).collect();
+        let html = full::reply(text, &sources, &run.to_string(), progress, note);
+        let plain = live::compose(text, progress.unwrap_or_default(), note);
         let views = self.audience.borrow().listening(run);
         for view in views {
             match view {
-                "result" => self.emit("result", text),
-                "quick" => self.emit("quick", text),
-                "full" => full::deliver(self, run, text),
+                "result" | "quick" => self.view_panel(view).show_answer(&html, &plain, false),
+                "full" => full::deliver(self, run, &html),
                 other => {
                     // 订阅了一个还不存在的视图说明接线漏了，写进诊断文件而不是静默。
                     selection::diagnostic(&format!("订阅的视图没有出口（{other}）"));
@@ -991,7 +1284,7 @@ impl App {
         }
     }
 
-    /// 把这次动作落到会话里：上一轮先收尾，再按 180 秒窗口续用或新建。
+    /// 把这次动作保存到指定会话，或按小窗恢复时长决定续用或新建。
     /// 本轮 `run_id` 随建会话一起登记，顺序由 `session::begin` 保证。
     /// 失败原因写进诊断文件，release 版没有 stderr 可看。
     unsafe fn record_session(
@@ -1001,29 +1294,24 @@ impl App {
         run_id: &str,
         text: &str,
         existing: Option<&str>,
+        restore_millis: u64,
     ) -> Option<String> {
         let mut slot = self.vault.borrow_mut();
         let Some(store) = slot.as_mut() else {
             return None;
         };
         let at = vault::now_millis();
-        if let Some(previous) = self.binding.borrow_mut().take() {
-            if let Err(error) = session::cancel(store, &previous.id, at) {
-                selection::diagnostic(&format!("收尾上一轮会话失败（{}）：{error}", previous.id));
-            }
-        }
+        self.binding.replace(None);
         let resumed = match existing {
             Some(id) => session::continue_with(store, id, run_id, text, at),
-            None => session::begin(store, entry, text, run_id, at).map(Some),
+            None if view == "full" => store.create(entry, &session::title(text), at)
+                .and_then(|session| session::continue_with(store, &session.id, run_id, text, at)),
+            None => session::begin(store, entry, text, run_id, at, restore_millis).map(Some),
         };
         match resumed {
             Ok(Some(session)) => {
                 let id = session.id.clone();
-                *self.binding.borrow_mut() = Some(Binding {
-                    entry: session.entry,
-                    id: id.clone(),
-                    view,
-                });
+                *self.binding.borrow_mut() = Some(Binding { id: id.clone(), view });
                 Some(id)
             }
             Ok(None) => {
@@ -1043,75 +1331,64 @@ impl App {
             full::notice(self, reason);
         } else {
             let panel = self.view_panel(view);
-            let (said, said_plain) = panel.history();
-            panel.show(
-                &format!("{said}{}", render::placeholder(reason)),
-                &format!("{said_plain}{}", live::compose("", "", Some(reason))),
-            );
+            if panel.view.borrow().is_some() {
+                let literal = serde_json::Value::String(reason.to_owned());
+                panel.run_script(&format!("window.setPanelNotice({literal});"));
+            } else {
+                panel.show_answer(&full::reply("", &[], "", None, Some(reason)), reason, false);
+            }
         }
         set_text(self.status, "生成失败");
     }
 
     unsafe fn open_quick(&self) {
-        let kind = design::PanelKind::Quick;
-        self.quick.set_content(kind, "");
-        // 三分钟内重开就接着上次那段对话，超时 `resume` 返回空。
-        let previous = self
-            .vault
-            .borrow()
-            .as_ref()
-            .and_then(|vault| vault.resume(vault::Entry::Quick, vault::now_millis()).ok().flatten())
-            .map(|session| turns_of(&session))
-            .unwrap_or_default();
-        let said = if previous.is_empty() {
-            String::new()
-        } else {
-            let html = design::history_block(&previous);
-            self.quick
-                .set_history(html.clone(), plain_turns(&previous));
-            html
-        };
-        let answer = if self
-            .settings()
-            .is_some_and(|settings| settings.is_configured())
-        {
-            "<p class=\"sub\">问点什么：Enter 发送，Shift + Enter 换行。</p>".to_owned()
-        } else {
-            render::placeholder("还没有配置密钥，点侧栏「设置」填好再发。")
-        };
-        let answer = format!("{said}{answer}");
-        let html = self.panel_html(&self.quick, kind, "", &answer);
-        self.quick.reload(&html);
         if IsWindowVisible(self.quick.window) != 0 {
             let _ = SetForegroundWindow(self.quick.window);
-            if let Some(view) = self.quick.view.borrow().as_ref() {
-                let _ = view.evaluate_script(&render::focus_script("draft"));
-            }
-        } else {
-            let mut point = POINT::default();
-            GetCursorPos(&mut point);
-            self.quick.open(point);
+            self.quick.run_script(&render::focus_script("draft"));
+            return;
         }
+        let kind = design::PanelKind::Quick;
+        self.quick.set_content(kind, "");
+        let restore_millis = self.settings().unwrap_or_default().restore_millis();
+        let resumed = self.vault.borrow().as_ref()
+            .and_then(|vault| vault.resume(vault::Entry::Quick, vault::now_millis(), restore_millis).ok().flatten());
+        self.quick.session_id.replace(resumed.as_ref().map(|session| session.id.clone()));
+        let transcript = resumed.as_ref().map(PanelTranscript::from_session)
+            .unwrap_or_default();
+        let running = resumed.as_ref().and_then(|session| {
+            let active = self.live.borrow();
+            let live = active.as_ref()?;
+            (session.run.is_running() && session.run.run_id == live.id.to_string())
+                .then(|| (live.id, full::live_reply(live)))
+        });
+        if let Some((run, _)) = &running {
+            self.audience.borrow_mut().watch("quick", *run);
+        }
+        let answer = if let Some(session) = &resumed {
+            let mut snapshot = session.clone();
+            if snapshot.run.is_running() && running.is_none() {
+                snapshot.run.phase = vault::RunPhase::Failed;
+                snapshot.run.reason = Some(session::INTERRUPTED.to_owned());
+            }
+            full::transcript_html(&snapshot, running.as_ref().map(|(_, text)| text.as_str()))
+        } else if self.settings().is_some_and(|settings| settings.is_configured()) {
+            String::new()
+        } else {
+            render::placeholder("请从托盘打开设置，填写模型配置。")
+        };
+        self.quick.transcript.replace(transcript);
+        let html = self.panel_html(&self.quick, kind, &answer);
+        self.quick.reload(&html);
+        if running.is_some() {
+            self.quick.run_script("window.setRunning(true);");
+        }
+        let mut point = POINT::default();
+        GetCursorPos(&mut point);
+        self.quick.open(point);
     }
 
-    /// 按会话 id 取回已经说过的轮次；刚追加的那条用户消息不算历史。
-    fn recall(&self, id: Option<&str>) -> Vec<(bool, String)> {
-        let Some(id) = id else {
-            return Vec::new();
-        };
-        let session = self
-            .vault
-            .borrow()
-            .as_ref()
-            .and_then(|vault| vault.load(id).ok().flatten());
-        let Some(session) = session else {
-            return Vec::new();
-        };
-        let mut turns = turns_of(&session);
-        if matches!(turns.last(), Some((true, _))) {
-            turns.pop();
-        }
-        turns
+    fn load_session(&self, id: &str) -> Option<vault::Session> {
+        self.vault.borrow().as_ref().and_then(|vault| vault.load(id).ok().flatten())
     }
 
     /// 视图名到面板。名字是订阅表里的钥匙，写错会在 `deliver` 里落成诊断。
@@ -1135,27 +1412,33 @@ impl App {
                 if text.is_empty() {
                     return;
                 }
-                let (ask, entry) = if view == "quick" {
-                    (chat::Ask::Chat, vault::Entry::Quick)
-                } else {
-                    match panel.kind.get() {
-                        design::PanelKind::Translate => {
-                            (chat::Ask::Translate, vault::Entry::Translate)
+                let entry = panel.kind.get().entry();
+                let existing = panel.session_id.borrow().clone();
+                let ask = if message["search"] == true { chat::Ask::ChatSearch } else { chat::Ask::Chat };
+                let accepted = self.message_uploads(view, message)
+                    .is_some_and(|uploads| {
+                        if entry == vault::Entry::Translate && ask == chat::Ask::Chat && uploads.is_empty()
+                            && !panel.source.borrow().trim().is_empty()
+                        {
+                            if let Some(language) = settings::requested_translation_language(text) {
+                                return self.change_translation_target(view, language);
+                            }
                         }
-                        design::PanelKind::Search => (chat::Ask::Search, vault::Entry::Search),
-                        design::PanelKind::Explain => (chat::Ask::Explain, vault::Entry::Explain),
-                        design::PanelKind::Quick => (chat::Ask::Chat, vault::Entry::Quick),
-                    }
-                };
-                self.ask(ask, entry, view, text);
+                        self.start(ask, entry, view, text, existing, None, uploads)
+                    });
+                let literal = serde_json::Value::String(text.to_owned());
+                panel.run_script(&format!("window.finishSend({accepted},{literal});"));
             }
+            Some("pick-attachments") => self.pick_attachments(view, message),
             Some("pin") => panel.toggle_pin(),
+            Some("stop") => self.cancel_from(view),
+            Some("escape") => { self.escape_focused_panel(panel); }
             Some("close") => self.hide(panel.window),
             Some("continue") => {
                 // 这里还在 WebView2 的回调里，建窗口要挪回消息循环。
-                let binding = self.binding.borrow().clone();
-                match binding.filter(|binding| binding.view == view) {
-                    Some(binding) => self.defer_session(&binding.id),
+                let id = panel.session_id.borrow().clone();
+                match id {
+                    Some(id) => self.defer_session(&id),
                     None => self.defer_full(),
                 }
             }
@@ -1164,16 +1447,8 @@ impl App {
                 SendMessageW(panel.window, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
             }
             Some("target") => {
-                let Some(language) = message["value"].as_str() else {
-                    return;
-                };
-                self.set_language(language);
-                // 换了目标语言就重译这一段：旧译文从界面上撤掉，只显示新语言。
-                if panel.kind.get() == design::PanelKind::Translate {
-                    let source = panel.source.borrow().clone();
-                    if !source.trim().is_empty() {
-                        self.retranslate(view, &source);
-                    }
+                if let Some(language) = message["value"].as_str() {
+                    self.change_translation_target(view, language);
                 }
             }
             Some("resize") => {
@@ -1184,31 +1459,55 @@ impl App {
                 let top = message["top"].as_bool().unwrap_or(false);
                 self.resize_panel(panel, width, height, left, top);
             }
-            Some("attach") => {
-                selection::diagnostic("小窗的附件按钮还没有接入");
-            }
-            Some("search-toggle") => {
-                selection::diagnostic("小窗的搜索开关还没有接入联网检索");
-            }
             other => {
                 selection::diagnostic(&format!("小窗发来一条看不懂的消息，已忽略（{other:?}）"));
             }
         }
     }
 
-    /// 翻译浮窗里换目标语言：写回配置，下次翻译按新语言来。
-    fn set_language(&self, language: &str) {
-        let Some(mut settings) = self.settings() else {
-            return;
+    /// 语言下拉框和输入框里的明确换译指令共用这条路径。
+    unsafe fn change_translation_target(&self, view: &'static str, language: &str) -> bool {
+        let panel = self.view_panel(view);
+        if panel.kind.get() != design::PanelKind::Translate {
+            return false;
+        }
+        let still_working = self.live.borrow().as_ref().is_some_and(|live| {
+            live.ask != chat::Ask::Translate || !self.binding.borrow().as_ref()
+                .is_some_and(|binding| binding.view == view
+                    && Some(&binding.id) == panel.session_id.borrow().as_ref())
+        });
+        let saved = if still_working {
+            Err("上一轮还在生成，完成后即可换语言。".to_owned())
+        } else {
+            self.set_language(language)
         };
+        let current = if saved.is_ok() {
+            language.to_owned()
+        } else {
+            self.settings().unwrap_or_default().language
+        };
+        let current = serde_json::Value::String(current);
+        panel.run_script(&format!("document.getElementById('target').value={current};"));
+        if let Err(error) = saved {
+            let error = serde_json::Value::String(error);
+            panel.run_script(&format!("window.setPanelNotice({error});"));
+            return false;
+        }
+        let source = panel.source.borrow().clone();
+        source.trim().is_empty() || self.retranslate(view, &source)
+    }
+
+    /// 翻译浮窗里换目标语言：写回配置，下次翻译按新语言来。
+    fn set_language(&self, language: &str) -> Result<(), String> {
+        let mut settings = self.settings().ok_or("无法读取本机设置。")?;
         if settings.language == language {
-            return;
+            return Ok(());
         }
         settings.language = language.to_owned();
-        match settings.save_to(&settings::Settings::path()) {
-            Ok(()) => self.set_settings(settings),
-            Err(error) => selection::diagnostic(&format!("保存目标语言失败：{error}")),
-        }
+        settings.save_to(&settings::Settings::path())
+            .map_err(|error| format!("保存目标语言失败：{error}"))?;
+        self.set_settings(settings);
+        Ok(())
     }
 
 
@@ -1218,34 +1517,34 @@ impl App {
             .find(|panel| panel.window == window)
     }
 
-    /// 生成成功：答复进会话，会话保持打开，槽位等关闭时才写。
-    /// 收尾后按会话文件重画完整窗口：流式光标要撤掉，正文以落盘为准。
+    /// 收尾后按会话文件重画完整窗口，正文以落盘为准。
     unsafe fn settle_full(&self) {
         let binding = self.binding.borrow().clone();
-        if let Some(binding) = binding.filter(|binding| binding.view == "full") {
-            full::render_session(self, &binding.id);
+        if let Some(binding) = binding {
+            full::settle(self, &binding.id);
         }
     }
 
-    unsafe fn mark_done(&self, answer: &str) {
+    unsafe fn mark_done(&self, answer: &str, note: Option<&str>) {
         let Some(binding) = self.binding.borrow().clone() else {
             return;
         };
-        let replacing = self.replacing.take().filter(|id| *id == binding.id);
+        let replacing = self.replacing.take();
         let mut slot = self.vault.borrow_mut();
         let Some(store) = slot.as_mut() else {
             return;
         };
         let at = vault::now_millis();
+        let direction = self.live.borrow().as_ref()
+            .and_then(|live| live.translation.as_ref()).map(|(direction, _)| direction.clone());
         let outcome = match replacing {
             // 换目标语言重译：上一版译文直接改写，历史里不会留下同一段的两种译文。
-            Some(id) => session::replace_last_answer(store, &id, &self.run.get().to_string(), answer, at)
-                .and_then(|()| {
-                    store
-                        .finish_run(&id, vault::RunPhase::Completed, None, at)
-                        .map(|_| ())
-                }),
-            None => session::complete(store, &binding.id, answer, at),
+            Some(round) => session::replace_translation(store, &binding.id, &round, answer, direction, at)
+                .and_then(|()| store.finish_run(&binding.id, vault::RunPhase::Completed, note, at).map(|_| ())),
+            None => {
+                let kind = direction.map_or(vault::ReplyKind::FollowUp, vault::ReplyKind::Translation);
+                session::complete_with_note(store, &binding.id, answer, note, Some(kind), at)
+            }
         };
         if let Err(error) = outcome {
             selection::diagnostic(&format!("写入答复失败（{}）：{error}", binding.id));
@@ -1298,7 +1597,7 @@ impl App {
     unsafe fn hide(&self, window: HWND) {
         ShowWindow(window, SW_HIDE);
         if window == self.full.window() {
-            // 完整窗口关闭只隐藏：会话留着，下次打开还在原处。
+            self.audience.borrow_mut().release("full");
             return;
         }
         let view = if window == self.result.window {
@@ -1308,60 +1607,71 @@ impl App {
         } else {
             return;
         };
-        let Some(binding) = self.binding.borrow().clone() else {
-            return;
-        };
-        if binding.view != view {
-            return;
+        let panel = self.view_panel(view);
+        let Some(id) = panel.session_id.take() else { return; };
+        let started_here = self.binding.borrow().as_ref()
+            .is_some_and(|binding| binding.id == id && binding.view == view);
+        self.audience.borrow_mut().release(view);
+        let has_viewer = self.live.borrow().as_ref().is_some_and(|live| self.audience.borrow().anyone(live.id));
+        if started_here && !has_viewer {
+            self.stop_run();
         }
-        self.binding.borrow_mut().take();
-        let running = self.live.borrow().as_ref().map(|live| live.id);
-        if let Some(live) = self.live.borrow().as_ref() {
+        let keep_running = self.live.borrow().is_some() && self.binding.borrow().as_ref()
+            .is_some_and(|binding| binding.id == id);
+        if let Some(store) = self.vault.borrow_mut().as_mut() {
+            let entry = panel.kind.get().entry();
+            let now = vault::now_millis();
+            let closed = if keep_running { store.close_slot(entry, &id, now) } else { session::close(store, entry, &id, now) };
+            if let Err(error) = closed {
+                selection::diagnostic(&format!("登记会话槽位失败（{id}）：{error}"));
+            }
+        }
+    }
+
+    unsafe fn stop_run(&self) {
+        if let Some(live) = self.live.borrow_mut().take() {
+            self.checkpoint(&live);
             live.cancel();
+            self.release_run_views(live.id);
+            self.audience.borrow_mut().release_all(live.id);
         }
-        if let Some(run) = running {
-            self.audience.borrow_mut().release_all(run);
+        self.replacing.set(None);
+        if let Some(binding) = self.binding.take() {
+            if let Some(store) = self.vault.borrow_mut().as_mut() {
+                if let Err(error) = session::cancel(store, &binding.id, vault::now_millis()) {
+                    selection::diagnostic(&format!("取消生成失败（{}）：{error}", binding.id));
+                }
+            }
+            full::settle(self, &binding.id);
         }
-        *self.live.borrow_mut() = None;
-        let mut slot = self.vault.borrow_mut();
-        let Some(store) = slot.as_mut() else {
-            return;
-        };
-        // close 内部会先把仍在生成的记为 Cancelled，再写槽。
-        if let Err(error) = session::close(store, binding.entry, &binding.id, vault::now_millis()) {
-            selection::diagnostic(&format!("登记会话槽位失败（{}）：{error}", binding.id));
+    }
+
+    unsafe fn escape_focused_panel(&self, panel: &Panel) -> bool {
+        if panel.pinned.get() || GetForegroundWindow() != panel.window || IsWindowVisible(panel.window) == 0 {
+            return false;
         }
+        self.hide(panel.window);
+        true
     }
 
     unsafe fn escape(&self, window: HWND) -> bool {
         let root = GetAncestor(window, GA_ROOT);
-        if let Some(panel) = self.panel(root) {
-            self.hide(panel.window);
-            true
-        } else {
-            false
-        }
+        self.panel(root)
+            .filter(|panel| window == root || panel.view.borrow().is_none())
+            .is_some_and(|panel| self.escape_focused_panel(panel))
     }
 
-    /// 有没有需要 Esc 收起的东西。
-    unsafe fn dismissable(&self) -> bool {
-        if !self.bar.is_null() && unsafe { IsWindowVisible(self.bar) } != 0 {
-            return true;
-        }
-        [self.result.window, self.quick.window]
-            .into_iter()
-            .any(|window| unsafe { IsWindowVisible(window) } != 0)
+    unsafe fn dismiss_target(&self) -> Option<HWND> {
+        let foreground = GetForegroundWindow();
+        (IsWindowVisible(self.bar) != 0
+            && (foreground == self.bar || foreground == self.bar_source.get()))
+            .then_some(self.bar)
     }
 
-    /// Esc：先收浮条，再关小窗。
-    unsafe fn dismiss(&self) {
-        if !self.bar.is_null() && unsafe { IsWindowVisible(self.bar) } != 0 {
-            unsafe { ShowWindow(self.bar, SW_HIDE) };
-        }
-        for window in [self.result.window, self.quick.window] {
-            if unsafe { IsWindowVisible(window) } != 0 {
-                unsafe { self.hide(window) };
-            }
+    unsafe fn dismiss(&self, window: HWND) {
+        if window == self.bar {
+            self.selected.take();
+            ShowWindow(window, SW_HIDE);
         }
     }
 }
@@ -1377,14 +1687,24 @@ unsafe fn build_view(
     height: i32,
     view: &'static str,
 ) -> Option<wry::WebView> {
+    use wry::WebViewBuilderExtWindows;
     let raw = raw_window_handle::Win32WindowHandle::new(std::num::NonZeroIsize::new(
         window as isize,
     )?);
     let handle = raw_window_handle::WindowHandle::borrow_raw(
         raw_window_handle::RawWindowHandle::Win32(raw),
     );
+    let mode = Theme::system().mode();
+    let color_scheme = if mode == theme::Mode::Dark { "dark" } else { "light" };
+    let html = html.replacen("<html ", &format!("<html data-theme=\"{color_scheme}\" "), 1);
+    let search = App::with(|app| app.settings().is_some_and(|settings| settings.search_configured())).unwrap_or(false);
+    let initial_document = Cell::new(true);
     wry::WebViewBuilder::new()
+        .with_browser_accelerator_keys(view != "settings")
         .with_html(html)
+        .with_initialization_script(format!("window.aiToolSearch={search};"))
+        .with_navigation_handler(move |url| allow_webview_navigation(&url, &initial_document))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_ipc_handler(move |request| {
             // 页面只能通过这个入口说话：小窗是 {"kind":"send","text":"…"}，
             // 完整窗口另有 {"kind":"open","id":"…"}。按挂载的视图分派。
@@ -1397,6 +1717,12 @@ unsafe fn build_view(
                     return;
                 };
                 unsafe {
+                    if matches!(view, "result" | "quick" | "full") && message["kind"] == "link" {
+                        if let Some(url) = message["url"].as_str().filter(|url| render::web_url(url)) {
+                            ShellExecuteW(null_mut(), w!("open"), wide(url).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+                        }
+                        return;
+                    }
                     match view {
                         "result" | "quick" => app.panel_message(view, &message),
                         "full" => full::handle(app, &message),
@@ -1421,6 +1747,336 @@ unsafe fn build_view(
             selection::diagnostic(&format!("{view} 视图建不出来：{error}"));
         })
         .ok()
+}
+
+fn allow_webview_navigation(url: &str, initial_document: &Cell<bool>) -> bool {
+    // WebView2 的 NavigateToString 在 NavigationStarting 里使用一个临时 HTML data URL。
+    // 只放行程序提供的首次文档，点击外部链接仍走明确的系统浏览器出口。
+    url == "about:blank"
+        || (url.strip_prefix("data:text/html")
+            .is_some_and(|tail| tail.starts_with(';') || tail.starts_with(','))
+            && initial_document.replace(false))
+}
+
+#[cfg(test)]
+mod webview_tests {
+    use super::*;
+
+    #[test]
+    fn navigation_allows_one_inline_html_document_and_blocks_remote_pages() {
+        let initial = Cell::new(true);
+        assert!(allow_webview_navigation("about:blank", &initial));
+        assert!(!allow_webview_navigation("https://example.invalid/", &initial));
+        assert!(!allow_webview_navigation("data:text/html-other,invalid", &initial));
+        assert!(allow_webview_navigation("data:text/html;charset=utf-8;base64,AA==", &initial));
+        assert!(!allow_webview_navigation("data:text/html,second", &initial));
+    }
+
+    /// 走桌面程序使用的 Wry / WebView2 路径，窗口保持隐藏。
+    #[test]
+    #[ignore = "需要本机 WebView2 和 Windows 消息循环"]
+    fn webview2_mounts_the_desktop_pages() {
+        let chat = design::chat_page(&design::ChatPage {
+            model: "provider/test-model",
+            history: "<p>会话历史</p>",
+            title: "启动测试",
+            conversation: &design::welcome(),
+            hint: "",
+        });
+        let translation = full::translation_turn("需要翻译的原文", Some(&vault::TranslationDirection {
+            source: "中文".into(), target: "English".into(),
+        }), &full::reply("Text to translate.", &[], "translate", None, None), "translate");
+        let web_source = vault::Reference {
+            title: "公开文档".into(), url: "https://example.invalid/help".into(), run_id: "lookup".into(),
+        };
+        let searched = full::reply("检索结论 [1]。\n\n详细依据。", &[&web_source], "lookup", None, None)
+            + &full::reply("普通追问的回答。", &[], "follow", None, None);
+        let translation = serde_json::json!(translation);
+        let searched = serde_json::json!(searched);
+        let welcome = serde_json::json!(design::welcome());
+        let full_ready = format!(r#"(() => {{
+          const composer=document.getElementById('composer');
+          const heading=document.getElementById('title');
+          const kind=document.getElementById('conversation-kind');
+          const model=document.getElementById('model');
+          if(!composer || typeof setConversation!=='function') return false;
+          const opening=composer.getBoundingClientRect();
+          const prompt=document.querySelector('.welcome').getBoundingClientRect();
+          const startedCentered=opening.top/window.innerHeight>.25 &&
+            opening.top/window.innerHeight<.72 && opening.top-prompt.bottom<42;
+          const title='很长的会话标题'.repeat(9);
+          setConversation(title,{translation},'translate','翻译');
+          const docked=composer.getBoundingClientRect().bottom>window.innerHeight-42;
+          const translationShown=kind.textContent==='翻译' &&
+            !!document.querySelector('.translation-turn') && heading.title===title &&
+            heading.textContent.length<=29 && model.textContent==='test-model' &&
+            model.title==='provider/test-model';
+          setConversation('有来源的回答',{searched},'lookup','搜索');
+          const attribution=document.querySelectorAll('.lookup-label');
+          const searchShown=kind.textContent==='搜索' && attribution.length===1 &&
+            getComputedStyle(attribution[0]).display!=='none' &&
+            !!document.querySelector('.sourced-reply a.citation') &&
+            document.querySelectorAll('.assistant-row').length===2;
+          setConversation('新建会话',{welcome},null);
+          return startedCentered && docked && translationShown && searchShown && kind.hidden &&
+            composer===document.getElementById('composer');
+        }})()"#);
+        for size in [(760, 520), (520, 420)] {
+            assert_page_ready("full", &chat, &full_ready, size);
+        }
+        let settings = design::settings_page(&design::SettingsPage {
+            endpoint: "https://example.invalid",
+            api_key: "",
+            model: "test-model",
+            quick_disable_thinking: true,
+            language: "auto",
+            source_language: "auto",
+            quick_hotkey: "Ctrl+F1",
+            restore_seconds: 180,
+            active_hotkey: None,
+            tavily_api_key: "",
+            webdav_state: "{}",
+            status: "",
+        });
+        let panel = |kind| design::panel_page(&design::PanelPage {
+            kind, target: "auto",
+            pinned: false, conversation: "<p>测试正文</p>",
+        });
+        for (name, html, ready) in [
+            ("bar", design::toolbar_page(true),
+                "!!document.querySelector('.selection-bar') && typeof window.setSearchAvailable === 'function'"),
+            ("settings", settings,
+                r#"(() => {
+                    const model=document.querySelector('[data-probe=model]');
+                    const vision=document.querySelector('[data-probe=vision]');
+                    const search=document.querySelector('[data-probe=search]');
+                    if(!model||!vision||!search||typeof window.setProbeStatus!=='function') return 'probe controls missing';
+                    if(model.closest('section')!==vision.closest('section') ||
+                       model.closest('section')===search.closest('section')) return 'probe cards incorrect';
+                    const sent=[];
+                    const post=window.post;
+                    window.post=message=>sent.push(message);
+                    setProbeStatus('model','wait','正在检测');
+                    const independent=model.disabled&&!vision.disabled&&!search.disabled;
+                    setProbeStatus('model','ok','检测成功');
+                    const thinking=document.querySelector('[role=switch]');
+                    thinking.checked=false;
+                    vision.click();
+                    document.querySelector('[data-setting=keys]').click();
+                    const shortcut=document.querySelector('[data-field=quick_hotkey]');
+                    shortcut.focus();
+                    shortcut.dispatchEvent(new KeyboardEvent('keydown',{key:'F2',code:'F2',ctrlKey:true,bubbles:true,cancelable:true}));
+                    setHotkey('Ctrl+F2');
+                    const seconds=document.querySelector('[data-field=restore_seconds]');
+                    seconds.value='90';
+                    document.querySelector('[data-action=save]').click();
+                    window.post=post;
+                    const passed=independent&&shortcut.readOnly&&shortcut.value==='Ctrl+F2'&&
+                      sent.some(message=>message.kind==='probe'&&message.probe==='vision'&&message.quick_disable_thinking===false)&&
+                      sent.some(message=>message.kind==='set-shortcut'&&message.quick_hotkey==='Ctrl+F2')&&
+                      sent.some(message=>message.kind==='save'&&message.page==='keys'&&message.restore_seconds==='90');
+                    document.querySelector('[data-setting=model]').click();
+                    return passed||JSON.stringify({independent,sent,active:document.activeElement?.tagName});
+                })()"#),
+            ("result", panel(design::PanelKind::Translate),
+                "!!document.querySelector('#target') && typeof window.setAnswer === 'function'"),
+            ("quick", panel(design::PanelKind::Quick),
+                r#"(() => {
+                  const draft=document.getElementById('draft');
+                  if(!draft || typeof window.setRunning!=='function') return false;
+                  const pin=document.querySelector('[data-action=pin]');
+                  const close=document.querySelector('[data-action=close]');
+                  if(!close || close.hidden) return false;
+                  const post=window.post;
+                  let picker;
+                  window.post=message=>picker=message;
+                  document.getElementById('pick-attachments').click();
+                  if(picker?.kind!=='pick-attachments') { window.post=post; return false; }
+                  addAttachments(picker.token,'',[{id:'test',name:'示例.txt',size:8}]);
+                  const remove=document.querySelector('.attachment-chip button');
+                  const svgRemove=remove?.querySelector(':scope > svg[aria-hidden=true]') &&
+                    remove.getAttribute('aria-label')==='移除 示例.txt' && !remove.textContent.trim();
+                  remove?.click();
+                  if(!svgRemove || !document.getElementById('attachment-chips').hidden) { window.post=post; return false; }
+                  const escape=()=>draft.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+                  const sent=[];
+                  window.post=message=>sent.push(message.kind);
+                  window.dispatchEvent(new Event('blur'));
+                  draft.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,repeat:true}));
+                  draft.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,isComposing:true}));
+                  const stayedOpen=sent.length===0;
+                  escape();
+                  close.click();
+                  pin.click();
+                  const canClickClose=!close.hidden && document.getElementById('pin-state').textContent.includes('关闭按钮');
+                  escape();
+                  close.click();
+                  pin.click();
+                  escape();
+                  close.click();
+                  window.post=post;
+                  return stayedOpen && canClickClose && !close.hidden &&
+                    sent.join(',')==='escape,close,pin,close,pin,escape,close';
+                })()"#),
+        ] {
+            assert_page_ready(name, &html, ready, (480, 320));
+        }
+
+        let first = vault::Reference {
+            title: "一条很长的来源标题 ".repeat(20), url: "https://example.invalid/article".to_owned(),
+            run_id: "search-test".to_owned(),
+        };
+        let sources = [&first];
+        let conversation = full::reply("回答第一段 [1]。", &sources, "search-test", Some("正在搜索…"), None);
+        let search_page = design::panel_page(&design::PanelPage {
+            kind: design::PanelKind::Search, target: "auto",
+            pinned: false, conversation: &conversation,
+        });
+        let updated = serde_json::json!(full::reply("回答第一段 [1]。\n\n回答第二段。", &sources, "search-test", None, None));
+        let ready = format!(r#"(() => {{
+          const details=document.querySelector('details.references');
+          const citation=document.querySelector('a.citation');
+          if (!details || details.open || !citation || typeof setAnswer !== 'function') return false;
+          if (citation.href!=='https://example.invalid/article') return false;
+          details.open=true;
+          details.querySelector('summary').focus();
+          setAnswer({updated},'');
+          const next=document.querySelector('details.references');
+          const feed=document.getElementById('float-body');
+          const summary=next.querySelector('summary');
+          const copy=document.querySelector('[data-action=copy]');
+          const lead=document.querySelector('.answer-text > p');
+          const detail=document.querySelector('.answer-text > p + p');
+          const composer=document.getElementById('composer').getBoundingClientRect();
+          const footer=document.querySelector('.float-footer').getBoundingClientRect();
+          const passed=next.open && document.activeElement===next.querySelector('summary') &&
+            next.querySelector('small').textContent==='example.invalid' &&
+            !!next.querySelector('.source-external svg[aria-hidden=true]') &&
+            !!summary.querySelector('.disclosure svg[aria-hidden=true]') &&
+            feed.scrollWidth<=feed.clientWidth+1 && copy && lead && detail &&
+            Math.abs(summary.getBoundingClientRect().top-copy.getBoundingClientRect().top)<=2 &&
+            summary.getBoundingClientRect().right<=copy.getBoundingClientRect().left &&
+            composer.bottom<=footer.top && footer.bottom<=window.innerHeight &&
+            Number(getComputedStyle(lead).fontWeight)>Number(getComputedStyle(detail).fontWeight);
+          next.open=false;
+          return passed;
+        }})()"#);
+        for size in [(320, 320), (468, 788)] {
+            assert_page_ready("result", &search_page, &ready, size);
+        }
+
+        let direction = vault::TranslationDirection { source: "中文".into(), target: "English".into() };
+        let first = full::translation_turn("5 个来源", Some(&direction), &full::reply("5 sources", &[], "first", None, None), "first");
+        let second_direction = vault::TranslationDirection { source: "auto".into(), target: "简体中文".into() };
+        let long_original = "Open the downloaded file and verify the contents before continuing. ".repeat(5);
+        let second = full::translation_turn(&long_original, Some(&second_direction),
+            &full::reply("打开下载的文件。", &[], "second", None, None), "second");
+        let german = vault::TranslationDirection { source: "auto".into(), target: "Deutsch".into() };
+        let retranslated = full::translation_turn(&long_original, Some(&german),
+            &full::reply("Öffnen Sie die heruntergeladene Datei.", &[], "second", None, None), "second");
+        let updated = serde_json::json!(format!("{first}{retranslated}"));
+        let page = design::panel_page(&design::PanelPage {
+            kind: design::PanelKind::Translate, target: "auto", pinned: false,
+            conversation: &format!("{first}{second}"),
+        });
+        let ready = format!(r#"(() => {{
+          if(window.translationTestPassed) return true;
+          if(window.translationTestFailure) return window.translationTestFailure;
+          const fail=reason=>window.translationTestFailure=reason;
+          const turns=document.querySelectorAll('.translation-turn');
+          if (turns.length!==2 || typeof setAnswer!=='function') return false;
+          try {{
+          const [first,second]=turns;
+          const copy=first.querySelector('[data-action=copy]').getBoundingClientRect();
+          const answer=first.querySelector('.answer-text').getBoundingClientRect();
+          const feed=document.getElementById('float-body');
+          const original=second.querySelector('details.translation-source');
+          if(!original) return fail('missing source disclosure');
+          if(original.open) return fail('source started expanded');
+          if(first.querySelector('.translation-direction').textContent!=='中文 译为 英语' ||
+            second.querySelector('.translation-direction').textContent!=='自动识别 译为 简体中文' ||
+            document.querySelector('#target').value!=='auto') return fail('initial language labels');
+          if(copy.width<=0 || Math.abs(copy.top-answer.top)>3 || answer.right>copy.left)
+            return fail('copy alignment '+JSON.stringify([copy.top,answer.top,answer.right,copy.left]));
+          if(feed.scrollWidth>feed.clientWidth+1)
+            return fail('translation overflow '+JSON.stringify([feed.scrollWidth,feed.clientWidth]));
+          const editor=document.getElementById('draft');
+          const send=window.post;
+          let submitted;
+          window.post=message=>{{submitted=message;}};
+          editor.value='翻译成德文';
+          editor.dispatchEvent(new Event('input'));
+          editor.dispatchEvent(new KeyboardEvent('keydown',{{key:'Enter',bubbles:true,cancelable:true}}));
+          window.post=send;
+          if(submitted?.kind!=='send'||submitted.text!=='翻译成德文') return fail('keyboard submission');
+          finishSend(true,submitted.text);
+          original.open=true;
+          original.querySelector('summary').focus();
+          setAnswer({updated},'');
+          const current=document.querySelectorAll('.translation-turn')[1];
+          const expanded=current.querySelector('details.translation-source');
+          const keptOpen=expanded.open && expanded.querySelector('summary')===document.activeElement;
+          let clipboard;
+          const execCommand=document.execCommand;
+          document.execCommand=command=>{{clipboard=command==='copy'&&document.querySelector('body > textarea')?.value;return true;}};
+          current.querySelector('[data-action=copy]').click();
+          document.execCommand=execCommand;
+          if (!keptOpen) return fail('disclosure state or focus');
+          if (editor.value!=='') return fail('accepted draft was not cleared');
+          if (current.querySelector('.translation-direction').textContent!=='自动识别 译为 德语') return fail('target label');
+          if (clipboard!=='Öffnen Sie die heruntergeladene Datei.') return fail('copied value: '+clipboard);
+          return window.translationTestPassed=true;
+          }} catch(error) {{ return fail(String(error)); }}
+        }})()"#);
+        assert_page_ready("result", &page, &ready, (320, 420));
+    }
+
+    fn assert_page_ready(name: &'static str, html: &str, ready: &str, (width, height): (i32, i32)) {
+        let ready = format!(r#"(() => {{
+            const buttons=[...document.querySelectorAll('button.icon-btn,button.send')];
+            const selects=[...document.querySelectorAll('select')];
+            const checks=[...document.querySelectorAll('input[type=checkbox]')];
+            if(!buttons.every(button=>button.hasAttribute('aria-label') &&
+              button.querySelector(':scope > svg[aria-hidden=true]'))) return 'icon button missing SVG';
+            if(!selects.every(select=>getComputedStyle(select).appearance==='none' &&
+              select.nextElementSibling?.matches('svg[aria-hidden=true]'))) return 'select missing SVG';
+            if(!checks.every(check=>check.nextElementSibling?.matches('svg[aria-hidden=true]'))) return 'checkbox missing SVG';
+            return ({ready});
+        }})()"#);
+        unsafe {
+            let window = create_window(
+                WS_EX_TOOLWINDOW, w!("STATIC"), "AI Tool WebView2 test",
+                WS_POPUP, [0, 0, width, height], null_mut(),
+            ).expect("创建隐藏测试窗口");
+            let view = build_view(window, html, width, height, name).expect("创建 WebView2");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut result = String::new();
+            while Instant::now() < deadline {
+                let (send, receive) = mpsc::channel();
+                view.evaluate_script_with_callback(
+                    &ready,
+                    move |value| { let _ = send.send(value); },
+                ).expect("读取实际 WebView2 DOM");
+                let next_poll = Instant::now() + Duration::from_millis(75);
+                while Instant::now() < next_poll {
+                    let mut message: MSG = zeroed();
+                    while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                    if let Ok(value) = receive.try_recv() {
+                        result = value;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if result == "true" { break; }
+            }
+            drop(view);
+            DestroyWindow(window);
+            assert_eq!(result, "true", "{name} 的 WebView2 初始页面没有挂载");
+        }
+    }
 }
 
 impl Panel {
@@ -1478,7 +2134,9 @@ impl Panel {
             size: Cell::new(design::PANEL_SIZE),
             kind: Cell::new(design::PanelKind::Quick),
             source: RefCell::new(String::new()),
-            history: RefCell::new((String::new(), String::new())),
+            session_id: RefCell::new(None),
+            translation_round: RefCell::new(None),
+            transcript: RefCell::new(PanelTranscript::default()),
             name,
         })
     }
@@ -1509,9 +2167,9 @@ impl Panel {
     }
 
     /// 把正文换掉：有渲染层就走 HTML，没有就退回纯文本。
-    unsafe fn show(&self, html: &str, plain: &str) {
+    unsafe fn show(&self, html: &str, plain: &str, reveal: &str) {
         if let Some(view) = self.view.borrow().as_ref() {
-            let _ = view.evaluate_script(&render::update_script(html));
+            let _ = view.evaluate_script(&render::update_script(html, reveal));
             return;
         }
         set_text(self.body, plain);
@@ -1591,16 +2249,126 @@ impl Panel {
     fn set_content(&self, kind: design::PanelKind, source: &str) {
         self.kind.set(kind);
         *self.source.borrow_mut() = source.to_owned();
+        self.transcript.replace(PanelTranscript::default());
     }
 
-    /// 记下已经说过的轮次；渲染当前回答时垫在它前面。
-    fn set_history(&self, html: String, plain: String) {
-        *self.history.borrow_mut() = (html, plain);
+    fn run_script(&self, script: &str) {
+        if let Some(view) = self.view.borrow().as_ref() {
+            let _ = view.evaluate_script(script);
+        }
     }
 
-    fn history(&self) -> (String, String) {
-        self.history.borrow().clone()
+    unsafe fn show_answer(&self, html: &str, plain: &str, reveal: bool) {
+        let transcript = self.transcript.borrow();
+        let reveal = if !reveal {
+            ""
+        } else if transcript.after.is_empty() {
+            "latest"
+        } else {
+            "translation"
+        };
+        self.show(&transcript.with_answer(html), &format!("{}{plain}\n{}", transcript.plain_before, transcript.plain_after), reveal);
     }
+}
+
+#[derive(Default)]
+struct PanelTranscript {
+    before: String,
+    after: String,
+    plain_before: String,
+    plain_after: String,
+    translation: Option<(String, vault::TranslationDirection, String)>,
+}
+
+impl PanelTranscript {
+    fn from_question(text: &str) -> Self {
+        Self {
+            before: full::user_message(text),
+            plain_before: format!("用户：{text}\n"),
+            ..Self::default()
+        }
+    }
+
+    fn from_session(session: &vault::Session) -> Self {
+        Self::from_parts(session, &session.messages, &[])
+    }
+
+    fn translating(session: Option<&vault::Session>, round: &str, original: &str, direction: vault::TranslationDirection) -> Self {
+        let mut transcript = session.map_or_else(Self::default, |session| {
+            match session::translation_turn(session, round) {
+                Some((question, next)) => Self::from_parts(session, &session.messages[..question], &session.messages[next..]),
+                None => Self::from_session(session),
+            }
+        });
+        transcript.plain_before.push_str(&format!("原文：{original}\n"));
+        transcript.translation = Some((original.to_owned(), direction, round.to_owned()));
+        transcript
+    }
+
+    fn from_parts(session: &vault::Session, before: &[vault::Message], after: &[vault::Message]) -> Self {
+        Self {
+            before: full::session_messages(session, before),
+            after: full::session_messages(session, after),
+            plain_before: plain_messages(before),
+            plain_after: plain_messages(after),
+            translation: None,
+        }
+    }
+
+    fn with_answer(&self, answer: &str) -> String {
+        if let Some((original, direction, round)) = &self.translation {
+            let turn = full::translation_turn(original, Some(direction), answer, round);
+            return format!(r#"{}<div id="current-answer">{turn}</div>{}"#, self.before, self.after);
+        }
+        format!(r#"{}<div id="current-answer">{answer}</div>{}"#, self.before, self.after)
+    }
+}
+
+/// 新附件优先，旧文件按最近轮次重放，限制单次请求的附件总量。
+fn model_attachments(
+    ask: chat::Ask,
+    history: &[(bool, String)],
+    session: Option<&vault::Session>,
+    root: Option<&std::path::Path>,
+    run_id: &str,
+    current: &[attachments::Upload],
+) -> Result<Vec<chat::ChatAttachment>, String> {
+    if ask == chat::Ask::Translate {
+        return Ok(Vec::new());
+    }
+    let user_turn = history.iter().filter(|(is_user, _)| *is_user).count();
+    let mut files = Vec::new();
+    let mut remaining = attachments::MAX_TOTAL_BYTES;
+    let mut remember = |ordinal: usize, items: &[attachments::Upload], remaining: &mut usize| -> Result<(), String> {
+        let size = items.iter().map(|upload| upload.bytes().len()).sum::<usize>();
+        if size <= *remaining {
+            for upload in items {
+                files.push(chat::ChatAttachment { user_turn: ordinal, content: upload.to_user_content()? });
+            }
+            *remaining -= size;
+        }
+        Ok(())
+    };
+    remember(user_turn, current, &mut remaining)?;
+    if let (Some(session), Some(root)) = (session, root) {
+        if !session.attachments.is_empty() {
+            let store = vault::Vault::open(root).map_err(|error| format!("无法读取会话附件：{error}"))?;
+            let history: Vec<_> = session.messages.iter()
+                .filter(|message| message.role == vault::Role::User).take(user_turn)
+                .map(|message| message.run_id.as_deref()).collect();
+            for (ordinal, previous) in history.into_iter().enumerate().rev() {
+                if remaining == 0 { break; }
+                let Some(previous) = previous.filter(|id| *id != run_id) else { continue; };
+                let size = session.attachments.iter().filter(|file| file.run_id == previous)
+                    .fold(0u64, |total, file| total.saturating_add(file.size));
+                if size == 0 || size > remaining as u64 { continue; }
+                let items = store.load_run_attachments(session, previous)
+                    .map_err(|error| format!("无法读取历史附件：{error}"))?;
+                remember(ordinal, &items, &mut remaining)?;
+            }
+        }
+    }
+    Ok(files)
 }
 
 /// 会话里的用户/助手轮次；系统提示与通知不参与小窗的历史。
@@ -1616,26 +2384,17 @@ fn turns_of(session: &vault::Session) -> Vec<(bool, String)> {
         .collect()
 }
 
-/// 把「用户/助手」轮次配成一段段问答，给面板折行显示用。
-fn pairs_of(turns: &[(bool, String)]) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    let mut pending: Option<String> = None;
-    for (from_user, text) in turns {
-        if *from_user {
-            pending = Some(text.clone());
-        } else if let Some(source) = pending.take() {
-            pairs.push((source, text.clone()));
-        }
-    }
-    pairs
-}
-
-/// 纯文本兜底：渲染层起不来时，`EDIT` 里也看得出之前说过什么。
-fn plain_turns(turns: &[(bool, String)]) -> String {
+/// 纯文本兜底按会话顺序显示用户消息、回复与状态。
+fn plain_messages(messages: &[vault::Message]) -> String {
     let mut text = String::new();
-    for (from_user, line) in turns {
-        text.push_str(if *from_user { "用户：" } else { "助手：" });
-        text.push_str(line);
+    for message in messages {
+        let label = match message.role {
+            vault::Role::User => "用户：",
+            vault::Role::Assistant => "助手：",
+            vault::Role::Notice | vault::Role::Tool => "",
+        };
+        text.push_str(label);
+        text.push_str(&message.text);
         text.push('\n');
     }
     text
@@ -1659,20 +2418,18 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     }
     CallNextHookEx(null_mut(), code, wparam, lparam)
 }
-/// Esc 全局收起：小窗是悬浮窗，焦点常在别的程序上，页面和消息循环都收不住。
+/// 浮条保留原应用焦点，由原生消息响应 Esc；带输入框的小窗自行处理 Esc。
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && wparam as u32 == WM_KEYDOWN {
         let event = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         if event.vkCode == u32::from(VK_ESCAPE) {
-            let wanted = APP.with(|slot| {
-                slot.get().is_some_and(|app| unsafe { app.dismissable() })
+            let handled = APP.with(|slot| {
+                let Some(app) = slot.get() else { return false; };
+                app.dismiss_target().is_some_and(|window| {
+                    PostMessageW(app.control, DISMISS, 0, window as LPARAM) != 0
+                })
             });
-            if wanted {
-                APP.with(|slot| {
-                    if let Some(app) = slot.get() {
-                        let _ = unsafe { PostMessageW(app.control, DISMISS, 0, 0) };
-                    }
-                });
+            if handled {
                 return 1;
             }
         }
@@ -1690,6 +2447,9 @@ unsafe extern "system" fn window_proc(
         let Some(app) = slot.get() else {
             return DefWindowProcW(window, message, wparam, lparam);
         };
+        if window == app.control && tray::menu_message(message, lparam) {
+            return 1;
+        }
         let low = wparam as u16;
         let panel = app.panel(window);
         match message {
@@ -1723,7 +2483,7 @@ unsafe extern "system" fn window_proc(
             }
             WM_CLOSE if window == app.full.window() => {
                 // 完整窗口关闭也只隐藏，会话内容留着。
-                ShowWindow(window, SW_HIDE);
+                app.hide(window);
             }
             WM_SIZE if window == app.full.window() => full::layout(app),
             WM_CLOSE if window == app.preferences.window() => {
@@ -1750,8 +2510,10 @@ unsafe extern "system" fn window_proc(
                 match action {
                     Some(Deferred::Full) => app.open_full(),
                     Some(Deferred::FullSession(id)) => {
-                        app.open_full();
-                        full::render_session(app, &id);
+                        full::open_at(app, Some(&id));
+                    }
+                    Some(Deferred::Attachments { view, token, remaining, byte_budget }) => {
+                        app.open_attachment_picker(view, token, remaining, byte_budget);
                     }
                     Some(Deferred::Settings) => {
                         if !preferences::open(app) {
@@ -1774,9 +2536,10 @@ unsafe extern "system" fn window_proc(
                 );
                 full::layout(app);
             }
-            tray::MESSAGE if window == app.control => match wparam as u32 {
+            SHOW_INSTANCE if window == app.control => app.open_full(),
+            tray::MESSAGE if window == app.control => match lparam as u32 {
                 WM_RBUTTONUP | WM_LBUTTONUP => {
-                    if let Some(command) = tray::popup(app.control) {
+                    if let Some(command) = tray::popup(app.control, app.shortcut_label().as_deref()) {
                         app.command(command);
                     }
                 }
@@ -1784,7 +2547,12 @@ unsafe extern "system" fn window_proc(
             },
             WM_TIMER if window == app.control && wparam == 1 => app.tick(),
             WM_TIMER if window == app.control && wparam == STREAM_STEP => app.pump(),
-            WM_HOTKEY if window == app.control && wparam == HOTKEY as usize => app.open_quick(),
+            WM_HOTKEY if window == app.control && app.shortcut.get()
+                .is_some_and(|(id, _)| wparam == id as usize) => {
+                if GetForegroundWindow() != app.preferences.window() || !app.preferences.capturing_shortcut() {
+                    app.open_quick();
+                }
+            }
             BAR_ACTION if window == app.control => match wparam {
                 BAR_TRANSLATE => app.open_result(TRANSLATE),
                 BAR_SEARCH => app.open_result(SEARCH),
@@ -1793,7 +2561,7 @@ unsafe extern "system" fn window_proc(
                     ShowWindow(app.bar, SW_HIDE);
                 }
             },
-            DISMISS if window == app.control => app.dismiss(),
+            DISMISS if window == app.control => app.dismiss(lparam as HWND),
             WM_COMMAND if lparam != 0 => match low {
                 TRANSLATE | SEARCH | EXPLAIN => app.open_result(low),
                 PIN => {
@@ -1842,18 +2610,9 @@ unsafe extern "system" fn window_proc(
                 );
                 panel.unwrap().layout();
             }
-            WM_ACTIVATE
-                if low == WA_INACTIVE as u16 && panel.is_some_and(|panel| !panel.pinned.get()) =>
-            {
-                app.hide(window);
-            }
-            WM_CLOSE if panel.is_some() || window == app.bar => {
-                if window == app.bar {
-                    ShowWindow(window, SW_HIDE);
-                } else {
-                    app.hide(window);
-                }
-            }
+            // 小窗的关闭方式由浮窗自己的固定状态决定。
+            WM_CLOSE if panel.is_some() => {}
+            WM_CLOSE if window == app.bar => app.dismiss(window),
             WM_DESTROY if window == app.control => {
                 PostQuitMessage(0);
             }
