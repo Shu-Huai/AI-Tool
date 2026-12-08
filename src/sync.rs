@@ -109,11 +109,7 @@ impl Controller {
                 reply.device.save()?;
                 let count = reply.device.conflicts().len();
                 self.device.replace(reply.device);
-                let status = if count == 0 {
-                    "同步完成。".to_owned()
-                } else {
-                    format!("已同步可合并的设置，仍有 {count} 项冲突。")
-                };
+                let status = status_line(count, reply.sessions.is_err());
                 let sessions = describe_sessions(&reply.sessions);
                 let notes: Vec<_> = [Some(status), outcome.warning, warning, sessions]
                     .into_iter()
@@ -164,6 +160,17 @@ impl Controller {
     }
 }
 
+
+/// 设置那半边的结论。会话同步失败时不能说「同步完成」，否则一次同步里
+/// 「同步完成」和「会话同步失败」会同时出现在状态栏里，读起来自相矛盾。
+fn status_line(conflicts: usize, sessions_failed: bool) -> String {
+    match (conflicts, sessions_failed) {
+        (0, false) => "同步完成。".to_owned(),
+        (0, true) => "设置已同步。".to_owned(),
+        (count, false) => format!("已同步可合并的设置，仍有 {count} 项冲突。"),
+        (count, true) => format!("设置已同步，仍有 {count} 项冲突。"),
+    }
+}
 
 /// 把一次会话镜像的结果说成人话。
 fn describe_sessions(result: &Result<Option<Report>, String>) -> Option<String> {
@@ -275,6 +282,17 @@ mod tests {
         assert_eq!(result.language, "English");
         assert_eq!(result.provider_params["custom"], 2);
         assert_eq!(result.provider_params["other"], 3);
+    }
+
+    #[test]
+    fn a_failed_session_mirror_never_reads_as_plain_success() {
+        assert_eq!(status_line(0, false), "同步完成。");
+        assert_eq!(status_line(0, true), "设置已同步。");
+        assert_eq!(status_line(2, false), "已同步可合并的设置，仍有 2 项冲突。");
+        assert_eq!(status_line(2, true), "设置已同步，仍有 2 项冲突。");
+        let line = format!("{} {}", status_line(0, true), describe_sessions(&Err("连不上 WebDAV 服务器。".to_owned())).unwrap());
+        assert_eq!(line, "设置已同步。 会话同步失败：连不上 WebDAV 服务器。");
+        assert!(!line.contains("同步完成"));
     }
 
     #[test]
