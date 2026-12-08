@@ -878,6 +878,8 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
 </section>
 <div class="sync-actions">
   <span class="status" id="dav-status" role="status">尚未同步。</span>
+  <button class="btn line-btn" type="button" data-action="webdav-check" data-probe="dav">检测连接</button>
+  <span class="status" data-probe-status="dav" role="status"></span>
   <button class="btn line-btn" type="button" data-action="webdav-now" disabled>立即同步</button>
   <button class="btn solid" type="button" data-action="webdav-save">保存连接</button>
 </div>
@@ -1042,6 +1044,10 @@ const SETTINGS_SCRIPT: &str = r#"(function(){
     var action=event.target.closest('[data-action]');
     if(!action){ return; }
     var name=action.getAttribute('data-action');
+    if(name==='webdav-check'){
+      post({kind:'webdav-check',url:dav('url').value,username:dav('user').value,password:dav('password').value});
+      return;
+    }
     if(name==='webdav-save'){
       post({kind:name,url:dav('url').value.trim(),username:dav('user').value.trim(),
         password:dav('clear').checked?'':dav('password').value||null,enabled:dav('enabled').checked});
@@ -1268,6 +1274,9 @@ mod tests {
         assert!(page.contains("data-field=\"tavily_api_key\""));
         assert!(page.contains("id=\"dav-url\""));
         assert!(page.contains("data-action=\"webdav-save\""));
+        assert!(page.contains("data-action=\"webdav-check\""));
+        assert!(page.contains("data-probe-status=\"dav\""));
+        assert!(page.contains("kind:'webdav-check'"));
         assert!(page.contains("填写目录地址"));
         // 填进来的是目录地址，不然用户会以为自己漏填了文件名。
         assert!(page.contains("replace(/settings\\.json$/,'')"));

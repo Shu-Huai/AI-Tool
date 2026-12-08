@@ -399,6 +399,33 @@ impl Remote<'_> {
     }
 }
 
+/// 设置页的「检测连接」：建目录、写一个探测文件、读回、删掉。
+/// 只有这一串全过，才说明这条连接真的能用来同步设置与会话。
+pub fn check(url: &str, username: &str, password: &str) -> Result<String, String> {
+    let endpoint = endpoint(url)?;
+    let mut dav = crate::dav::Dav::new(endpoint.as_str(), username, password)?;
+    dav.create_base()?;
+    let body = b"AI Tool probe".to_vec();
+    dav.put(PROBE_FILE, &body).map_err(|error| match error.as_str() {
+        "上传远端文件失败（HTTP 401）。" => "账号或密码不对（HTTP 401）。".to_owned(),
+        "上传远端文件失败（HTTP 403）。" => "目录没有写权限（HTTP 403）。".to_owned(),
+        other => other.to_owned(),
+    })?;
+    let read = dav.get(PROBE_FILE).map_err(|error| match error.as_str() {
+        "读取远端文件失败（HTTP 401）。" => "账号或密码不对（HTTP 401）。".to_owned(),
+        other => other.to_owned(),
+    })?;
+    dav.delete(PROBE_FILE)?;
+    match read {
+        Some(bytes) if bytes == body => Ok("连接正常：目录可读可写，探测文件已清理。".to_owned()),
+        Some(_) => Err("探测文件写进去再读回来内容不一致，这个地址可能不支持标准 WebDAV。".to_owned()),
+        None => Err("刚写进去的探测文件读不到，这个地址可能不支持标准 WebDAV。".to_owned()),
+    }
+}
+
+/// 检测时用的临时文件名，同步本身不会碰它。
+const PROBE_FILE: &str = ".aitool-probe";
+
 fn network_error(error: reqwest::Error) -> String {
     if error.is_timeout() {
         "WebDAV 请求超时，稍后会重试。".to_owned()

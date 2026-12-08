@@ -23,16 +23,18 @@ pub enum Probe {
     Model,
     Vision,
     Search,
+    Dav,
 }
 
 impl Probe {
-    const ALL: [Self; 3] = [Self::Model, Self::Vision, Self::Search];
+    const ALL: [Self; 4] = [Self::Model, Self::Vision, Self::Search, Self::Dav];
 
     fn key(self) -> &'static str {
         match self {
             Self::Model => "model",
             Self::Vision => "vision",
             Self::Search => "search",
+            Self::Dav => "dav",
         }
     }
 
@@ -41,6 +43,7 @@ impl Probe {
             Self::Model => "正在检测模型连通性…",
             Self::Vision => "正在发送内置测试图片…",
             Self::Search => "正在检测 Tavily 搜索…",
+            Self::Dav => "正在检测 WebDAV 连接…",
         }
     }
 
@@ -51,6 +54,8 @@ impl Probe {
                 let sources = crate::tavily::search(&settings.tavily_api_key, "Windows clipboard Microsoft Support").await?;
                 Ok(format!("搜索连通性检测通过，收到 {} 条结果。", sources.len()))
             }
+            // WebDAV 检测要用表单里的地址与密码，不走这条通用路径。
+            Self::Dav => Err("WebDAV 检测需要地址与账号。".to_owned()),
         }
     }
 }
@@ -65,7 +70,7 @@ pub fn take_probes() -> Vec<ProbeResult> {
 pub struct Preferences {
     window: Cell<HWND>,
     view: RefCell<Option<wry::WebView>>,
-    testing: [Cell<bool>; 3],
+    testing: [Cell<bool>; 4],
     capturing_shortcut: Cell<bool>,
 }
 
@@ -191,6 +196,49 @@ pub fn render(app: &App) {
     }
 }
 
+/// WebDAV 检测：填了密码就用表单里的，留空沿用已保存的密码。
+fn test_dav(app: &App, message: &serde_json::Value, probe: Probe) {
+    let text = |key: &str| message[key].as_str().unwrap_or_default().trim().to_owned();
+    let url = text("url");
+    if url.is_empty() {
+        app.preferences.probe_status(probe, "error", "先填写 WebDAV 地址。");
+        return;
+    }
+    let typed = message["password"].as_str().unwrap_or_default().to_owned();
+    let password = if typed.is_empty() {
+        match crate::webdav::Device::load().and_then(|device| device.credentials()) {
+            Ok((_, _, stored)) => stored,
+            Err(error) => {
+                app.preferences.probe_status(probe, "error", &error);
+                return;
+            }
+        }
+    } else {
+        typed
+    };
+    let username = text("username");
+    let testing = &app.preferences.testing[probe as usize];
+    testing.set(true);
+    app.preferences.probe_status(probe, "wait", probe.progress());
+    let control = app.control as isize;
+    std::thread::spawn(move || {
+        let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .map_err(|error| format!("无法启动连通性检测：{error}"))
+            .and_then(|runtime| runtime.block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    async { crate::webdav::check(&url, &username, &password) },
+                )
+                .await
+                .unwrap_or_else(|_| Err("检测超时，请检查地址或网络连接。".to_owned()))
+            }));
+        if let Ok(mut slot) = PROBES.lock() {
+            slot.push((probe, result));
+        }
+        unsafe { PostMessageW(control as HWND, PROBE_DONE, 0, 0) };
+    });
+}
+
 /// 页面发来的消息：保存、测试、回到会话。
 pub fn handle(app: &App, message: &serde_json::Value) {
     match message["kind"].as_str() {
@@ -213,6 +261,7 @@ pub fn handle(app: &App, message: &serde_json::Value) {
                 Err(error) => app.preferences.webdav_error(&error),
             }
         }
+        Some("webdav-check") => test(app, message, Probe::Dav),
         Some("webdav-now" | "webdav-resolve") => {
             let choices = message["choices"].as_object().into_iter().flatten().filter_map(|(path, value)| {
                 let choice = match value.as_str()? {
@@ -307,10 +356,14 @@ fn save(app: &App, message: &serde_json::Value) {
     }
 }
 
-/// 检测使用当前表单值，允许模型、图片与搜索分别运行。
+/// 检测使用当前表单值，允许模型、图片、搜索与 WebDAV 分别运行。
 fn test(app: &App, message: &serde_json::Value, probe: Probe) {
     let testing = &app.preferences.testing[probe as usize];
     if testing.get() {
+        return;
+    }
+    if matches!(probe, Probe::Dav) {
+        test_dav(app, message, probe);
         return;
     }
     let settings = match if matches!(probe, Probe::Search) {

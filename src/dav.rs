@@ -40,6 +40,26 @@ impl Dav {
         })
     }
 
+    /// 只把 `base` 这个目录本身建出来：设置页的连通性检测要用它，
+    /// 建目录失败时给出比「上传失败 HTTP 409」更能说明问题的话。
+    pub fn create_base(&mut self) -> Result<(), String> {
+        let url = self.base.clone();
+        let status = self
+            .runtime
+            .block_on(self.request(Method::from_bytes(b"MKCOL").unwrap(), url).send())
+            .map_err(network_error)?
+            .status();
+        match status {
+            status if status.is_success() => Ok(()),
+            StatusCode::METHOD_NOT_ALLOWED => Ok(()),
+            StatusCode::UNAUTHORIZED => Err("账号或密码不对（HTTP 401）。".to_owned()),
+            StatusCode::FORBIDDEN => Err("没有创建目录的权限（HTTP 403）。".to_owned()),
+            StatusCode::NOT_FOUND => Err("上级目录不存在（HTTP 404）。".to_owned()),
+            StatusCode::CONFLICT => Err("上级目录不存在，或者服务器不允许在这里建子目录（HTTP 409）。".to_owned()),
+            status => Err(format!("WebDAV 返回了 HTTP {}。", status.as_u16())),
+        }
+    }
+
     fn url(&self, path: &str) -> Result<Url, String> {
         let path = path.trim_start_matches('/');
         if path.is_empty() || path.split('/').any(|part| part == ".." || part == "." || part.is_empty()) {
@@ -265,6 +285,23 @@ mod tests {
             }
         });
         (address, files)
+    }
+
+    #[test]
+    fn the_settings_probe_builds_writes_reads_and_cleans_up() {
+        let (base, files) = stub_server();
+        let message = crate::webdav::check(&format!("{base}settings.json"), "tester", "fake").expect("检测应通过");
+        assert!(message.contains("可读可写"), "{message}");
+        // 探测文件删干净了，别留在用户的 WebDAV 上。
+        assert!(files.lock().unwrap().is_empty(), "{:?}", files.lock().unwrap().keys());
+    }
+
+    #[test]
+    fn the_settings_probe_reports_an_unreachable_server() {
+        // 端口上没有服务：要给出「连不上」，而不是含糊的失败。
+        let base = "http://127.0.0.1:1/dav/settings.json";
+        let error = crate::webdav::check(base, "tester", "fake").unwrap_err();
+        assert!(error.contains("连不上"), "{error}");
     }
 
     #[test]
