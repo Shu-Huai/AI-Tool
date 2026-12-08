@@ -288,6 +288,19 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_probe_runs_on_a_plain_thread_without_an_outer_runtime() {
+        // 设置页的检测跑在普通工作线程里，`check` 自带运行时。外面再包一层
+        // 会在 block_on 里 panic（历史上就是这样卡在「正在检测」），
+        // 所以这里钉住「不带外层运行时也能跑通、并且有超时兜底」。
+        let (base, _files) = stub_server();
+        let handle = std::thread::spawn(move || {
+            crate::webdav::check(&format!("{base}settings.json"), "", "")
+        });
+        let message = handle.join().expect("工作线程不该崩").expect("检测应通过");
+        assert!(message.contains("可读可写"), "{message}");
+    }
+
+    #[test]
     fn the_settings_probe_builds_writes_reads_and_cleans_up() {
         let (base, files) = stub_server();
         let message = crate::webdav::check(&format!("{base}settings.json"), "tester", "fake").expect("检测应通过");

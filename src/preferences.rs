@@ -222,21 +222,24 @@ fn test_dav(app: &App, message: &serde_json::Value, probe: Probe) {
     app.preferences.probe_status(probe, "wait", probe.progress());
     let control = app.control as isize;
     std::thread::spawn(move || {
-        let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
-            .map_err(|error| format!("无法启动连通性检测：{error}"))
-            .and_then(|runtime| runtime.block_on(async {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    async { crate::webdav::check(&url, &username, &password) },
-                )
-                .await
-                .unwrap_or_else(|_| Err("检测超时，请检查地址或网络连接。".to_owned()))
-            }));
+        let result = run_dav_check(&url, &username, &password);
         if let Ok(mut slot) = PROBES.lock() {
             slot.push((probe, result));
         }
         unsafe { PostMessageW(control as HWND, PROBE_DONE, 0, 0) };
     });
+}
+
+/// 在工作线程里跑一次 WebDAV 检测。
+///
+/// `webdav::check` 自带 tokio 运行时，外面再包一层会在 `block_on` 里直接
+/// panic；线程一崩，`PROBE_DONE` 就再也不会发出，界面上永远停在「正在检测」。
+/// 这里把它兜住：任何异常都换成一句人能看懂的失败。
+fn run_dav_check(url: &str, username: &str, password: &str) -> Result<String, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::webdav::check(url, username, password)
+    }))
+    .unwrap_or_else(|_| Err("连通性检测异常中止，请重试。".to_owned()))
 }
 
 /// 页面发来的消息：保存、测试、回到会话。
