@@ -449,8 +449,27 @@ const CHAT_SCRIPT: &str = r#"(function(){
     window.setNotice('');
     followUpdate(feed,content,html,true,id!==currentConversation);
     currentConversation=id;
+    olderPending=false;
+    olderMore=false;
   };
   window.setTranscript=function(html){ followUpdate(feed,content,html,false); };
+  var olderPending=false, olderMore=false;
+  window.setOlder=function(more){ olderMore=!!more; if(!olderMore){ olderPending=false; } };
+  window.prependTranscript=function(html,more){
+    var distance=content.scrollHeight-feed.scrollTop;
+    var template=document.createElement('template');
+    template.innerHTML=html;
+    content.insertBefore(template.content,content.firstChild);
+    feed.scrollTop=content.scrollHeight-distance;
+    olderPending=false;
+    olderMore=!!more;
+  };
+  feed.addEventListener('scroll',function(){
+    if(feed.scrollTop<80&&olderMore&&!olderPending&&currentConversation){
+      olderPending=true;
+      post({kind:'older',id:currentConversation});
+    }
+  });
   window.setNotice=function(text){
     var node=document.getElementById('hint');
     node.textContent=text;
@@ -1117,6 +1136,9 @@ mod tests {
         assert!(page.contains("kind:'history-more'"), "滚到底要能再要一批");
         assert!(page.contains("rootMargin:'200px'"), "提前 200 像素开始加载");
         assert!(page.contains("group==='today'?'今天':'更早'"), "追加的组要自带标题");
+        assert!(page.contains("window.prependTranscript"), "正文要能往前追加");
+        assert!(page.contains("window.setOlder"), "要能告诉页面还有没有更早的");
+        assert!(page.contains("kind:'older'"), "上滚到顶要再要一批正文");
         assert!(page.contains("data-action=\"settings\""));
         assert!(
             page.contains(r#"<textarea id="draft" aria-label="消息输入" rows="1"></textarea>"#),

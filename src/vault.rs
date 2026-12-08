@@ -349,6 +349,21 @@ pub struct SessionPage {
     pub skipped: usize,
 }
 
+/// 打开会话时读到的一段：`messages` 只是窗口，`before` 是继续往前读的游标。
+/// 这里给出的 `session` 只用于渲染（`messages` 为空、`written` 归零），不要写回。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transcript {
+    pub session: Session,
+    pub messages: Vec<Message>,
+    pub before: Option<String>,
+}
+
+impl Transcript {
+    pub fn has_more(&self) -> bool {
+        self.before.is_some()
+    }
+}
+
 /// `index.json` 的内容：把每个 `meta.json` 的列表字段汇总到一个小文件。
 /// 它是派生缓存，不参与同步，坏了就重建。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -578,6 +593,63 @@ impl Vault {
         }
     }
 
+    /// 只读会话尾部：会话头 + 最后若干条消息，不碰更早的段。
+    pub fn tail(&self, id: &str, count: usize) -> Result<Option<Transcript>> {
+        let Some(meta) = self.read_meta(id)? else {
+            let Some(session) = self.load_flat(id)? else {
+                return Ok(None);
+            };
+            let before = None;
+            let messages = session.messages.clone();
+            return Ok(Some(Transcript { session, messages, before }));
+        };
+        let names = self.chunk_names(id)?;
+        let end = names.len();
+        Ok(Some(self.window(meta.shell(), &names, end, count)?))
+    }
+
+    /// 从 `before` 指向的那一段往前再读一批；`before` 来自上一次返回。
+    pub fn older(&self, id: &str, before: &str, count: usize) -> Result<Option<Transcript>> {
+        let Some(meta) = self.read_meta(id)? else {
+            return Ok(None);
+        };
+        let names = self.chunk_names(id)?;
+        let Some(end) = names.iter().position(|name| name == before) else {
+            return Ok(Some(Transcript { session: meta.shell(), messages: Vec::new(), before: None }));
+        };
+        Ok(Some(self.window(meta.shell(), &names, end, count)?))
+    }
+
+    /// 从第 `end` 段往前凑够 `count` 条（至少凑到一个提问开头），不读更早的段。
+    fn window(&self, mut session: Session, names: &[String], end: usize, count: usize) -> Result<Transcript> {
+        let want = count.max(1);
+        let mut index = end.min(names.len());
+        let mut messages: Vec<Message> = Vec::new();
+        let mut before = None;
+        while index > 0 {
+            index -= 1;
+            let mut merged = self.read_chunk(&session.id, &names[index])?;
+            merged.append(&mut messages);
+            messages = merged;
+            before = if index > 0 { Some(names[index - 1].clone()) } else { None };
+            // 从一轮的提问处开始渲染，译文配对才不会断在半截。
+            if messages.len() >= want && messages.first().map(|message| message.role) == Some(Role::User) {
+                break;
+            }
+            if messages.len() >= want.saturating_mul(8) {
+                break;
+            }
+        }
+        if session.run.is_running() {
+            let pending = self.read_pending(&session.id)?;
+            if pending.run_id == session.run.run_id {
+                session.run.partial = pending.partial;
+            }
+        }
+        session.written = 0;
+        Ok(Transcript { session, messages, before })
+    }
+
     fn read_meta(&self, id: &str) -> Result<Option<Meta>> {
         let path = self.meta_path(id)?;
         match fs::read(&path) {
@@ -700,7 +772,11 @@ impl Vault {
         write_atomic(&self.pending_path(&session.id)?, &bytes).map_err(Error::Io)
     }
 
-    /// 追加消息到本设备当前段；段满了就封段开新文件。
+    /// 追加消息到本设备当前段；段满了就开新段。
+    ///
+    /// 只在本段仍是「全局最后一段」时继续写：别的设备插进来之后再往旧段里
+    /// 追加，自己的新消息就会排到对方前面去。此时另开新段，交错顺序交给
+    /// 段名里的首条时间戳。单设备连续对话因此是一段到底，读尾部只碰一两个文件。
     fn append_messages(&self, id: &str, messages: &[Message]) -> Result<()> {
         if messages.is_empty() {
             return Ok(());
@@ -711,18 +787,13 @@ impl Vault {
             .iter()
             .rev()
             .find(|name| name.starts_with(&format!("{}-", self.device)))
-            .cloned();
+            .cloned()
+            .filter(|name| names.last() == Some(name));
         if let Some(name) = current {
             let path = self.chunks_dir(id)?.join(&name);
             let size = fs::metadata(&path)?.len();
             let count = count_lines(&path)?;
-            // 一轮结束（助手答复或提示落盘）即封段：下一条消息开新段。
-            // 这样跨设备交错的最小单位是「轮」，别人不会插进本轮中间。
-            let sealed = matches!(
-                last_role(&path)?,
-                Some(Role::Assistant) | Some(Role::Notice)
-            );
-            if !sealed && size < CHUNK_BYTES && count + messages.len() <= CHUNK_MESSAGES {
+            if size < CHUNK_BYTES && count + messages.len() <= CHUNK_MESSAGES {
                 return append_lines(&path, messages);
             }
         }
@@ -1297,19 +1368,6 @@ fn count_lines(path: &Path) -> io::Result<usize> {
         .count())
 }
 
-/// 段里最后一条消息的角色。段只读一次就能判断这一轮是否已经结束。
-fn last_role(path: &Path) -> io::Result<Option<Role>> {
-    let bytes = fs::read(path)?;
-    let mut role = None;
-    for line in bytes.split(|byte| *byte == b'\n') {
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let message: Message = serde_json::from_slice(line).map_err(io::Error::other)?;
-        role = Some(message.role);
-    }
-    Ok(role)
-}
 
 fn lines_of(messages: &[Message]) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -1598,6 +1656,49 @@ mod tests {
             .map(|summary| summary.id.as_str())
             .collect();
         assert_eq!(ids, vec![newer.id.as_str(), older.id.as_str()]);
+    }
+
+    /// 同一台设备连续对话应当一直写在同一个段里，否则读尾部会读一堆碎文件。
+    #[test]
+    fn one_device_keeps_its_conversation_in_a_single_segment() {
+        let mut scratch = Scratch::new();
+        let created = scratch.vault.create(Entry::Quick, "单段", 1_000).unwrap();
+        let mut session = created.clone();
+        for round in 0..8 {
+            let at = 1_000 + round * 10;
+            session.messages.push(Message { role: Role::User, text: format!("问{round}"), at, run_id: None, reply_kind: None });
+            session.messages.push(Message { role: Role::Assistant, text: format!("答{round}"), at: at + 1, run_id: None, reply_kind: None });
+            scratch.vault.save(&mut session, at + 2).unwrap();
+        }
+        assert_eq!(chunk_totals(&scratch.vault, &created.id).0, 1);
+        assert_eq!(scratch.vault.load(&created.id).unwrap().unwrap().messages.len(), 16);
+    }
+
+    /// 打开历史会话只读会话头和最后一个段，不把全部消息读进内存。
+    #[test]
+    fn tail_reads_only_the_last_segment() {
+        let mut scratch = Scratch::new();
+        let created = scratch.vault.create(Entry::Quick, "尾部", 1_000).unwrap();
+        let mut session = created.clone();
+        for round in 0..20 {
+            let at = 1_000 + round * 10;
+            session.messages.push(Message { role: Role::User, text: format!("问{round}"), at, run_id: None, reply_kind: None });
+            session.messages.push(Message { role: Role::Assistant, text: format!("答{round}"), at: at + 1, run_id: None, reply_kind: None });
+            scratch.vault.save(&mut session, at + 2).unwrap();
+        }
+        let reopened = scratch.reopen();
+        let transcript = reopened.tail(&created.id, 6).unwrap().unwrap();
+        assert_eq!(transcript.messages.len(), 8, "只该读最后一个段");
+        assert_eq!(transcript.messages[0].role, Role::User);
+        assert!(transcript.has_more());
+        assert!(reopened.read_stats().0 <= 3, "读文件数 {:?}", reopened.read_stats());
+
+        let before = transcript.before.clone().expect("还有更早的段");
+        let guards = reopened.read_stats().0;
+        let older = reopened.older(&created.id, &before, 6).unwrap().unwrap();
+        assert_eq!(older.messages.len(), 16);
+        assert!(older.messages.last().unwrap().at < transcript.messages[0].at);
+        assert!(reopened.read_stats().0 - guards <= 2, "{:?}", reopened.read_stats());
     }
 
     #[test]
