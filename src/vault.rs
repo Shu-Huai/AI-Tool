@@ -1229,6 +1229,37 @@ impl Vault {
         Ok(())
     }
 
+    /// 复制一份会话到新的标识下（同步分叉时保留本地那份）。
+    pub fn copy_session(&mut self, id: &str, at: u64) -> Result<Option<String>> {
+        let Some(source) = self.read_meta(id)? else {
+            return Ok(None);
+        };
+        let new_id = self.free_id(at)?;
+        copy_tree(&self.session_dir(id)?, &self.session_dir(&new_id)?).map_err(Error::Io)?;
+        let mut copy = source;
+        copy.id = new_id.clone();
+        copy.revision = 1;
+        copy.created_at = at;
+        copy.updated_at = at;
+        copy.title = format!("{}（冲突副本）", copy.title);
+        write_atomic(&self.meta_path(&new_id)?, &serde_json::to_vec_pretty(&copy)?).map_err(Error::Io)?;
+        Ok(Some(new_id))
+    }
+
+    /// 删掉本地会话文件，不写墓碑：只有一个方向（远端已删）时才这么干。
+    pub fn drop_session(&self, id: &str) -> Result<()> {
+        let directory = self.session_dir(id)?;
+        if directory.exists() {
+            fs::remove_dir_all(&directory)?;
+        }
+        let _ = fs::remove_file(self.flat_path(id)?);
+        if let Some(mut doc) = self.read_index() {
+            doc.entries.retain(|entry| entry.id != id);
+            let _ = self.write_index(&doc);
+        }
+        Ok(())
+    }
+
     /// 墓碑列表，供同步时告诉其它设备哪些会话已经消失。
     pub fn tombstones(&self) -> Result<Vec<String>> {
         let entries = match fs::read_dir(self.tombstones_dir()) {

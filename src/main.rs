@@ -4,6 +4,7 @@ mod audience;
 mod attachments;
 mod chat;
 mod clipboard;
+mod dav;
 mod design;
 mod full;
 mod hotkey;
