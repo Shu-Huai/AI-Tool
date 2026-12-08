@@ -300,6 +300,80 @@ mod tests {
         assert!(message.contains("可读可写"), "{message}");
     }
 
+    /// 一个「写进去要过几次 GET 才看得见」的假服务器：用来钉住读回重试。
+    fn soft_read_stub(misses: usize) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("监听");
+        let address = format!("http://{}/dav/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut stored: Option<Vec<u8>> = None;
+            let mut reads = 0usize;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Ok(read) = stream.read(&mut chunk) else { return };
+                    if read == 0 { break; }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let head = String::from_utf8_lossy(&buffer[..end]).to_lowercase();
+                    let length = head.lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buffer.len() < end + 4 + length { continue; }
+                    let line = head.lines().next().unwrap_or("").to_owned();
+                    let body = buffer[end + 4..end + 4 + length].to_vec();
+                    let (status, payload) = if line.starts_with("put ") {
+                        stored = Some(body);
+                        (201, Vec::new())
+                    } else if line.starts_with("mkcol ") {
+                        (201, Vec::new())
+                    } else if line.starts_with("get ") {
+                        reads += 1;
+                        match &stored {
+                            Some(bytes) if reads > misses => (200, bytes.clone()),
+                            _ => (404, Vec::new()),
+                        }
+                    } else if line.starts_with("delete ") {
+                        stored = None;
+                        (204, Vec::new())
+                    } else {
+                        (405, Vec::new())
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.write_all(&payload);
+                    let _ = stream.flush();
+                    break;
+                }
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn the_settings_probe_retries_when_writes_show_up_late() {
+        // 前两次读回到 404，之后才看得见：这是服务端延迟可见，不是不支持。
+        let base = soft_read_stub(2);
+        let message = crate::webdav::check(&format!("{base}settings.json"), "", "")
+            .expect("重试后应当成功");
+        assert!(message.contains("可读可写"), "{message}");
+        assert!(message.contains("重试"), "{message}");
+    }
+
+    #[test]
+    fn the_settings_probe_names_the_file_when_reads_never_succeed() {
+        let base = soft_read_stub(usize::MAX);
+        let error = crate::webdav::check(&format!("{base}settings.json"), "", "").unwrap_err();
+        assert!(error.contains("写进去了但读不回来"), "{error}");
+        assert!(error.contains("可能不是标准 WebDAV"), "{error}");
+    }
+
     #[test]
     fn the_settings_probe_builds_writes_reads_and_cleans_up() {
         let (base, files) = stub_server();

@@ -406,25 +406,49 @@ pub fn check(url: &str, username: &str, password: &str) -> Result<String, String
     let mut dav = crate::dav::Dav::new(endpoint.as_str(), username, password)?;
     dav.create_base()?;
     let body = b"AI Tool probe".to_vec();
-    dav.put(PROBE_FILE, &body).map_err(|error| match error.as_str() {
-        "上传远端文件失败（HTTP 401）。" => "账号或密码不对（HTTP 401）。".to_owned(),
-        "上传远端文件失败（HTTP 403）。" => "目录没有写权限（HTTP 403）。".to_owned(),
-        other => other.to_owned(),
-    })?;
-    let read = dav.get(PROBE_FILE).map_err(|error| match error.as_str() {
-        "读取远端文件失败（HTTP 401）。" => "账号或密码不对（HTTP 401）。".to_owned(),
-        other => other.to_owned(),
-    })?;
-    dav.delete(PROBE_FILE)?;
-    match read {
-        Some(bytes) if bytes == body => Ok("连接正常：目录可读可写，探测文件已清理。".to_owned()),
-        Some(_) => Err("探测文件写进去再读回来内容不一致，这个地址可能不支持标准 WebDAV。".to_owned()),
-        None => Err("刚写进去的探测文件读不到，这个地址可能不支持标准 WebDAV。".to_owned()),
+    // 不少服务端上传成功会先回 201/204，读回却要等几秒才看得到；
+    // 只试一次会把正常服务器误判成「不支持标准 WebDAV」。
+    let mut last = None;
+    for attempt in 0..RETRIES {
+        let written = dav.put(PROBE_FILE, &body).map_err(|error| match error.as_str() {
+            "上传远端文件失败（HTTP 401）。" => "账号或密码不对（HTTP 401）。".to_owned(),
+            "上传远端文件失败（HTTP 403）。" => "目录没有写权限（HTTP 403）。".to_owned(),
+            other => other.to_owned(),
+        });
+        if let Err(error) = written {
+            return Err(error);
+        }
+        match dav.get(PROBE_FILE) {
+            Ok(Some(bytes)) if bytes == body => {
+                let _ = dav.delete(PROBE_FILE);
+                let note = if attempt == 0 { String::new() } else { format!("（读回重试 {} 次）", attempt + 1) };
+                return Ok(format!("连接正常：目录可读可写，探测文件已清理。{note}"));
+            }
+            Ok(Some(bytes)) => last = Some(format!("内容不一致（收到 {} 字节）", bytes.len())),
+            Ok(None) => last = Some("刚写进去的文件还读不到".to_owned()),
+            Err(error) => return Err(match error.as_str() {
+                "读取远端文件失败（HTTP 401）。" => "账号或密码不对（HTTP 401）。".to_owned(),
+                other => other.to_owned(),
+            }),
+        }
+        std::thread::sleep(Duration::from_millis(400));
     }
+    let _ = dav.delete(PROBE_FILE);
+    Err(format!(
+        "写进去了但读不回来：{}。地址 {} 可能不是标准 WebDAV（常见于只写不读的分享链接或同步盘）。",
+        last.unwrap_or_else(|| "没有响应".to_owned()),
+        endpoint
+    ))
 }
 
+/// 读回探测文件最多试几次，每次间隔 400ms。
+const RETRIES: usize = 4;
+
 /// 检测时用的临时文件名，同步本身不会碰它。
-const PROBE_FILE: &str = ".aitool-probe";
+///
+/// 注意别用点开头的隐藏文件：不少服务器的 nginx/Apache 规则会直接拒绝
+/// `/.xxx` 这类路径（PUT 能过、GET 回 403/404），看起来就像「读不回来」。
+const PROBE_FILE: &str = "aitool-probe.txt";
 
 fn network_error(error: reqwest::Error) -> String {
     if error.is_timeout() {
