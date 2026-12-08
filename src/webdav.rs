@@ -359,6 +359,31 @@ impl Remote<'_> {
         Ok(Some(Fetched { document, etag }))
     }
 
+    /// 上传前先确保目录存在：不少 WebDAV 服务端不会替客户端建集合。
+    async fn ensure_directory(&self) -> Result<(), String> {
+        let mut url = self.url.clone();
+        let Some((head, _)) = url.path().trim_end_matches('/').rsplit_once('/') else {
+            return Ok(());
+        };
+        let path = if head.is_empty() { "/".to_owned() } else { format!("{head}/") };
+        url.set_path(&path);
+        let mut request = self.client
+            .request(Method::from_bytes(b"MKCOL").unwrap(), url)
+            .header(CACHE_CONTROL, "no-cache");
+        if !self.username.is_empty() || !self.password.is_empty() {
+            request = request.basic_auth(self.username, Some(self.password));
+        }
+        let status = request.send().await.map_err(network_error)?.status();
+        if status.is_success()
+            || status == StatusCode::METHOD_NOT_ALLOWED
+            || status == StatusCode::CONFLICT
+            || status == StatusCode::NOT_FOUND
+        {
+            return Ok(());
+        }
+        Err(status_error(status))
+    }
+
     async fn put(&self, document: &Document, etag: Option<&str>) -> Result<StatusCode, String> {
         let mut request = self.request(Method::PUT);
         request = match etag {
@@ -453,6 +478,8 @@ async fn sync_remote(
         };
         let expected = Document { schema_version: DOCUMENT_SCHEMA, document_id: id, revision, settings: output };
         let etag = fetched.as_ref().and_then(|item| item.etag.as_deref());
+        // 第一次写之前把目录建出来，省得服务端回 409 就整轮失败。
+        remote.ensure_directory().await?;
         let put = remote.put(&expected, etag).await;
         if let Ok(status) = &put {
             if *status == StatusCode::PRECONDITION_FAILED {
@@ -770,6 +797,11 @@ mod tests {
                 }
                 let mut body = vec![0; headers.get("content-length").map_or(0, |size| size.parse().unwrap())];
                 reader.read_exact(&mut body).unwrap();
+                if method.starts_with("MKCOL ") {
+                    assert!(method.contains(" /dav/ "));
+                    socket.write_all(b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    continue;
+                }
                 assert!(method.contains(" /dav/settings.json "));
                 assert_eq!(headers["authorization"], "Basic dGVzdGVyOmZha2U=");
 
@@ -810,6 +842,84 @@ mod tests {
         assert_eq!(outcome.settings.model, "new-local-model");
         assert_eq!(state.etag.as_deref(), Some("\"revision-3\""));
         assert!(state.conflicts.is_empty());
+    }
+
+    #[test]
+    fn a_missing_collection_is_created_before_the_first_upload() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let log = seen.clone();
+        let done = finished.clone();
+        let server = std::thread::spawn(move || {
+            let mut stored: Option<Vec<u8>> = None;
+            listener.set_nonblocking(true).unwrap();
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(item) => item,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let Ok(read) = socket.read(&mut chunk) else { return };
+                    if read == 0 { break; }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buffer[..end]).to_lowercase();
+                        let length = head.lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buffer.len() < end + 4 + length { continue; }
+                        let line = head.lines().next().unwrap_or("").to_owned();
+                        log.lock().unwrap().push(line.clone());
+                        let body = buffer[end + 4..end + 4 + length].to_vec();
+                        if line.starts_with("mkcol ") {
+                            let _ = socket.write_all(b"HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                        } else if line.starts_with("put ") {
+                            stored = Some(body);
+                            let _ = socket.write_all(b"HTTP/1.1 201 Created\r\nConnection: close\r\nETag: \"one\"\r\nContent-Length: 0\r\n\r\n");
+                        } else {
+                            match &stored {
+                                Some(bytes) => {
+                                    let reply = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"one\"\r\nContent-Length: {}\r\n\r\n", bytes.len());
+                                    let _ = socket.write_all(reply.as_bytes());
+                                    let _ = socket.write_all(bytes);
+                                }
+                                None => { let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); }
+                            }
+                        }
+                        let _ = socket.flush();
+                        break;
+                    }
+                }
+            }
+        });
+        let settings = Settings::default();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let result = runtime.block_on(sync_remote(
+            Url::parse(&format!("http://{address}/dav/settings.json")).unwrap(),
+            "", "", &SyncState::default(), &settings, &BTreeMap::new(),
+        ));
+        let (outcome, _) = result.expect("目录能建出来就该同步成功");
+        finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        assert_eq!(outcome.settings, settings);
+        let lines = seen.lock().unwrap().clone();
+        let collection = lines.iter().position(|line| line.starts_with("mkcol /dav/"));
+        let upload = lines.iter().position(|line| line.starts_with("put /dav/settings.json"));
+        assert!(lines[0].starts_with("get /dav/settings.json"), "{lines:?}");
+        assert!(collection.is_some() && upload.is_some(), "{lines:?}");
+        assert!(collection.unwrap() < upload.unwrap(), "先建目录再上传：{lines:?}");
     }
 
     #[test]

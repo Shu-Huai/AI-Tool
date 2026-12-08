@@ -865,7 +865,7 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
         seconds = page.restore_seconds, max_seconds = u32::MAX);
 
     let sync_section = format!(r#"<section class="settings-section"><h2>WebDAV 连接</h2>
-  <label class="field"><div>地址<small>填写目录或 settings.json 文件地址。</small></div><div><input id="dav-url" type="url" placeholder="https://dav.example.com/AI-Tool/"></div></label>
+  <label class="field"><div>地址<small>填写目录地址：设置存在其中的 settings.json，会话存在同目录的 vault 下。</small></div><div><input id="dav-url" type="url" placeholder="https://dav.example.com/AI-Tool/"></div></label>
   <label class="field"><div>账号</div><div><input id="dav-user" autocomplete="username"></div></label>
   <label class="field"><div>密码<small id="dav-password-status"></small></div><div><input id="dav-password" type="password" autocomplete="new-password"></div></label>
   <label class="field"><div>清除已保存密码</div><div>{clear}</div></label>
@@ -983,7 +983,7 @@ const SETTINGS_SCRIPT: &str = r#"(function(){
   window.setWebDavState=function(state){
     webdavRunning=!!state.running;
     if(state.configure){
-      dav('url').value=state.url||'';
+      dav('url').value=(state.url||'').replace(/settings\.json$/,'');
       dav('user').value=state.username||'';
       dav('password').value='';
       dav('enabled').checked=!!state.enabled;
@@ -1268,6 +1268,9 @@ mod tests {
         assert!(page.contains("data-field=\"tavily_api_key\""));
         assert!(page.contains("id=\"dav-url\""));
         assert!(page.contains("data-action=\"webdav-save\""));
+        assert!(page.contains("填写目录地址"));
+        // 填进来的是目录地址，不然用户会以为自己漏填了文件名。
+        assert!(page.contains("replace(/settings\\.json$/,'')"));
     }
 
     #[test]
