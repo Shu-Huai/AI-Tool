@@ -109,7 +109,7 @@ pub fn chat_page(page: &ChatPage<'_>) -> String {
         r#"<article class="app"><div class="app-body">
   <aside class="sidebar">
     <div class="side-actions">{new}{find}</div>
-    <div class="history-scroll"><div id="history">{history}</div><p id="history-empty" class="side-empty" hidden>没有找到匹配的会话。</p></div>
+    <div class="history-scroll"><div id="history">{history}</div><p id="history-empty" class="side-empty" hidden>没有找到匹配的会话。</p><p id="history-more" class="side-empty" hidden>没有更多了</p><div id="history-sentinel" aria-hidden="true"></div></div>
     <div class="side-footer">
       <button class="side-row" data-action="settings" type="button">{gear}<span>设置</span></button>
     </div>
@@ -375,11 +375,67 @@ const CHAT_SCRIPT: &str = r#"(function(){
     history.querySelectorAll('.side-empty').forEach(function(empty){empty.hidden=!!query;});
   }
   filter.addEventListener('input',filterHistory);
-  window.setHistory=function(html){
-    var top=history.parentElement.scrollTop;
+  var moreNote=document.getElementById('history-more');
+  var sentinel=document.getElementById('history-sentinel');
+  var scroller=history.parentElement;
+  var pendingMore=false, hasMore=true;
+  function loadMore(){
+    if(pendingMore||!hasMore){return;}
+    var offset=history.querySelectorAll('[data-history]').length;
+    if(!offset){return;}
+    pendingMore=true;
+    post({kind:'history-more',offset:offset,limit:20});
+  }
+  function observeMore(){
+    if(!('IntersectionObserver' in window)||!sentinel){return;}
+    if(!window.historyObserver){
+      window.historyObserver=new IntersectionObserver(function(entries){
+        entries.forEach(function(entry){ if(entry.isIntersecting){ loadMore(); } });
+      },{root:scroller,rootMargin:'200px'});
+    }
+    window.historyObserver.disconnect();
+    window.historyObserver.observe(sentinel);
+  }
+  function settleMore(more){
+    hasMore=more!==false;
+    pendingMore=false;
+    moreNote.hidden=hasMore||!history.querySelector('[data-history]');
+    sentinel.hidden=!hasMore;
+  }
+  function sectionFor(group){
+    var section=history.querySelector('.history-section[data-group="'+group+'"]');
+    if(section){return section;}
+    section=document.createElement('div');
+    section.className='history-section';
+    section.setAttribute('data-group',group);
+    var head=document.createElement('p');
+    head.className='history-group';
+    head.textContent=group==='today'?'今天':'更早';
+    section.appendChild(head);
+    if(group==='today'){ history.insertBefore(section,history.firstChild); }
+    else { history.appendChild(section); }
+    return section;
+  }
+  window.setHistory=function(html,more){
+    var top=scroller.scrollTop;
     history.innerHTML=html;
     filterHistory();
-    history.parentElement.scrollTop=top;
+    scroller.scrollTop=top;
+    settleMore(more);
+    observeMore();
+  };
+  window.appendHistory=function(html,more){
+    if(html){
+      var template=document.createElement('template');
+      template.innerHTML=html;
+      template.content.querySelectorAll('[data-history]').forEach(function(row){
+        var group=row.getAttribute('data-group')==='today'?'today':'earlier';
+        sectionFor(group).appendChild(row);
+      });
+      filterHistory();
+    }
+    settleMore(more);
+    if(hasMore){ observeMore(); }
   };
   window.setConversation=function(title,html,id,kind){
     window.switchDraft(id);
@@ -1056,6 +1112,11 @@ mod tests {
         }
         assert!(page.contains("window.setHistory"));
         assert!(page.contains("window.setConversation"));
+        assert!(page.contains("id=\"history-sentinel\""), "历史列表要有滚动哨兵");
+        assert!(page.contains("window.appendHistory"), "要能增量追加历史");
+        assert!(page.contains("kind:'history-more'"), "滚到底要能再要一批");
+        assert!(page.contains("rootMargin:'200px'"), "提前 200 像素开始加载");
+        assert!(page.contains("group==='today'?'今天':'更早'"), "追加的组要自带标题");
         assert!(page.contains("data-action=\"settings\""));
         assert!(
             page.contains(r#"<textarea id="draft" aria-label="消息输入" rows="1"></textarea>"#),

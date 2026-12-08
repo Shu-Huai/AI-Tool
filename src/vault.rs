@@ -341,6 +341,26 @@ pub struct Listing {
     pub skipped: usize,
 }
 
+/// 一页会话摘要。`has_more` 由总条数算出来，调用方不用再猜。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionPage {
+    pub sessions: Vec<SessionSummary>,
+    pub has_more: bool,
+    pub skipped: usize,
+}
+
+/// `index.json` 的内容：把每个 `meta.json` 的列表字段汇总到一个小文件。
+/// 它是派生缓存，不参与同步，坏了就重建。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct IndexDoc {
+    #[serde(default)]
+    schema: u32,
+    #[serde(default)]
+    updated_at: u64,
+    #[serde(default)]
+    entries: Vec<SessionSummary>,
+}
+
 /// 小窗恢复槽位：记录了这个入口上次用的会话和关闭时刻。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slot {
@@ -394,6 +414,8 @@ pub struct Vault {
     root: PathBuf,
     /// 本机设备前缀。跨设备追加靠它区分消息段。
     device: String,
+    /// 本次打开后读过的文件数与字节数，供懒加载验收断言。
+    reads: std::cell::Cell<(usize, u64)>,
 }
 
 impl Vault {
@@ -404,7 +426,11 @@ impl Vault {
         let root = root.into();
         fs::create_dir_all(root.join("sessions"))?;
         let device = read_device(&root)?;
-        let vault = Self { root, device };
+        let vault = Self {
+            root,
+            device,
+            reads: std::cell::Cell::new((0, 0)),
+        };
         // 迁移是尽力而为：失败留到下次打开再试，不影响已迁移的会话。
         vault.migrate_flat_sessions();
         Ok(vault)
@@ -419,12 +445,27 @@ impl Vault {
         &self.device
     }
 
+    /// 自本次打开以来从磁盘读了多少文件、多少字节。
+    /// 懒加载的验收靠它：打开一个长会话不该读完所有段。
+    pub fn read_stats(&self) -> (usize, u64) {
+        self.reads.get()
+    }
+
+    fn note_read(&self, bytes: usize) {
+        let (files, total) = self.reads.get();
+        self.reads.set((files + 1, total + bytes as u64));
+    }
+
     fn sessions_dir(&self) -> PathBuf {
         self.root.join("sessions")
     }
 
     fn slots_path(&self) -> PathBuf {
         self.root.join("slots.json")
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.root.join("index.json")
     }
 
     fn tombstones_dir(&self) -> PathBuf {
@@ -540,7 +581,10 @@ impl Vault {
     fn read_meta(&self, id: &str) -> Result<Option<Meta>> {
         let path = self.meta_path(id)?;
         match fs::read(&path) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Ok(bytes) => {
+                self.note_read(bytes.len());
+                Ok(Some(serde_json::from_slice(&bytes)?))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(Error::Io(error)),
         }
@@ -576,6 +620,7 @@ impl Vault {
 
     fn read_chunk(&self, id: &str, name: &str) -> Result<Vec<Message>> {
         let bytes = fs::read(self.chunks_dir(id)?.join(name))?;
+        self.note_read(bytes.len());
         let mut messages = Vec::new();
         for line in bytes.split(|byte| *byte == b'\n') {
             if line.iter().all(u8::is_ascii_whitespace) {
@@ -642,6 +687,7 @@ impl Vault {
         } else {
             let _ = fs::remove_file(self.pending_path(&session.id)?);
         }
+        self.sync_index(session);
         Ok(())
     }
 
@@ -737,9 +783,10 @@ impl Vault {
             let entry = entry?;
             let path = entry.path();
             if path.is_dir() {
-                match fs::read(path.join("meta.json"))
-                    .and_then(|bytes| serde_json::from_slice::<Meta>(&bytes).map_err(io::Error::other))
-                {
+                // 扫描式列表要把读过的字节记进统计，否则「懒加载只读一个文件」
+                // 的验收会被这条兜底路径悄悄绕过。
+                let read = fs::read(path.join("meta.json")).inspect(|bytes| self.note_read(bytes.len()));
+                match read.and_then(|bytes| serde_json::from_slice::<Meta>(&bytes).map_err(io::Error::other)) {
                     Ok(meta) => listing.sessions.push(meta.summary()),
                     Err(_) => listing.skipped += 1,
                 }
@@ -749,9 +796,8 @@ impl Vault {
                 continue;
             }
             // 旧版扁平文件：还能读就照常列出，交给后续迁移。
-            match fs::read(&path)
-                .and_then(|bytes| serde_json::from_slice::<Session>(&bytes).map_err(io::Error::other))
-            {
+            let read = fs::read(&path).inspect(|bytes| self.note_read(bytes.len()));
+            match read.and_then(|bytes| serde_json::from_slice::<Session>(&bytes).map_err(io::Error::other)) {
                 Ok(session) => listing.sessions.push(session.summary()),
                 Err(_) => listing.skipped += 1,
             }
@@ -1007,6 +1053,11 @@ impl Vault {
             fs::remove_dir_all(&directory)?;
         }
         let _ = fs::remove_file(self.flat_path(id)?);
+        if let Some(mut doc) = self.read_index() {
+            doc.entries.retain(|entry| entry.id != id);
+            doc.updated_at = now_millis();
+            let _ = self.write_index(&doc);
+        }
         Ok(())
     }
 
@@ -1090,6 +1141,86 @@ impl Vault {
                 None
             }
         }
+    }
+
+    fn read_index(&self) -> Option<IndexDoc> {
+        let bytes = fs::read(self.index_path()).ok()?;
+        self.note_read(bytes.len());
+        let doc: IndexDoc = serde_json::from_slice(&bytes).ok()?;
+        (doc.schema == SCHEMA).then_some(doc)
+    }
+
+    fn write_index(&self, doc: &IndexDoc) -> Result<()> {
+        let bytes = serde_json::to_vec(&doc)?;
+        write_atomic(&self.index_path(), &bytes).map_err(Error::Io)
+    }
+
+    /// 扫所有 meta 重建列表缓存，返回重建出来的摘要。
+    pub fn rebuild_index(&self) -> Result<Vec<SessionSummary>> {
+        let sessions = self.list()?.sessions;
+        let doc = IndexDoc {
+            schema: SCHEMA,
+            updated_at: now_millis(),
+            entries: sessions.clone(),
+        };
+        self.write_index(&doc)?;
+        Ok(sessions)
+    }
+
+    /// 分页读取会话列表。只读 `index.json` 一个小文件；
+    /// 索引缺失或 schema 不符时先重建一次。
+    pub fn page(&self, offset: usize, limit: usize) -> Result<SessionPage> {
+        let doc = match self.read_index() {
+            Some(doc) => doc,
+            None => {
+                // 只扫一遍目录：list() 已经拿到全部摘要，顺手写回索引。
+                let listing = self.list()?;
+                let doc = IndexDoc {
+                    schema: SCHEMA,
+                    updated_at: now_millis(),
+                    entries: listing.sessions,
+                };
+                self.write_index(&doc)?;
+                return Ok(Self::slice(doc.entries, offset, limit, listing.skipped));
+            }
+        };
+        Ok(Self::slice(doc.entries, offset, limit, 0))
+    }
+
+    fn slice(entries: Vec<SessionSummary>, offset: usize, limit: usize, skipped: usize) -> SessionPage {
+        let total = entries.len();
+        let sessions: Vec<SessionSummary> = entries.into_iter().skip(offset).take(limit).collect();
+        SessionPage {
+            has_more: offset + sessions.len() < total,
+            sessions,
+            skipped,
+        }
+    }
+
+    /// 头部写完后同步更新列表缓存。索引不存在就现扫一遍。
+    fn sync_index(&self, session: &Session) {
+        let mut doc = match self.read_index() {
+            Some(doc) => doc,
+            None => match self.list() {
+                Ok(listing) => IndexDoc {
+                    schema: SCHEMA,
+                    updated_at: now_millis(),
+                    entries: listing.sessions,
+                },
+                Err(_) => return,
+            },
+        };
+        let summary = session.summary();
+        doc.entries.retain(|entry| entry.id != summary.id);
+        doc.entries.push(summary);
+        doc.entries.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then(left.id.cmp(&right.id))
+        });
+        doc.updated_at = now_millis();
+        let _ = self.write_index(&doc);
     }
 
     /// 把旧版扁平会话文件迁成目录。幂等：目录已存在就跳过。
@@ -1718,6 +1849,51 @@ mod tests {
 
         scratch.vault.finish_run(&session.id, RunPhase::Completed, None, 1_200).unwrap();
         assert!(!scratch.vault.pending_path(&session.id).unwrap().exists(), "终态应清掉半成品");
+    }
+
+    #[test]
+    fn paging_reads_only_the_index_file() {
+        let mut scratch = Scratch::new();
+        for index in 0..25 {
+            let mut session = scratch
+                .vault
+                .create(Entry::Quick, &format!("会话{index}"), 1_000 + index)
+                .expect("建会话");
+            scratch.vault.save(&mut session, 1_000 + index).expect("落盘");
+        }
+        // 重新打开，读统计归零，测量一次分页到底读了什么。
+        let vault = scratch.reopen();
+        assert_eq!(vault.read_stats(), (0, 0));
+
+        let first = vault.page(0, 20).expect("第一页");
+        assert_eq!(first.sessions.len(), 20);
+        assert!(first.has_more, "25 条里还有第 21 条之后的");
+        let (files, _) = vault.read_stats();
+        assert!(files <= 1, "分页只该读 index.json，实际读了 {files} 个文件");
+
+        let second = vault.page(20, 20).expect("第二页");
+        assert_eq!(second.sessions.len(), 5);
+        assert!(!second.has_more);
+    }
+
+    #[test]
+    fn a_missing_index_is_rebuilt_from_meta_files() {
+        let mut scratch = Scratch::new();
+        for index in 0..3 {
+            let mut session = scratch
+                .vault
+                .create(Entry::Explain, &format!("会话{index}"), 500 + index)
+                .expect("建会话");
+            scratch.vault.save(&mut session, 500 + index).expect("落盘");
+        }
+        fs::remove_file(scratch.path.join("index.json")).expect("删掉索引");
+
+        let page = scratch.vault.page(0, 10).expect("重建后分页");
+
+        assert_eq!(page.sessions.len(), 3, "索引缺失时应扫 meta 重建");
+        assert!(scratch.path.join("index.json").exists(), "重建后应写回索引");
+        let reloaded = scratch.vault.page(0, 10).expect("再读一次");
+        assert_eq!(reloaded.sessions, page.sessions);
     }
 
     #[test]
