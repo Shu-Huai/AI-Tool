@@ -25,6 +25,7 @@ mod theme;
 mod ui;
 mod render;
 mod vault;
+mod vault_sync;
 mod webdav;
 
 use selection::{Outcome, Report, Request, Selection};

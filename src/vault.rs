@@ -358,6 +358,16 @@ pub struct Transcript {
     pub before: Option<String>,
 }
 
+/// 一份会话由哪些文件组成：同步只按清单搬运文件，不解析消息。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionManifest {
+    pub id: String,
+    pub revision: u64,
+    pub updated_at: u64,
+    pub chunks: Vec<String>,
+    pub attachments: Vec<String>,
+}
+
 impl Transcript {
     pub fn has_more(&self) -> bool {
         self.before.is_some()
@@ -591,6 +601,93 @@ impl Vault {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(Error::Io(error)),
         }
+    }
+
+    /// 会话的同步清单；会话不存在时是 `None`。
+    pub fn manifest(&self, id: &str) -> Result<Option<SessionManifest>> {
+        let Some(meta) = self.read_meta(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(SessionManifest {
+            id: id.to_owned(),
+            revision: meta.revision,
+            updated_at: meta.updated_at,
+            chunks: self.chunk_names(id)?,
+            attachments: self.attachment_files(id)?,
+        }))
+    }
+
+    /// 本机所有会话的清单，按 id 升序。
+    pub fn manifests(&self) -> Result<Vec<SessionManifest>> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(self.sessions_dir()) else {
+            return Ok(out);
+        };
+        let mut ids: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if self.session_dir(&name).is_ok() {
+                ids.push(name);
+            }
+        }
+        ids.sort();
+        for id in ids {
+            if let Some(manifest) = self.manifest(&id)? {
+                out.push(manifest);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 会话目录下所有附件文件的相对路径（`/` 分隔）。
+    pub fn attachment_files(&self, id: &str) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        let directory = self.session_dir(id)?.join("attachments");
+        let mut files = Vec::new();
+        collect_files(&directory, &mut String::new(), &mut files)?;
+        for name in files {
+            out.push(format!("sessions/{id}/attachments/{name}"));
+        }
+        Ok(out)
+    }
+
+    /// 按相对路径读取数据目录里的一个文件；路径越界返回 `InvalidId`。
+    pub fn read_relative(&self, relative: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.resolve_relative(relative)?;
+        match fs::read(&path) {
+            Ok(bytes) => {
+                self.note_read(bytes.len());
+                Ok(Some(bytes))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::Io(error)),
+        }
+    }
+
+    /// 按相对路径原子写入数据目录里的一个文件。
+    pub fn write_relative(&self, relative: &str, bytes: &[u8]) -> Result<()> {
+        let path = self.resolve_relative(relative)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_atomic(&path, bytes).map_err(Error::Io)
+    }
+
+    fn resolve_relative(&self, relative: &str) -> Result<PathBuf> {
+        if relative.is_empty() || relative.contains('\\') || relative.starts_with('/') {
+            return Err(Error::InvalidId(relative.to_owned()));
+        }
+        let mut path = self.root.clone();
+        for part in relative.split('/') {
+            if part.is_empty() || part == "." || part == ".." || part.contains(':') {
+                return Err(Error::InvalidId(relative.to_owned()));
+            }
+            path.push(part);
+        }
+        Ok(path)
     }
 
     /// 只读会话尾部：会话头 + 最后若干条消息，不碰更早的段。
@@ -1150,6 +1247,21 @@ impl Vault {
         Ok(ids)
     }
 
+    /// 墓碑与删除时间，供同步判断谁更晚。
+    pub fn tombstone_times(&self) -> Result<Vec<(String, u64)>> {
+        let mut out = Vec::new();
+        for id in self.tombstones()? {
+            let path = self.tombstones_dir().join(format!("{id}.json"));
+            let at = fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|value| value["deleted_at"].as_u64())
+                .unwrap_or(0);
+            out.push((id, at));
+        }
+        Ok(out)
+    }
+
     /// 小窗关闭时登记槽位，供 3 分钟内恢复。
     pub fn close_slot(&mut self, entry: Entry, session_id: &str, at: u64) -> Result<()> {
         // 先校验会话存在，避免槽位指向已删除的会话。
@@ -1358,6 +1470,24 @@ fn chunk_key(name: &str) -> (u64, String) {
 
 fn chunk_name(device: &str, seq: usize, first_at: u64) -> String {
     format!("{device}-{first_at:012x}-{seq:04x}.jsonl")
+}
+
+/// 递归收集目录下的文件，`prefix` 是相对路径前缀（`/` 分隔）。
+fn collect_files(directory: &Path, prefix: &mut String, out: &mut Vec<String>) -> Result<()> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let inner = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        if entry.path().is_dir() {
+            let mut deeper = inner.clone();
+            collect_files(&entry.path(), &mut deeper, out)?;
+        } else {
+            out.push(format!("{inner}"));
+        }
+    }
+    Ok(())
 }
 
 fn count_lines(path: &Path) -> io::Result<usize> {
