@@ -1076,8 +1076,40 @@ impl Vault {
         write_atomic(&self.slots_path(), &bytes).map_err(Error::Io)
     }
 
+    /// 迁移前的整目录备份，落在数据目录旁边的 `vault.backup-<时间戳>`。
+    /// 备份失败不阻止迁移（迁移本身是「写新文件再改名」，旧内容仍在原地），
+    /// 但会在标准错误里留一行记录。
+    fn backup_before_migration(&self) -> Option<PathBuf> {
+        let mut name = self.root.clone().into_os_string();
+        name.push(format!(".backup-{}", now_millis()));
+        let target = PathBuf::from(name);
+        match copy_tree(&self.root, &target) {
+            Ok(()) => Some(target),
+            Err(error) => {
+                eprintln!("会话存储升级：备份失败，继续迁移（{error}）");
+                None
+            }
+        }
+    }
+
     /// 把旧版扁平会话文件迁成目录。幂等：目录已存在就跳过。
+    /// 迁移会改写磁盘布局，所以先整目录备份一份，出问题能原样拿回。
     fn migrate_flat_sessions(&self) {
+        let some_flat = fs::read_dir(self.sessions_dir())
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    let path = entry.path();
+                    path.is_file()
+                        && path.extension().and_then(|value| value.to_str()) == Some("json")
+                })
+            })
+            .unwrap_or(false);
+        if !some_flat {
+            return;
+        }
+        if let Some(backup) = self.backup_before_migration() {
+            eprintln!("会话存储升级：旧文件已备份到 {}", backup.display());
+        }
         let Ok(entries) = fs::read_dir(self.sessions_dir()) else { return; };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1196,6 +1228,22 @@ fn read_device(root: &Path) -> io::Result<String> {
     let bytes = serde_json::to_vec_pretty(&Device { id: id.clone() }).map_err(io::Error::other)?;
     write_atomic(&path, &bytes)?;
     Ok(id)
+}
+
+/// 递归复制目录。备份用，遇到个别读不了的文件就跳过，不让整个备份失败。
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        if source.is_dir() {
+            copy_tree(&source, &target)?;
+        } else if fs::copy(&source, &target).is_err() {
+            eprintln!("会话存储升级：{} 未能备份", source.display());
+        }
+    }
+    Ok(())
 }
 
 fn attachment_error(message: impl Into<String>) -> Error {
@@ -1670,6 +1718,59 @@ mod tests {
 
         scratch.vault.finish_run(&session.id, RunPhase::Completed, None, 1_200).unwrap();
         assert!(!scratch.vault.pending_path(&session.id).unwrap().exists(), "终态应清掉半成品");
+    }
+
+    #[test]
+    fn migrating_flat_sessions_first_copies_a_backup() {
+        let scratch = Scratch::new();
+        fs::create_dir_all(scratch.path.join("sessions")).unwrap();
+        let legacy = Session {
+            schema: 1,
+            id: "0123456789ab-00".to_owned(),
+            entry: Entry::Quick,
+            title: "旧会话".to_owned(),
+            revision: 3,
+            created_at: 1_000,
+            updated_at: 2_000,
+            run: Run::default(),
+            messages: vec![Message {
+                role: Role::User,
+                text: "旧消息".to_owned(),
+                at: 1_000,
+                run_id: None,
+                reply_kind: None,
+            }],
+            references: Vec::new(),
+            attachments: Vec::new(),
+            written: 0,
+        };
+        fs::write(
+            scratch.path.join("sessions/0123456789ab-00.json"),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let vault = Vault::open(&scratch.path).expect("升级数据目录");
+
+        let loaded = vault.load("0123456789ab-00").unwrap().expect("迁移后的会话");
+        assert_eq!(loaded.messages.len(), 1);
+
+        let parent = scratch.path.parent().expect("父目录");
+        let backup = fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let own = scratch
+                    .path
+                    .file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                name.starts_with(&format!("{own}.backup-"))
+            })
+            .expect("迁移前应留下备份");
+        let saved = backup.path().join("sessions/0123456789ab-00.json");
+        assert!(saved.exists(), "备份里应保留旧的扁平会话文件");
     }
 
     #[test]
