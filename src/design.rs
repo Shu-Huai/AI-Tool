@@ -1,0 +1,1237 @@
+//! 桌面界面的页面生成。
+//!
+//! 页面按 `docs/ui-prototype/` 的稿子拼出来：完整窗口、小窗、设置三套外壳，
+//! 复用原型里的类名与视觉令牌（见 `assets/ui.css`）。这一层是纯函数，
+//! 结构和文案能在普通单测里钉住；窗口、IPC、WebView 由各自模块负责。
+
+use crate::render::escape;
+
+/// 界面样式表。编译期嵌进二进制，运行时不依赖仓库目录。
+pub const CSS: &str = include_str!("../assets/ui.css");
+const SELECT_CSS: &str = include_str!("../assets/select.css");
+
+/// 小窗的初始逻辑尺寸：原型里浮窗宽 468。
+pub const PANEL_SIZE: (i32, i32) = (468, 600);
+
+/// 划词工具条的逻辑尺寸：原型浮条高 48，量出来约 296 宽。
+pub const BAR_SIZE: (i32, i32) = (274, 38);
+
+const ICONS: &[(&str, &str)] = &[
+    ("plus", r#"<path d="M12 5v14M5 12h14"/>"#),
+    ("find", r#"<circle cx="10.8" cy="10.8" r="5.6"/><path d="m15 15 4 4"/>"#),
+    ("arrow", r#"<path d="M6 12h12m-5-5 5 5-5 5"/>"#),
+    ("back", r#"<path d="M18 12H6m5 5-5-5 5-5"/>"#),
+    ("up", r#"<path d="M12 18V6m-5 5 5-5 5 5"/>"#),
+    ("stop", r#"<rect x="7" y="7" width="10" height="10" rx="1.5"/>"#),
+    ("copy", r#"<rect x="8" y="8" width="11" height="11" rx="2"/><path d="M15 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>"#),
+    ("pin", r#"<path d="m15 3 6 6-2 2-2-1-4 4v3l-2 2-7-7 2-2h3l4-4-1-2zm-7 13-5 5"/>"#),
+    ("close", r#"<path d="m6 6 12 12M18 6 6 18"/>"#),
+    ("chevron", r#"<path d="m6 9 6 6 6-6"/>"#),
+    ("min", r#"<path d="M6 12h12"/>"#),
+    ("max", r#"<rect x="6" y="6" width="12" height="12" rx="1"/>"#),
+    ("clip", r#"<path d="m20 11-8 8a4.2 4.2 0 0 1-6-6l9-9a2.8 2.8 0 1 1 4 4l-9 9a1.4 1.4 0 0 1-2-2l8-8"/>"#),
+    ("globe", r#"<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c3 2 3 14 0 16-3-2-3-14 0-16z"/>"#),
+    ("language", r#"<path d="M3 6h11M8.5 3v3m3 0C11 11 7 14 4 15m2-6c1.3 2.5 3.1 4 5.6 5m.4 6 4-10 4 10m-6.5-3h5"/>"#),
+    ("book", r#"<path d="M5 5h5a2 2 0 0 1 2 2v12a3 3 0 0 0-2-1H5zm14 0h-5a2 2 0 0 0-2 2v12a3 3 0 0 1 2-1h5z"/>"#),
+    ("terminal", r#"<rect x="4" y="5" width="16" height="14" rx="2"/><path d="m8 9 3 3-3 3m4 0h4"/>"#),
+    ("keyboard", r#"<rect x="3.5" y="6" width="17" height="12" rx="2"/><path d="M7 10h1m3 0h1m3 0h1m-8 4h8"/>"#),
+    ("sync", r#"<path d="M19 10a7 7 0 0 0-12-4L4 9m0-4v4h4m-3 5a7 7 0 0 0 12 4l3-3m0 4v-4h-4"/>"#),
+    ("check", r#"<path d="m5 12 4 4L19 6"/>"#),
+    ("eye", r#"<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.5"/>"#),
+    ("folder", r#"<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>"#),
+];
+
+// The tray renders this small SVG subset into its native menu DC. WebViews use the
+// exact same symbols inline, so both surfaces get the same glyphs.
+pub(crate) fn tray_icon(name: &str) -> Option<&'static str> {
+    let (_, symbol) = include_str!("../assets/tray-icons.svg").split_once(&format!(r#"<symbol id="{name}""#))?;
+    let (_, body) = symbol.split_once('>')?;
+    Some(body.split_once("</symbol>")?.0.trim())
+}
+
+/// 一枚线性图标。名字不认识时退回对话图标，不往页面里塞空标签。
+pub fn icon(name: &str) -> String {
+    let body = ICONS
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, body)| *body)
+        .or_else(|| tray_icon(name))
+        .unwrap_or_else(|| tray_icon("chat").expect("missing chat symbol"));
+    format!(
+        r#"<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">{body}</svg>"#
+    )
+}
+
+/// 产品标记：紫色圆角方块里一颗星。
+pub fn mark() -> &'static str {
+    r#"<span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 0 15.6 8.16 24 12 15.6 15.6 12 24 8.16 15.6 0 12 8.16 8.16Z"/></svg></span>"#
+}
+
+fn select(attributes: &str, options: &str) -> String {
+    format!(r#"<span class="select-wrap"><select {attributes}>{options}</select>{}</span>"#, icon("chevron"))
+}
+
+fn checkbox(id: &str) -> String {
+    format!(r#"<span class="check-wrap"><input id="{id}" type="checkbox">{}</span>"#, icon("check"))
+}
+
+/// 给一段已经拼好的页面套上文档外壳。
+pub fn shell(inner: &str, script: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <style>{CSS}\n{SELECT_CSS}</style></head><body>{inner}<script>{COMMON_SCRIPT}\n{script}</script></body></html>"
+    )
+}
+
+/// 完整窗口的数据。
+pub struct ChatPage<'a> {
+    /// 顶栏右侧显示的模型名。
+    pub model: &'a str,
+    /// 左栏历史列表（已按「今天 / 更早」分组、已转义）。
+    pub history: &'a str,
+    /// 会话标题。
+    pub title: &'a str,
+    /// 右栏对话正文（已渲染的 HTML）。
+    pub conversation: &'a str,
+    /// 输入框下方的提示；为空则不占位。
+    pub hint: &'a str,
+}
+
+/// 完整窗口：左栏历史、右栏对话与输入框。
+pub fn chat_page(page: &ChatPage<'_>) -> String {
+    let hint = if page.hint.is_empty() {
+        r#"<span id="hint" hidden></span>"#.to_owned()
+    } else {
+        format!(r#"<span id="hint">{}</span>"#, escape(page.hint))
+    };
+    let inner = format!(
+        r#"<article class="app"><div class="app-body">
+  <aside class="sidebar">
+    <div class="side-actions">{new}{find}</div>
+    <div class="history-scroll"><div id="history">{history}</div><p id="history-empty" class="side-empty" hidden>没有找到匹配的会话。</p></div>
+    <div class="side-footer">
+      <button class="side-row" data-action="settings" type="button">{gear}<span>设置</span></button>
+    </div>
+  </aside>
+  <section class="conversation">
+    <div class="topline">
+      <div class="conversation-name"><span id="conversation-kind" class="conversation-kind" hidden></span><h1 id="title">{title}</h1></div>
+      <span class="model" id="model" title="{model}">{model}</span></div>
+    <div class="feed" id="feed"><div class="transcript" id="content">{conversation}</div></div>
+    <div class="compose-shell">
+      {composer}
+      <div class="compose-meta"><span>Enter 发送 · Shift + Enter 换行</span>{hint}</div>
+    </div>
+  </section>
+</div></article>"#,
+        new = button("新建会话", "new", Some("plus"), "soft"),
+        find = format!(
+            r#"<label class="find">{icon}<input id="find-history" placeholder="搜索会话" aria-label="搜索会话"></label>"#,
+            icon = icon("find")
+        ),
+        gear = icon("gear"),
+        composer = composer("消息输入", ""),
+        title = escape(page.title),
+        model = escape(page.model),
+        history = page.history,
+        conversation = page.conversation,
+    );
+    shell(&inner, CHAT_SCRIPT)
+}
+
+pub fn welcome() -> String {
+    r#"<h2 class="welcome">想聊点什么？</h2>"#.to_owned()
+}
+
+fn composer(label: &str, hint: &str) -> String {
+    let placeholder = if hint.is_empty() {
+        String::new()
+    } else {
+        format!(" placeholder=\"{}\"", escape(hint))
+    };
+    format!(
+        r#"<form class="composer" id="composer">
+  <div id="attachment-chips" class="attachment-list" aria-label="待发送附件" hidden></div>
+  <template id="remove-attachment-icon">{close}</template>
+  <textarea id="draft" aria-label="{label}"{placeholder} rows="1"></textarea>
+  <div class="compose-actions"><div>
+    <button class="icon-btn" type="button" id="pick-attachments" title="添加附件" aria-label="添加附件">{clip}</button>
+    <button class="btn subtle" type="button" id="web-search" disabled aria-pressed="false" title="请在设置中填写 Tavily API Key" aria-label="联网搜索">{globe}<span>搜索</span></button>
+  </div><div>
+    <button class="btn line-btn" type="button" id="stop-run" hidden>停止</button>
+    <button class="btn solid send" type="submit" disabled aria-label="发送" title="发送">{up}</button>
+  </div></div>
+</form>"#,
+        clip = icon("clip"), globe = icon("globe"), up = icon("up"), close = icon("close")
+    )
+}
+
+const COMMON_SCRIPT: &str = r#"
+function post(value){ ipc.postMessage(JSON.stringify(value)); }
+function bindComposer(){
+  var draft=document.getElementById('draft');
+  var composer=document.getElementById('composer');
+  var button=composer.querySelector('.send');
+  var search=document.getElementById('web-search');
+  var stop=document.getElementById('stop-run');
+  var pick=document.getElementById('pick-attachments');
+  var chips=document.getElementById('attachment-chips');
+  var draftKey='', drafts=new Map();
+  var pending=null, composing=false, running=false, picking=null, pickToken=0;
+  var files=[];
+  function notice(text){
+    var show=window.setPanelNotice||window.setNotice;
+    if(show){ show(text); }
+  }
+  function update(){
+    button.disabled=running||!!pending||!!picking||(!draft.value.trim()&&!files.length);
+    pick.disabled=!!pending||!!picking||files.length>=4;
+  }
+  function renderFiles(){
+    chips.textContent='';
+    chips.hidden=!files.length;
+    files.forEach(function(file,index){
+      var chip=document.createElement('span'), title=document.createElement('span'), remove=document.createElement('button');
+      chip.className='attachment-chip';
+      title.textContent=file.name;
+      title.title=file.name;
+      remove.type='button';
+      remove.className='icon-btn';
+      remove.append(composer.querySelector('#remove-attachment-icon').content.cloneNode(true));
+      remove.setAttribute('aria-label','移除 '+file.name);
+      remove.disabled=!!pending;
+      remove.addEventListener('click',function(){
+        if(pending){ return; }
+        files.splice(index,1);
+        renderFiles();
+      });
+      chip.append(title,remove);
+      chips.append(chip);
+    });
+    update();
+  }
+  pick.addEventListener('click',function(){
+    if(pick.disabled){ return; }
+    picking={token:++pickToken,key:draftKey};
+    update();
+    post({kind:'pick-attachments',token:picking.token,remaining:4-files.length,
+      byteBudget:8388608-files.reduce(function(sum,file){return sum+file.size;},0)});
+  });
+  window.addAttachments=function(token,error,batch){
+    if(!picking||picking.token!==token){ return; }
+    var key=picking.key;
+    picking=null;
+    if(error){ notice(error); }
+    if(key===draftKey&&!error&&batch.length){ files=files.concat(batch); }
+    renderFiles();
+  };
+  window.setRunning=function(value){
+    running=!!value;
+    stop.hidden=!running;
+    button.hidden=running;
+    update();
+  };
+  stop.addEventListener('click',function(){post({kind:'stop'});});
+  draft.addEventListener('input',update);
+  draft.addEventListener('compositionstart',function(){ composing=true; });
+  draft.addEventListener('compositionend',function(){ composing=false; update(); });
+  composer.addEventListener('submit',function(event){
+    event.preventDefault();
+    if(running||pending||picking||composing||(!draft.value.trim()&&!files.length)){ return; }
+    var input=draft.value.trim();
+    pending={key:draftKey,input:input,text:input||'请查看附件。'};
+    renderFiles();
+    post({kind:'send',text:pending.text,search:search.getAttribute('aria-pressed')==='true',
+      attachments:files.map(function(file){return {name:file.name,data:file.data};})});
+  });
+  draft.addEventListener('keydown',function(event){
+    if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing&&!composing&&event.keyCode!==229){
+      event.preventDefault();
+      composer.requestSubmit();
+    }
+  });
+  window.finishSend=function(accepted,sent){
+    if(accepted&&pending&&pending.text===sent){
+      if(pending.key===draftKey){
+        if(draft.value.trim()===pending.input){ draft.value=''; }
+        files=[];
+      }else{
+        var saved=drafts.get(pending.key);
+        if(saved){
+          if(saved.text.trim()===pending.input){ saved.text=''; }
+          saved.files=[];
+          if(!saved.text){ drafts.delete(pending.key); }
+        }
+      }
+    }
+    if(accepted&&window.setPanelNotice){ window.setPanelNotice(''); }
+    pending=null;
+    renderFiles();
+  };
+  window.switchDraft=function(key){
+    key=key||'';
+    if(key===draftKey){ return; }
+    if(draft.value||files.length){ drafts.set(draftKey,{text:draft.value,files:files}); }
+    else{ drafts.delete(draftKey); }
+    draftKey=key;
+    var resumed=drafts.get(key);
+    draft.value=resumed?resumed.text:'';
+    files=resumed?resumed.files:[];
+    search.setAttribute('aria-pressed','false');
+    renderFiles();
+  };
+  window.setSearchAvailable=function(available){
+    search.disabled=!available;
+    search.title=available?'联网搜索':'请在设置中填写 Tavily API Key';
+    if(!available){ search.setAttribute('aria-pressed','false'); }
+  };
+  search.addEventListener('click',function(){
+    search.setAttribute('aria-pressed',search.getAttribute('aria-pressed')==='true'?'false':'true');
+  });
+  window.setSearchAvailable(!!window.aiToolSearch);
+  update();
+}
+function followUpdate(scroller,content,html,force,resetSources){
+  var follow=force||scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<30;
+  var opened=new Set(), focusedRun=null, focusedIndex=-1;
+  if(!resetSources){
+    content.querySelectorAll('details[data-source-run]').forEach(function(details){
+      if(details.open){ opened.add(details.dataset.sourceRun); }
+      if(details.contains(document.activeElement)){
+        focusedRun=details.dataset.sourceRun;
+        focusedIndex=Array.from(details.querySelectorAll('summary,a')).indexOf(document.activeElement);
+      }
+    });
+  }
+  content.innerHTML=html;
+  if(opened.size||focusedRun!==null){
+    content.querySelectorAll('details[data-source-run]').forEach(function(details){
+      details.open=opened.has(details.dataset.sourceRun);
+      if(details.dataset.sourceRun===focusedRun&&focusedIndex>=0){
+        details.querySelectorAll('summary,a')[focusedIndex]?.focus({preventScroll:true});
+      }
+    });
+  }
+  if(follow){ scroller.scrollTop=scroller.scrollHeight; }
+}
+function copyReply(action,setNotice){
+  var text=action.closest('.assistant-row').querySelector('.answer-text').innerText;
+  if(text){
+    var field=document.createElement('textarea'), focused=document.activeElement;
+    field.value=text;
+    field.style.cssText='position:fixed;left:-9999px;top:0';
+    document.body.append(field);
+    field.select();
+    var copied=document.execCommand('copy');
+    field.remove();
+    if(focused){ focused.focus({preventScroll:true}); }
+    var label=action.querySelector('.copy-reply-label');
+    if(copied&&label){
+      label.textContent='已复制';
+      clearTimeout(action.copyFeedback);
+      action.copyFeedback=setTimeout(function(){label.textContent='复制';},1600);
+      return;
+    }
+    setNotice(copied?'已复制回复。':'复制失败，可选中回复后按 Ctrl + C。');
+  }
+}
+document.addEventListener('click',function(event){
+  var link=event.target.closest('.response a[href]');
+  if(!link){ return; }
+  event.preventDefault();
+  if(link.protocol==='http:'||link.protocol==='https:'){ post({kind:'link',url:link.href}); }
+});
+"#;
+
+const CHAT_SCRIPT: &str = r#"(function(){
+  var content=document.getElementById('content');
+  var feed=document.getElementById('feed');
+  var history=document.getElementById('history');
+  var filter=document.getElementById('find-history');
+  var currentConversation=null;
+  bindComposer();
+  document.addEventListener('click',function(event){
+    var item=event.target.closest('[data-history]');
+    if(item){ post({kind:'open',id:item.getAttribute('data-history')}); return; }
+    var action=event.target.closest('[data-action]');
+    if(!action){ return; }
+    var name=action.getAttribute('data-action');
+    if(name==='copy'){ copyReply(action,window.setNotice); return; }
+    post({kind:name});
+  });
+  function filterHistory(){
+    var query=filter.value.trim().toLowerCase(), count=0;
+    history.querySelectorAll('.history-section').forEach(function(group){
+      var visible=0;
+      group.querySelectorAll('[data-history]').forEach(function(row){
+        row.hidden=!row.textContent.toLowerCase().includes(query);
+        if(!row.hidden){ visible++; }
+      });
+      group.hidden=visible===0;
+      count+=visible;
+    });
+    document.getElementById('history-empty').hidden=!query||count>0;
+    history.querySelectorAll('.side-empty').forEach(function(empty){empty.hidden=!!query;});
+  }
+  filter.addEventListener('input',filterHistory);
+  window.setHistory=function(html){
+    var top=history.parentElement.scrollTop;
+    history.innerHTML=html;
+    filterHistory();
+    history.parentElement.scrollTop=top;
+  };
+  window.setConversation=function(title,html,id,kind){
+    window.switchDraft(id);
+    var heading=document.getElementById('title');
+    var characters=Array.from(title);
+    heading.textContent=characters.length>28?characters.slice(0,28).join('').trimEnd()+'…':title;
+    heading.title=title;
+    var category=document.getElementById('conversation-kind');
+    category.textContent=kind||'';
+    category.hidden=!kind;
+    window.setNotice('');
+    followUpdate(feed,content,html,true,id!==currentConversation);
+    currentConversation=id;
+  };
+  window.setTranscript=function(html){ followUpdate(feed,content,html,false); };
+  window.setNotice=function(text){
+    var node=document.getElementById('hint');
+    node.textContent=text;
+    node.hidden=!text;
+  };
+  window.setModel=function(text){
+    var model=document.getElementById('model');
+    model.textContent=text.split('/').pop()||text;
+    model.title=text;
+  };
+  window.setModel(document.getElementById('model').textContent);
+  document.getElementById('draft').focus();
+})();"#;
+
+/// 小窗的四种内容形态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelKind {
+    Translate,
+    Search,
+    Explain,
+    Quick,
+}
+
+impl PanelKind {
+    pub fn entry(self) -> crate::vault::Entry {
+        match self {
+            Self::Translate => crate::vault::Entry::Translate,
+            Self::Search => crate::vault::Entry::Search,
+            Self::Explain => crate::vault::Entry::Explain,
+            Self::Quick => crate::vault::Entry::Quick,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            PanelKind::Translate => "翻译",
+            PanelKind::Search => "搜索",
+            PanelKind::Explain => "解释",
+            PanelKind::Quick => "快捷聊天",
+        }
+    }
+}
+
+/// 拼一个带图标的按钮：类名、动作用枚举值，文案与图标分开传。
+fn button(label: &str, action: &str, icon_name: Option<&str>, class: &str) -> String {
+    let icon = icon_name.map(icon).unwrap_or_default();
+    format!(
+        r#"<button class="btn {class}" type="button" data-action="{action}">{icon}<span>{label}</span></button>"#
+    )
+}
+
+const LANGUAGES: &[&str] = &[
+    "auto", "简体中文", "繁體中文", "English", "日本語", "한국어",
+    "français", "Deutsch", "español", "русский",
+];
+
+pub fn language_label(language: &str) -> &str {
+    match language {
+        "auto" => "自动识别",
+        "English" => "英语",
+        "日本語" => "日语",
+        "한국어" => "韩语",
+        "français" => "法语",
+        "Deutsch" => "德语",
+        "español" => "西班牙语",
+        "русский" => "俄语",
+        custom => custom,
+    }
+}
+
+fn language_options(selected: &str, automatic: &str) -> String {
+    let custom = (!selected.is_empty() && !LANGUAGES.contains(&selected)).then_some(selected);
+    LANGUAGES
+        .iter()
+        .copied()
+        .chain(custom)
+        .map(|value| format!(
+            r#"<option value="{value}"{active}>{label}</option>"#,
+            value = escape(value),
+            label = escape(if value == "auto" { automatic } else { language_label(value) }),
+            active = if value == selected { " selected" } else { "" }
+        ))
+        .collect()
+}
+
+/// 小窗数据。对话内容由会话渲染器提供。
+pub struct PanelPage<'a> {
+    pub kind: PanelKind,
+    /// 翻译窗当前的目标语言。
+    pub target: &'a str,
+    pub pinned: bool,
+    /// 对话内容（已渲染的 HTML），流式更新时整段替换 `#content`。
+    pub conversation: &'a str,
+}
+
+/// 小窗：标题栏、会话消息、追问区和底栏。
+pub fn panel_page(page: &PanelPage<'_>) -> String {
+    let pinned = if page.pinned {
+        "true"
+    } else {
+        "false"
+    };
+    let languages = if page.kind == PanelKind::Translate {
+        format!(
+            r#"<div class="languages"><label for="target">目标语言</label>{}</div>"#,
+            select(r#"id="target""#, &language_options(page.target, "自动选择"))
+        )
+    } else {
+        String::new()
+    };
+    let footer_state = if page.pinned {
+        "已置顶 · 点击关闭按钮"
+    } else {
+        "Esc 关闭"
+    };
+    let inner = format!(
+        r#"<article class="float panel-page" data-kind="{kind}">
+  <div class="titlebar" id="titlebar">
+    <div class="windowname">{mark}<span>{title}</span></div>
+    <div class="controls">
+      <button class="icon-btn" type="button" title="固定窗口" aria-label="固定窗口" data-action="pin" aria-pressed="{pinned}">{pin}</button>
+      <button class="icon-btn" type="button" title="关闭窗口" aria-label="关闭窗口" data-action="close">{close}</button>
+    </div>
+  </div>
+  {languages}
+  <div class="float-body" id="float-body">
+    <div id="content">{conversation}</div>
+  </div>
+  {composer}
+  <p class="panel-notice sub" id="panel-notice" role="status" hidden></p>
+  <footer class="float-footer"><span class="sub" id="pin-state">{footer_state}</span>
+    <button class="btn soft" type="button" data-action="continue">{open}<span>在完整窗口继续</span></button></footer>
+</article>"#,
+        kind = match page.kind {
+            PanelKind::Quick => "quick",
+            PanelKind::Search => "search",
+            PanelKind::Translate => "translate",
+            PanelKind::Explain => "result",
+        },
+        mark = match page.kind {
+            PanelKind::Search => format!("<span class=\"window-kind-mark\">{}</span>", icon("find")),
+            PanelKind::Translate => format!("<span class=\"window-kind-mark\">{}</span>", icon("language")),
+            _ => mark().to_owned(),
+        },
+        title = page.kind.title(),
+        pin = icon("pin"),
+        open = icon("open"),
+        close = icon("close"),
+        composer = match page.kind {
+            PanelKind::Quick => composer("消息输入", ""),
+            PanelKind::Search => composer("追问", "继续追问…"),
+            _ => composer("追问", ""),
+        },
+        languages = languages,
+        conversation = page.conversation,
+        footer_state = footer_state,
+    );
+    shell(&inner, PANEL_SCRIPT)
+}
+
+const PANEL_SCRIPT: &str = r#"(function(){
+  var pin=document.querySelector('[data-action=pin]');
+  document.addEventListener('keydown',function(event){
+    if(event.key!=='Escape'||event.isComposing||event.defaultPrevented||event.repeat){ return; }
+    if(document.querySelector('.select-wrap > select:is(:open)')){ return; }
+    if(pin.getAttribute('aria-pressed')==='true'){ return; }
+    event.preventDefault();
+    post({kind:'escape'});
+  });
+  var draft=document.getElementById('draft');
+  var content=document.getElementById('content');
+  var body=document.getElementById('float-body');
+  bindComposer();
+  document.getElementById('titlebar').addEventListener('mousedown',function(event){
+    if(event.button!==0){ return; }
+    if(event.target.closest('button')){ return; }
+    post({kind:'drag'});
+  });
+  document.addEventListener('click',function(event){
+    var action=event.target.closest('[data-action]');
+    if(!action){ return; }
+    var name=action.getAttribute('data-action');
+    if(name==='copy'){ copyReply(action,window.setPanelNotice); return; }
+    if(name==='pin'){
+      var pressed=action.getAttribute('aria-pressed')!=='true';
+      window.setPinned(pressed);
+      post({kind:'pin',on:pressed});
+      return;
+    }
+    post({kind:name});
+  });
+  // 无边框窗口没有系统边框可抓：页面铺满客户区，最外圈几个像素自己当拖拽边。
+  var EDGE=6,MIN_W=320,MIN_H=320;
+  var sizing=null;
+  function edgeAt(x,y){
+    var w=window.innerWidth,h=window.innerHeight;
+    var left=x<=EDGE,right=x>=w-EDGE,top=y<=EDGE,bottom=y>=h-EDGE;
+    if(!left&&!right&&!top&&!bottom){ return null; }
+    return {left:left,right:right,top:top,bottom:bottom};
+  }
+  function cursorFor(edge){
+    if(!edge){ return ''; }
+    if((edge.left&&edge.top)||(edge.right&&edge.bottom)){ return 'nwse-resize'; }
+    if((edge.right&&edge.top)||(edge.left&&edge.bottom)){ return 'nesw-resize'; }
+    if(edge.left||edge.right){ return 'ew-resize'; }
+    return 'ns-resize';
+  }
+  document.addEventListener('pointermove',function(event){
+    if(sizing){ return; }
+    document.body.style.cursor=cursorFor(edgeAt(event.clientX,event.clientY));
+  },true);
+  document.addEventListener('pointerdown',function(event){
+    if(event.button!==0){ return; }
+    var edge=edgeAt(event.clientX,event.clientY);
+    if(!edge){ return; }
+    event.preventDefault();
+    event.stopPropagation();
+    sizing={edge:edge,x:event.screenX,y:event.screenY,w:window.innerWidth,h:window.innerHeight};
+    document.body.style.cursor=cursorFor(edge);
+    if(document.body.setPointerCapture){ document.body.setPointerCapture(event.pointerId); }
+  },true);
+  document.addEventListener('pointermove',function(event){
+    if(!sizing){ return; }
+    var edge=sizing.edge;
+    var dx=event.screenX-sizing.x,dy=event.screenY-sizing.y;
+    var width=sizing.w,height=sizing.h;
+    if(edge.right){ width=Math.max(MIN_W,sizing.w+dx); }
+    if(edge.bottom){ height=Math.max(MIN_H,sizing.h+dy); }
+    if(edge.left){ width=Math.max(MIN_W,sizing.w-dx); }
+    if(edge.top){ height=Math.max(MIN_H,sizing.h-dy); }
+    post({kind:'resize',width:Math.round(width),height:Math.round(height),left:!!edge.left,top:!!edge.top});
+  },true);
+  document.addEventListener('pointerup',function(){
+    if(!sizing){ return; }
+    sizing=null;
+    document.body.style.cursor='';
+  },true);
+  document.addEventListener('pointercancel',function(){
+    if(!sizing){ return; }
+    sizing=null;
+    document.body.style.cursor='';
+  },true);
+  var target=document.getElementById('target');
+  if(target){
+    target.addEventListener('change',function(){
+      post({kind:'target',value:this.value});
+    });
+  }
+  window.setPanelNotice=function(text){
+    var notice=document.getElementById('panel-notice');
+    notice.textContent=text;
+    notice.hidden=!text;
+  };
+  window.setAnswer=function(html,reveal){
+    if(reveal==='translation'){
+      followUpdate(body,content,html,false);
+      content.querySelector('#current-answer')?.scrollIntoView({block:'nearest'});
+    }else{
+      followUpdate(body,content,html,reveal==='latest');
+    }
+  };
+  window.setPinned=function(pinned){
+    pin.setAttribute('aria-pressed',pinned?'true':'false');
+    document.getElementById('pin-state').textContent=pinned?'已置顶 · 点击关闭按钮':'Esc 关闭';
+  };
+  body.scrollTop=body.scrollHeight;
+  if(document.querySelector('.panel-page').dataset.kind==='quick'){ draft.focus({preventScroll:true}); }
+})();"#;
+
+/// 划词工具条：星标、翻译、搜索、解释、关闭。
+///
+/// 原型里它是一条浮在文档上的圆角条；这里的窗口无边框、大小正合这条，
+/// 圆角由窗口区域裁出来，页面只负责里面的内容。
+pub fn toolbar_page(search_enabled: bool) -> String {
+    let inner = format!(
+        r#"<div class="selection-bar" aria-label="选区操作">{}{}{}{}<button class="icon-btn" type="button" data-action="hide" aria-label="关闭浮条" title="关闭浮条">{}</button></div>"#,
+        mark(),
+        button("翻译", "translate", Some("language"), ""),
+        format!(r#"<button class="btn" type="button" data-action="search"{disabled} aria-label="联网搜索" title="{title}">{}<span>搜索</span></button>"#,
+            icon("find"),
+            disabled = if search_enabled { "" } else { " disabled" },
+            title = if search_enabled { "联网搜索" } else { "请在设置中填写 Tavily API Key" }),
+        button("解释", "explain", Some("book"), ""),
+        icon("close"),
+    );
+    shell(&inner, TOOLBAR_SCRIPT)
+}
+
+const TOOLBAR_SCRIPT: &str = r#"(function(){
+  window.setSearchAvailable=function(available){
+    var search=document.querySelector('[data-action=search]');
+    search.disabled=!available;
+    search.title=available?'联网搜索':'请在设置中填写 Tavily API Key';
+  };
+  document.addEventListener('keydown',function(event){
+    if(event.key!=='Escape'){ return; }
+    event.preventDefault();
+    ipc.postMessage(JSON.stringify({kind:'bar',action:'hide'}));
+  });
+  document.addEventListener('click',function(event){
+    var action=event.target.closest('[data-action]');
+    if(!action){ return; }
+    ipc.postMessage(JSON.stringify({kind:'bar',action:action.getAttribute('data-action')}));
+  });
+})();"#;
+
+/// 设置页的数据。模型供应商字段来自 `settings::Settings`。
+pub struct SettingsPage<'a> {
+    pub endpoint: &'a str,
+    pub api_key: &'a str,
+    pub model: &'a str,
+    pub quick_disable_thinking: bool,
+    pub language: &'a str,
+    pub source_language: &'a str,
+    pub quick_hotkey: &'a str,
+    pub restore_seconds: u32,
+    pub active_hotkey: Option<&'a str>,
+    pub tavily_api_key: &'a str,
+    pub webdav_state: &'a str,
+    /// 页面打开时显示的状态提示（例如保存成功）。
+    pub status: &'a str,
+}
+
+/// 设置页：四个分类，模型与语言可保存，其余按当前实现如实标注。
+pub fn settings_page(page: &SettingsPage<'_>) -> String {
+    let nav = [
+        ("model", "模型与搜索", "gear"),
+        ("language", "翻译", "language"),
+        ("keys", "快捷键与窗口", "keyboard"),
+        ("sync", "WebDAV 同步", "sync"),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, (key, label, name))| {
+        format!(
+            r#"<button class="side-row" type="button" data-setting="{key}" aria-current="{current}">{icon}<span>{label}</span></button>"#,
+            current = if index == 0 { "true" } else { "false" },
+            icon = icon(name)
+        )
+    })
+    .collect::<String>();
+
+    let probe = |key, label| format!(
+        r#"<div class="probe-row"><button class="btn line-btn" type="button" data-action="probe" data-probe="{key}">{}{label}</button><span class="status" data-probe-status="{key}" role="status"></span></div>"#,
+        icon("sync")
+    );
+    let model_section = format!(
+        r#"<section class="settings-section"><h2>模型供应商</h2>
+  <label class="field"><div>API 端点</div><div><input data-field="endpoint" type="url" value="{endpoint}" placeholder="https://api.example.com/v1"></div></label>
+  <label class="field"><div>API Key</div><div class="field-control"><input data-field="api_key" type="password" value="{key}"><button class="btn line-btn" type="button" data-action="reveal">显示</button></div></label>
+  <label class="field"><div>模型</div><div><input data-field="model" value="{model}" placeholder="deepseek-chat"></div></label>
+  <label class="field"><div>快捷功能禁用思考<small>用于快捷聊天、翻译、搜索和解释。完整窗口使用供应商的默认设置。</small></div>
+    <div><span class="check-wrap switch-wrap"><input type="checkbox" role="switch" data-field="quick_disable_thinking"{thinking_checked}>{check}</span></div></label>
+  <div class="settings-info">{model_probe}{vision_probe}</div>
+</section>
+<section class="settings-section"><h2>联网搜索</h2>
+  <label class="field"><div>Tavily API Key<small>启用搜索后，查询会交给 Tavily MCP。</small></div>
+    <div><input data-field="tavily_api_key" type="password" value="{tavily_key}" spellcheck="false"></div></label>
+  <div class="settings-info">{search_probe}</div>
+</section>"#,
+        endpoint = escape(page.endpoint),
+        key = escape(page.api_key),
+        model = escape(page.model),
+        thinking_checked = if page.quick_disable_thinking { " checked" } else { "" },
+        check = icon("check"),
+        model_probe = probe("model", "检测模型连通性"),
+        vision_probe = probe("vision", "检测多模态（图片）"),
+        search_probe = probe("search", "检测搜索连通性"),
+        tavily_key = escape(page.tavily_api_key),
+    );
+
+    let language_section = format!(
+        r#"<section class="settings-section"><h2>默认翻译语言</h2>
+  <label class="field"><div>源语言</div><div>{source}</div></label>
+  <label class="field"><div>目标语言<small>自动模式下，中文译成英文，其他语言译成中文。</small></div><div>
+    {target}</div></label>
+</section>"#,
+        source = select(r#"data-field="source_language""#, &language_options(page.source_language, "自动检测")),
+        target = select(r#"data-field="language""#, &language_options(page.language, "自动选择")),
+    );
+
+    let active = page.active_hotkey.unwrap_or("未注册");
+    let keys_section = format!(r#"<section class="settings-section"><h2>全局快捷键</h2>
+  <label class="field"><div>快捷聊天<small id="active-hotkey">当前生效：{active}</small>
+    <small id="shortcut-help">点击框后按下组合键，注册成功即生效。</small></div>
+    <div><input data-field="quick_hotkey" value="{configured}" readonly aria-describedby="shortcut-help"></div></label>
+</section>
+<section class="settings-section"><h2>浮窗</h2>
+  <label class="field"><div>恢复最近会话<small>关闭小窗后可恢复的时长，单位为秒。0 表示关闭自动恢复。</small></div>
+    <div><input type="number" data-field="restore_seconds" min="0" max="{max_seconds}" step="1" value="{seconds}"></div></label>
+  <p class="settings-info">切出后浮窗保持打开。随时可点击关闭按钮。未固定时，也可切回浮窗按 Esc 关闭。</p>
+</section>"#, active = escape(active), configured = escape(page.quick_hotkey),
+        seconds = page.restore_seconds, max_seconds = u32::MAX);
+
+    let sync_section = format!(r#"<section class="settings-section"><h2>WebDAV 连接</h2>
+  <label class="field"><div>地址<small>填写目录或 settings.json 文件地址。</small></div><div><input id="dav-url" type="url" placeholder="https://dav.example.com/AI-Tool/"></div></label>
+  <label class="field"><div>账号</div><div><input id="dav-user" autocomplete="username"></div></label>
+  <label class="field"><div>密码<small id="dav-password-status"></small></div><div><input id="dav-password" type="password" autocomplete="new-password"></div></label>
+  <label class="field"><div>清除已保存密码</div><div>{clear}</div></label>
+  <label class="field"><div>自动同步</div><div>{enabled}</div></label>
+  <p class="settings-info">模型与 Tavily 的 API Key 随设置以明文写入远端 JSON。WebDAV 密码和会话附件保存在本机。</p>
+</section>
+<section class="settings-section" id="dav-conflict-section" hidden><h2>待处理冲突</h2>
+  <div id="dav-conflicts"></div>
+  <div class="settings-info"><button class="btn solid" type="button" data-action="webdav-resolve" disabled>应用已选值</button></div>
+</section>
+<div class="sync-actions">
+  <span class="status" id="dav-status" role="status">尚未同步。</span>
+  <button class="btn line-btn" type="button" data-action="webdav-now" disabled>立即同步</button>
+  <button class="btn solid" type="button" data-action="webdav-save">保存连接</button>
+</div>
+<script type="application/json" id="dav-initial">{}</script>"#,
+        page.webdav_state.replace('<', "\\u003c").replace('>', "\\u003e"),
+        clear = checkbox("dav-clear"),
+        enabled = checkbox("dav-enabled"),
+    );
+
+    let inner = format!(
+        r#"<article class="settings-page">
+  <div class="settings-grid">
+    <nav class="settings-nav" aria-label="设置类别">
+      <button class="side-row back" type="button" data-action="chat">{back}<span>返回会话</span></button>
+      {nav}
+    </nav>
+    <section class="preferences">
+      <div class="preferences-scroll">
+        <div class="preferences-content">
+          <h1 id="settings-title">模型与搜索</h1>
+          <div data-page="model">{model_section}</div>
+          <div data-page="language" hidden>{language_section}</div>
+          <div data-page="keys" hidden>{keys_section}</div>
+          <div data-page="sync" hidden>{sync_section}</div>
+        </div>
+      </div>
+      <footer class="settings-footer">
+        <div class="prefs-footer">
+          <span class="status" id="settings-status" role="status">{status}</span>
+          <button class="btn solid" type="button" data-action="save">保存设置</button>
+        </div>
+      </footer>
+    </section>
+  </div>
+</article>"#,
+        back = icon("back"),
+        nav = nav,
+        model_section = model_section,
+        language_section = language_section,
+        keys_section = keys_section,
+        sync_section = sync_section,
+        status = escape(page.status),
+    );
+    shell(&inner, SETTINGS_SCRIPT)
+}
+
+const SETTINGS_SCRIPT: &str = r#"(function(){
+  var titles={model:'模型与搜索',language:'翻译',keys:'快捷键与窗口',sync:'WebDAV 同步'};
+  var current='model', statuses=Object.create(null);
+  var footer=document.querySelector('.settings-footer');
+  var status=document.getElementById('settings-status');
+  var syncRows=document.getElementById('dav-conflicts');
+  var resolve=document.querySelector('[data-action=webdav-resolve]');
+  var webdavRunning=false;
+  var fields=Array.from(document.querySelectorAll('[data-field]'));
+  function fieldValue(node){ return node.type==='checkbox'?node.checked:node.value; }
+  var baselines=new Map(fields.map(function(node){ return [node,fieldValue(node)]; }));
+  window.applySettingsFields=function(values,active){
+    fields.forEach(function(node){
+      var value=values[node.dataset.field];
+      if(node.type==='number'&&typeof value==='number'){ value=String(value); }
+      if(typeof value!==typeof baselines.get(node)){ return; }
+      if(fieldValue(node)===baselines.get(node)){
+        if(node.type==='checkbox'){ node.checked=value; } else { node.value=value; }
+      }
+      baselines.set(node,value);
+    });
+    document.getElementById('active-hotkey').textContent=active?'当前生效：'+active:'未注册快捷键';
+  };
+  var shortcut=document.querySelector('[data-field=quick_hotkey]');
+  var shortcutPending=false;
+  shortcut.addEventListener('focus',function(){
+    post({kind:'capture-shortcut',active:true});
+    window.setStatus('keys','','请按下新的组合键。');
+  });
+  shortcut.addEventListener('blur',function(){ post({kind:'capture-shortcut',active:false}); });
+  shortcut.addEventListener('keydown',function(event){
+    if(event.key==='Tab'){ return; }
+    event.preventDefault();
+    event.stopPropagation();
+    if(event.key==='Escape'){ shortcut.blur(); return; }
+    if(event.repeat||event.isComposing||shortcutPending||['Control','Alt','Shift','Meta'].includes(event.key)){ return; }
+    var key=/^[a-z0-9]$|^F(?:[1-9]|10|11)$/i.test(event.key)?event.key.toUpperCase():
+      /^Digit[0-9]$/.test(event.code)?event.code.slice(-1):'';
+    if(!key||event.metaKey||event.getModifierState('AltGraph')||!(event.ctrlKey||event.altKey)){
+      window.setStatus('keys','error','使用 Ctrl 或 Alt 搭配字母、数字或 F1–F11。');
+      return;
+    }
+    var parts=[];
+    if(event.ctrlKey){ parts.push('Ctrl'); }
+    if(event.altKey){ parts.push('Alt'); }
+    if(event.shiftKey){ parts.push('Shift'); }
+    parts.push(key);
+    shortcutPending=true;
+    post({kind:'set-shortcut',quick_hotkey:parts.join('+')});
+  });
+  window.finishHotkeyCapture=function(){ shortcutPending=false; };
+  function dav(id){ return document.getElementById('dav-'+id); }
+  function updateResolution(){
+    resolve.disabled=webdavRunning||!syncRows.querySelector('input:checked');
+  }
+  syncRows.addEventListener('change',updateResolution);
+  window.setWebDavState=function(state){
+    webdavRunning=!!state.running;
+    if(state.configure){
+      dav('url').value=state.url||'';
+      dav('user').value=state.username||'';
+      dav('password').value='';
+      dav('enabled').checked=!!state.enabled;
+      dav('clear').checked=false;
+      dav('password-status').textContent=state.hasPassword?'已保存。留空保留原密码。':'可在此处填写连接密码。';
+    }
+    dav('status').textContent=state.status||'';
+    document.querySelector('[data-action=webdav-save]').disabled=webdavRunning;
+    document.querySelector('[data-action=webdav-now]').disabled=webdavRunning||!state.url;
+    syncRows.textContent='';
+    var conflicts=state.conflicts||[];
+    dav('conflict-section').hidden=!conflicts.length;
+    conflicts.forEach(function(conflict,index){
+      var row=document.createElement('fieldset'), label=document.createElement('legend');
+      row.className='sync-conflict';
+      row.dataset.path=conflict.path;
+      label.textContent=conflict.label;
+      row.append(label);
+      [['local','保留本机',conflict.local],['remote','使用远端',conflict.remote]].forEach(function(choice){
+        var option=document.createElement('label'), radio=document.createElement('input'), text=document.createElement('span');
+        radio.type='radio';
+        radio.name='sync-choice-'+index;
+        radio.value=choice[0];
+        radio.disabled=webdavRunning;
+        text.textContent=choice[1]+' · '+choice[2];
+        option.append(radio,text);
+        row.append(option);
+      });
+      syncRows.append(row);
+    });
+    updateResolution();
+  };
+  window.setWebDavState(JSON.parse(dav('initial').textContent||'{}'));
+  function showStatus(){
+    var value=statuses[current]||['',''];
+    status.className='status '+value[0];
+    status.textContent=value[1];
+  }
+  function activate(key){
+    current=key;
+    document.querySelectorAll('[data-setting]').forEach(function(button){
+      button.setAttribute('aria-current',button.dataset.setting===key?'true':'false');
+    });
+    document.querySelectorAll('[data-page]').forEach(function(page){page.hidden=page.dataset.page!==key;});
+    document.getElementById('settings-title').textContent=titles[key];
+    document.querySelector('.preferences-scroll').scrollTop=0;
+    footer.hidden=key==='sync';
+    var keyInput=document.querySelector('[data-field=api_key]');
+    keyInput.type='password';
+    document.querySelector('[data-action=reveal]').textContent='显示';
+    showStatus();
+  }
+  document.addEventListener('click',function(event){
+    var nav=event.target.closest('[data-setting]');
+    if(nav){ activate(nav.getAttribute('data-setting')); return; }
+    var action=event.target.closest('[data-action]');
+    if(!action){ return; }
+    var name=action.getAttribute('data-action');
+    if(name==='webdav-save'){
+      post({kind:name,url:dav('url').value.trim(),username:dav('user').value.trim(),
+        password:dav('clear').checked?'':dav('password').value||null,enabled:dav('enabled').checked});
+      return;
+    }
+    if(name==='webdav-resolve'){
+      var choices=Object.create(null);
+      syncRows.querySelectorAll('fieldset').forEach(function(row){
+        var checked=row.querySelector('input:checked');
+        if(checked){ choices[row.dataset.path]=checked.value; }
+      });
+      post({kind:name,choices:choices});
+      return;
+    }
+    if(name==='reveal'){
+      var input=document.querySelector('[data-field=api_key]');
+      var show=input.type==='password';
+      input.type=show?'text':'password';
+      action.textContent=show?'隐藏':'显示';
+      return;
+    }
+    if(name==='save'||name==='probe'){
+      var fields={kind:name,page:current};
+      if(name==='probe'){ fields.probe=action.dataset.probe; }
+      document.querySelectorAll('[data-page='+current+'] [data-field]').forEach(function(node){
+        if(node===shortcut){ return; }
+        var value=fieldValue(node);
+        fields[node.dataset.field]=typeof value==='string'?value.trim():value;
+      });
+      post(fields);
+      return;
+    }
+    post({kind:name});
+  });
+  window.setStatus=function(page,tone,text){
+    statuses[page]=[tone,text];
+    showStatus();
+  };
+  window.setProbeStatus=function(probe,tone,text){
+    var button=document.querySelector('[data-probe='+probe+']');
+    var result=document.querySelector('[data-probe-status='+probe+']');
+    if(!button||!result){ return; }
+    button.disabled=tone==='wait';
+    result.className='status '+tone;
+    result.textContent=text;
+  };
+  window.setHotkey=function(key){
+    shortcutPending=false;
+    shortcut.value=key;
+    shortcut.blur();
+    baselines.set(shortcut,key);
+    document.getElementById('active-hotkey').textContent='当前生效：'+key;
+  };
+})();"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_and_toolbar_close_on_escape() {
+        let page = panel_page(&PanelPage {
+            kind: PanelKind::Quick,
+            target: "",
+            pinned: false,
+            conversation: "",
+        });
+        assert!(page.contains("event.key!=='Escape'"), "小窗要接住 Esc：{page}");
+        assert!(page.contains("post({kind:'escape'})"));
+        assert!(page.contains(r#"data-action="close">"#), "未固定小窗应显示关闭按钮");
+        let bar = toolbar_page(false);
+        assert!(bar.contains("event.key!=='Escape'"), "浮条也要接住 Esc：{bar}");
+        assert!(bar.contains("action:'hide'"));
+    }
+
+    #[test]
+    fn chat_page_has_every_hook_the_script_uses() {
+        let page = chat_page(&ChatPage {
+            model: "deepseek-chat",
+            history: "<p>今天</p>",
+            title: "问个问题",
+            conversation: "<p>回答</p>",
+            hint: "",
+        });
+        for id in ["history", "title", "content", "composer", "draft", "find-history", "hint"] {
+            assert!(page.contains(&format!("id=\"{id}\"")), "缺少 {id}：{page}");
+        }
+        assert!(page.contains("window.setHistory"));
+        assert!(page.contains("window.setConversation"));
+        assert!(page.contains("data-action=\"settings\""));
+        assert!(
+            page.contains(r#"<textarea id="draft" aria-label="消息输入" rows="1"></textarea>"#),
+            "会话输入框不该带占位文案：{page}"
+        );
+    }
+
+    #[test]
+    fn chat_inputs_stay_blank_until_typed() {
+        for kind in [
+            PanelKind::Translate,
+            PanelKind::Explain,
+            PanelKind::Quick,
+        ] {
+            let page = panel_page(&PanelPage {
+                kind,
+                target: "简体中文",
+                pinned: false,
+                conversation: "",
+            });
+            assert!(
+                !page.contains("placeholder="),
+                "{kind:?} 小窗的输入框不该有占位文案"
+            );
+            assert!(page.contains(r#"<textarea id="draft" aria-label="#));
+        }
+        let chat = chat_page(&ChatPage {
+            model: "",
+            history: "",
+            title: "",
+            conversation: "",
+            hint: "",
+        });
+        assert!(!chat.contains("继续这个会话"), "会话输入框不该有占位文案");
+    }
+
+    #[test]
+    fn chat_page_escapes_the_title_and_shows_the_hint() {
+        let page = chat_page(&ChatPage {
+            model: "<b>m</b>",
+            history: "",
+            title: "<script>x</script>",
+            conversation: "",
+            hint: "还没有配置密钥",
+        });
+        assert!(!page.contains("<script>x</script>"), "{page}");
+        assert!(page.contains("&lt;script&gt;"), "{page}");
+        assert!(page.contains("还没有配置密钥"));
+        assert!(page.contains("&lt;b&gt;m&lt;/b&gt;"));
+    }
+
+    #[test]
+    fn translation_panel_puts_the_target_preference_above_the_transcript() {
+        let page = panel_page(&PanelPage {
+            kind: PanelKind::Translate,
+            target: "English",
+            pinned: false,
+            conversation: &format!("{}<p>先恢复剪贴板。</p>", crate::full::user_message("Restore the clipboard.")),
+        });
+        assert!(page.contains("翻译"), "{page}");
+        assert!(page.contains("Restore the clipboard."), "{page}");
+        assert!(page.contains(r#"<label for="target">目标语言</label>"#));
+        assert!(page.contains(r#"<option value="English" selected>英语</option>"#), "{page}");
+        assert!(page.contains("id=\"content\""), "{page}");
+        assert!(page.contains("data-action=\"continue\""), "{page}");
+        assert!(page.contains("Esc 关闭"));
+    }
+
+    #[test]
+    fn quick_panel_shows_the_question_as_a_bubble_without_a_source_box() {
+        let page = panel_page(&PanelPage {
+            kind: PanelKind::Quick,
+            target: "简体中文",
+            pinned: true,
+            conversation: &format!("{}<p>等系统返回选区。</p>", crate::full::user_message("为什么本地划词也会慢？")),
+        });
+        assert!(page.contains("<div class=\"user-bubble\">"), "{page}");
+        assert!(
+            !page.contains("<details class=\"source-box\""),
+            "快捷聊天不该有原文盒子：{page}"
+        );
+        assert!(page.contains("aria-pressed=\"true\""), "{page}");
+        assert!(page.contains("已置顶"), "{page}");
+        assert!(page.contains(r#"data-action="close">"#), "固定小窗应显示关闭按钮");
+    }
+
+    #[test]
+    fn quick_panel_stays_clean_before_the_first_question() {
+        let page = panel_page(&PanelPage {
+            kind: PanelKind::Quick,
+            target: "简体中文",
+            pinned: false,
+            conversation: "<p>问点什么。</p>",
+        });
+        assert!(
+            !page.contains("<div class=\"user-bubble\">"),
+            "空问题不该画空气泡：{page}"
+        );
+    }
+
+    #[test]
+    fn settings_page_has_the_four_sections_and_a_save_button() {
+        let page = settings_page(&SettingsPage {
+            endpoint: "https://api.example.com/v1",
+            api_key: "k",
+            model: "deepseek-chat",
+            quick_disable_thinking: true,
+            language: "简体中文",
+            source_language: "auto",
+            quick_hotkey: "Ctrl+F1",
+            restore_seconds: 180,
+            active_hotkey: Some("Ctrl+F1"),
+            tavily_api_key: "",
+            webdav_state: "{}",
+            status: "",
+        });
+        for id in ["model", "language", "keys", "sync"] {
+            assert!(page.contains(&format!("data-page=\"{id}\"")), "缺少 {id}");
+        }
+        assert!(page.contains("data-action=\"save\""));
+        assert!(page.contains("data-field=\"endpoint\""));
+        assert!(page.contains(r#"role="switch" data-field="quick_disable_thinking" checked"#));
+        assert!(page.contains(r#"data-probe="vision""#));
+        assert!(page.contains(r#"data-field="restore_seconds""#));
+        assert!(!page.contains(r#"data-field="reasoning""#));
+        assert!(!page.contains(r#"data-field="provider_params""#));
+        assert!(page.contains("data-field=\"tavily_api_key\""));
+        assert!(page.contains("id=\"dav-url\""));
+        assert!(page.contains("data-action=\"webdav-save\""));
+    }
+
+    #[test]
+    fn panel_page_lets_the_window_be_dragged_larger() {
+        let page = panel_page(&PanelPage {
+            kind: PanelKind::Translate,
+            target: "简体中文",
+            pinned: false,
+            conversation: "",
+        });
+        // 无边框窗口没有系统边框，边缘拖拽要在页面里接住并回报尺寸。
+        assert!(page.contains("pointerdown"), "{page}");
+        assert!(page.contains("kind:'resize'"), "{page}");
+        assert!(page.contains("left:!!edge.left"), "{page}");
+        assert!(page.contains("nwse-resize"), "{page}");
+    }
+
+    #[test]
+    fn toolbar_marks_search_unavailable_and_keeps_the_other_actions() {
+        let page = toolbar_page(false);
+        for action in ["translate", "explain", "hide"] {
+            assert!(
+                page.contains(&format!("data-action=\"{action}\"")),
+                "工具条缺少 {action}"
+            );
+        }
+        for label in ["翻译", "搜索", "解释"] {
+            assert!(page.contains(label), "工具条缺少文案 {label}");
+        }
+        assert!(page.contains(r#"disabled aria-label="联网搜索""#));
+        assert!(page.contains("selection-bar"), "工具条要用原型里的类名");
+        assert!(page.contains("kind:'bar'"), "工具条动作要带独立的消息类型");
+        assert!(!page.contains("id=\"titlebar\""), "工具条没有标题条");
+    }
+
+    #[test]
+    fn translate_button_is_plain_until_hovered() {
+        let page = toolbar_page(false);
+        assert!(
+            page.contains(r#"class="btn " type="button" data-action="translate""#),
+            "翻译按钮不该默认带 soft 底色，只在悬浮时才亮"
+        );
+    }
+
+    #[test]
+    fn icon_falls_back_instead_of_rendering_nothing() {
+        assert!(icon("no-such-icon").contains("<svg"));
+        assert!(icon("gear").contains("<circle"));
+    }
+}

@@ -146,6 +146,7 @@ pub fn run(requests: Receiver<Request>, reports: Sender<Report>, clipboard_owner
                 focus,
                 &mut diagnostic_data,
             );
+            outcome = strip_object_markers(outcome);
             let native_elapsed = started.elapsed();
             if matches!(
                 outcome,
@@ -161,9 +162,7 @@ pub fn run(requests: Receiver<Request>, reports: Sender<Report>, clipboard_owner
                     });
                 match captured {
                     Ok(Some(selection)) => {
-                        if !selection.text.trim().is_empty() {
-                            outcome = Outcome::Found(selection);
-                        }
+                        outcome = strip_object_markers(Outcome::Found(selection));
                     }
                     Ok(None) => diagnostic_data.push_str(" | 复制取词=无可读选区"),
                     Err(reason) => diagnostic_data.push_str(&format!(" | 复制取词={reason}")),
@@ -201,6 +200,39 @@ pub fn run(requests: Receiver<Request>, reports: Sender<Report>, clipboard_owner
         if initialized {
             CoUninitialize();
         }
+    }
+}
+
+fn strip_object_markers(outcome: Outcome) -> Outcome {
+    let Outcome::Found(mut selection) = outcome else {
+        return outcome;
+    };
+    selection.text.retain(|ch| ch != '\u{fffc}');
+    if selection.text.chars().all(|ch| {
+        ch.is_whitespace() || matches!(ch, '\u{200b}'..='\u{200f}' | '\u{feff}')
+    }) {
+        Outcome::NoSelection
+    } else {
+        Outcome::Found(selection)
+    }
+}
+
+#[cfg(test)]
+mod selection_text_tests {
+    use super::*;
+
+    #[test]
+    fn skips_embedded_objects_and_preserves_surrounding_text() {
+        let found = |text: &str| Outcome::Found(Selection {
+            text: text.to_owned(),
+            anchor: None,
+            method: "test",
+        });
+        assert!(matches!(strip_object_markers(found(" \u{fffc}\u{200b}")), Outcome::NoSelection));
+        let Outcome::Found(selection) = strip_object_markers(found("第一段\u{fffc}\n第二段")) else {
+            panic!("有正文的选区仍应返回");
+        };
+        assert_eq!(selection.text, "第一段\n第二段");
     }
 }
 

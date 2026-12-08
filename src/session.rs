@@ -28,7 +28,7 @@ pub fn title(text: &str) -> String {
     line.chars().take(40).collect()
 }
 
-/// 开始一次划词动作：3 分钟内关过同一入口就续上，否则新建。
+/// 开始一次划词动作：在配置的恢复时间内关过同一入口就续上，否则新建。
 ///
 /// 顺序是「先定本轮 `run_id`，再追加用户消息」：`vault.append` 用会话当前的
 /// `run.run_id` 给消息盖章，先追加再开跑会让本轮的用户消息带上上一轮的 id。
@@ -39,8 +39,9 @@ pub fn begin(
     text: &str,
     run_id: &str,
     at: u64,
+    restore_millis: u64,
 ) -> vault::Result<Session> {
-    let session = match vault.resume(entry, at)? {
+    let session = match vault.resume(entry, at, restore_millis)? {
         Some(session) => {
             if session.run.is_running() {
                 vault.finish_run(&session.id, RunPhase::Failed, Some(INTERRUPTED), at)?;
@@ -53,12 +54,102 @@ pub fn begin(
     vault.append(&session.id, Role::User, text, at)
 }
 
-/// 生成成功：先追加答复，再标完成。
-/// 顺序不能反，否则会出现「完成但没有答复」。
-/// 两步各落一次盘，中间崩溃会留下「有答复但仍生成中」——下次复用按中断处理，不会丢内容。
+/// 继续某一个指定会话（完整窗口用）：只认 id，不看恢复槽。
+///
+/// 与 `begin` 的唯一差别是「续哪个会话」：`begin` 按入口槽位和配置的恢复时长自动续，
+/// 而这里续的是用户从历史里点开的那一个，不能被槽位或时间窗改写。
+/// 顺序与 `begin` 相同：先定本轮 `run_id`，再追加用户消息。
+/// 找不到这个会话时返回 `Ok(None)`，交给调用方提示。
+/// 换目标语言后重译：只更新原文对应的答复，即使之后已经有追问。
+pub fn replace_translation(
+    vault: &mut Vault,
+    id: &str,
+    run_id: &str,
+    text: &str,
+    direction: Option<vault::TranslationDirection>,
+    at: u64,
+) -> vault::Result<()> {
+    let Some(mut session) = vault.load(id)? else {
+        return Ok(());
+    };
+    let Some((question, next)) = translation_turn(&session, run_id) else {
+        return Ok(());
+    };
+    let answer = question + 1;
+    let message = vault::Message {
+        role: Role::Assistant,
+        text: text.to_owned(),
+        at,
+        run_id: Some(run_id.to_owned()),
+        reply_kind: direction.map(vault::ReplyKind::Translation),
+    };
+    if next > answer {
+        session.messages[answer] = message;
+    } else {
+        session.messages.insert(answer, message);
+    }
+    vault.save(&mut session, at)
+}
+
+/// 返回原文下标，以及该条译文之后第一条消息的下标。
+pub fn translation_turn(session: &Session, run_id: &str) -> Option<(usize, usize)> {
+    let question = session.messages.iter().rposition(|message| {
+        message.role == Role::User && message.run_id.as_deref() == Some(run_id)
+    })?;
+    let answer = question + 1;
+    let has_answer = session.messages.get(answer).is_some_and(|message| {
+        message.role == Role::Assistant && message.run_id.as_deref() == Some(run_id)
+    });
+    Some((question, answer + usize::from(has_answer)))
+}
+
+pub fn continue_with(
+    vault: &mut Vault,
+    id: &str,
+    run_id: &str,
+    text: &str,
+    at: u64,
+) -> vault::Result<Option<Session>> {
+    let Some(session) = vault.load(id)? else {
+        return Ok(None);
+    };
+    if session.run.is_running() {
+        vault.finish_run(&session.id, RunPhase::Failed, Some(INTERRUPTED), at)?;
+    }
+    vault.begin_run(id, run_id, at)?;
+    vault.append(id, Role::User, text, at).map(Some)
+}
+
+/// 测试中不需要附加提示的生成完成入口。
+#[cfg(test)]
 pub fn complete(vault: &mut Vault, id: &str, answer: &str, at: u64) -> vault::Result<()> {
-    vault.append(id, Role::Assistant, answer, at)?;
-    vault.finish_run(id, RunPhase::Completed, None, at).map(|_| ())
+    complete_with_note(vault, id, answer, None, None, at)
+}
+
+/// 助手消息、提示和完成状态一次落盘。
+pub fn complete_with_note(
+    vault: &mut Vault,
+    id: &str,
+    answer: &str,
+    note: Option<&str>,
+    reply_kind: Option<vault::ReplyKind>,
+    at: u64,
+) -> vault::Result<()> {
+    let Some(mut session) = vault.load(id)? else { return Ok(()); };
+    session.messages.push(vault::Message {
+        role: Role::Assistant, text: answer.to_owned(), at, run_id: Some(session.run.run_id.clone()),
+        reply_kind: reply_kind.filter(|_| session.entry == Entry::Translate),
+    });
+    if let Some(note) = note {
+        session.messages.push(vault::Message {
+            role: Role::Notice, text: note.to_owned(), at, run_id: Some(session.run.run_id.clone()),
+            reply_kind: None,
+        });
+    }
+    session.run.phase = RunPhase::Completed;
+    session.run.reason = None;
+    session.run.partial.clear();
+    vault.save(&mut session, at)
 }
 
 /// 生成失败：原因记在 `run.reason`，不进消息列表——它不是模型的答复。
@@ -126,6 +217,55 @@ mod tests {
     }
 
     #[test]
+    fn retranslation_updates_the_original_answer_and_preserves_follow_ups() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let at = crate::vault::now_millis();
+        let session = begin(&mut vault, Entry::Translate, "As you know", "1", at, 180_000).expect("开一轮");
+        complete(&mut vault, &session.id, "如你所知", at + 10).expect("完成");
+        continue_with(&mut vault, &session.id, "2", "这句怎么用？", at + 12).unwrap();
+        complete_with_note(&mut vault, &session.id, "用来引出已知事实", None, Some(vault::ReplyKind::FollowUp), at + 14).unwrap();
+        let before = vault.load(&session.id).unwrap().unwrap();
+        let direction = vault::TranslationDirection { source: "auto".to_owned(), target: "日本語".to_owned() };
+        let live = crate::PanelTranscript::translating(Some(&before), "1", "As you know", direction.clone())
+            .with_answer("<p>正在重译</p>");
+        assert!(!live.contains("如你所知"));
+        assert!(live.find("As you know").unwrap() < live.find("正在重译").unwrap());
+        assert!(live.find("正在重译").unwrap() < live.find("这句怎么用？").unwrap());
+        assert!(live.find("这句怎么用？").unwrap() < live.find("用来引出已知事实").unwrap());
+        // 换目标语言重译：同一个提问只留一条答复。
+        replace_translation(&mut vault, &session.id, "1", "ご存知のとおり", Some(direction.clone()), at + 20)
+            .expect("重译回写");
+        let reloaded = vault.load(&session.id).expect("读回").expect("会话还在");
+        let replies = reloaded
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .collect::<Vec<_>>();
+        assert_eq!(replies.len(), 2, "原文和追问各有一条答复");
+        assert_eq!(replies[0].text, "ご存知のとおり");
+        assert_eq!(replies[0].run_id.as_deref(), Some("1"));
+        assert_eq!(replies[0].reply_kind, Some(vault::ReplyKind::Translation(direction)));
+        assert_eq!(replies[1].text, "用来引出已知事实");
+        let html = crate::PanelTranscript::from_session(&reloaded).before;
+        assert!(html.contains(&format!(r#"自动识别 <span class="sr-only">译为</span>{} 日语"#, crate::design::icon("arrow"))));
+        assert_eq!(html.matches("class=\"translation-turn\"").count(), 1);
+        assert_eq!(html.matches("class=\"user-row\"").count(), 1);
+    }
+
+    #[test]
+    fn retranslation_adds_an_answer_when_the_original_round_has_none() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let at = crate::vault::now_millis();
+        let session = begin(&mut vault, Entry::Translate, "As you know", "1", at, 180_000).expect("开一轮");
+        // 上一轮失败没有答复，重译得起一条新的。
+        replace_translation(&mut vault, &session.id, "1", "如你所知", None, at + 20).expect("补一条");
+        let reloaded = vault.load(&session.id).expect("读回").expect("会话还在");
+        assert_eq!(reloaded.messages.iter().filter(|m| m.role == Role::Assistant).count(), 1);
+    }
+
+    #[test]
     fn root_sits_beside_the_settings_file() {
         assert_eq!(
             root(Path::new("C:/Users/x/AppData/Roaming/AI Tool/settings.json")),
@@ -146,7 +286,7 @@ mod tests {
     fn begin_creates_a_session_and_records_the_selection() {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
-        let session = begin(&mut vault, Entry::Translate, "Hello there", "R", 1_000).expect("开始");
+        let session = begin(&mut vault, Entry::Translate, "Hello there", "R", 1_000, 180_000).expect("开始");
 
         assert_eq!(session.entry, Entry::Translate);
         assert_eq!(session.messages.len(), 1);
@@ -163,10 +303,10 @@ mod tests {
     fn begin_reuses_the_slot_at_179_seconds_and_appends() {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
-        let first = begin(&mut vault, Entry::Translate, "第一段", "R", 1_000).expect("第一次");
+        let first = begin(&mut vault, Entry::Translate, "第一段", "R", 1_000, 180_000).expect("第一次");
         crate::session::close(&mut vault, Entry::Translate, &first.id, 2_000).expect("记槽");
 
-        let again = begin(&mut vault, Entry::Translate, "第二段", "R", 2_000 + 179_000).expect("第二次");
+        let again = begin(&mut vault, Entry::Translate, "第二段", "R", 2_000 + 179_000, 180_000).expect("第二次");
 
         assert_eq!(again.id, first.id);
         assert_eq!(again.messages.len(), 2);
@@ -175,16 +315,42 @@ mod tests {
     }
 
     #[test]
+    fn panel_history_shows_prior_questions_and_answers_inline() {
+        let scratch = Scratch::new();
+        let mut store = scratch.reopen();
+        for entry in [Entry::Translate, Entry::Explain, Entry::Search, Entry::Quick] {
+            let first = begin(&mut store, entry, "第一条消息", "10", 1000, 180_000).unwrap();
+            complete(&mut store, &first.id, "第一条回复", 1500).unwrap();
+            close(&mut store, entry, &first.id, 2000).unwrap();
+            let resumed = begin(&mut store, entry, "第二条消息", "11", 181_000, 180_000).unwrap();
+            assert_eq!(first.id, resumed.id);
+            let html = crate::PanelTranscript::from_session(&resumed)
+                .with_answer(&crate::full::reply("第二条回复", &[], "11", None, None));
+            let order = ["第一条消息", "第一条回复", "第二条消息", "第二条回复"]
+                .map(|text| html.find(text).unwrap());
+            assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{entry:?}: {html}");
+            if entry == Entry::Translate {
+                assert!(html.contains("class=\"translation-turn\""), "{html}");
+                assert_eq!(html.matches("class=\"user-row\"").count(), 1);
+            } else {
+                assert_eq!(html.matches("class=\"user-row\"").count(), 2);
+            }
+            assert_eq!(html.matches("class=\"assistant-row\"").count(), 2);
+            assert!(!html.contains("<details"), "{html}");
+        }
+    }
+
+    #[test]
     fn a_reused_session_stamps_each_round_with_its_own_run_id() {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
-        let first = begin(&mut vault, Entry::Translate, "第一段", "10", 1_000).expect("第一次");
+        let first = begin(&mut vault, Entry::Translate, "第一段", "10", 1_000, 180_000).expect("第一次");
         vault.begin_run(&first.id, "10", 1_100).expect("开跑");
         complete(&mut vault, &first.id, "第一段译文", 2_000).expect("完成");
         crate::session::close(&mut vault, Entry::Translate, &first.id, 2_500).expect("记槽");
 
         let again =
-            begin(&mut vault, Entry::Translate, "第二段", "11", 2_500 + 1_000).expect("复用");
+            begin(&mut vault, Entry::Translate, "第二段", "11", 2_500 + 1_000, 180_000).expect("复用");
         vault.begin_run(&again.id, "11", 3_600).expect("开跑");
 
         assert_eq!(again.id, first.id);
@@ -211,10 +377,10 @@ mod tests {
     fn begin_starts_a_new_session_at_180_seconds() {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
-        let first = begin(&mut vault, Entry::Translate, "第一段", "R", 1_000).expect("第一次");
+        let first = begin(&mut vault, Entry::Translate, "第一段", "R", 1_000, 180_000).expect("第一次");
         crate::session::close(&mut vault, Entry::Translate, &first.id, 2_000).expect("记槽");
 
-        let again = begin(&mut vault, Entry::Translate, "第二段", "R", 2_000 + 180_000).expect("第二次");
+        let again = begin(&mut vault, Entry::Translate, "第二段", "R", 2_000 + 180_000, 180_000).expect("第二次");
 
         assert_ne!(again.id, first.id);
         assert_eq!(again.messages.len(), 1);
@@ -230,7 +396,7 @@ mod tests {
             .enumerate()
         {
             let at = 1_000 * (index as u64 + 1);
-            let session = begin(&mut vault, entry, "文本", "R", at).expect("开始");
+            let session = begin(&mut vault, entry, "文本", "R", at, 180_000).expect("开始");
             assert_eq!(session.entry, entry);
             crate::session::close(&mut vault, entry, &session.id, at + 500).expect("记槽");
             opened.push(session.id);
@@ -248,14 +414,14 @@ mod tests {
     fn reusing_a_streaming_session_folds_the_stale_round_into_the_new_one() {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
-        let first = begin(&mut vault, Entry::Translate, "文本", "6", 1_000).expect("开始");
+        let first = begin(&mut vault, Entry::Translate, "文本", "6", 1_000, 180_000).expect("开始");
         // 先记槽，再开跑：模拟「关闭后又在同一会话上发起生成，然后进程被杀」。
         crate::session::close(&mut vault, Entry::Translate, &first.id, 1_100).expect("记槽");
         vault.begin_run(&first.id, "7", 1_200).expect("开跑");
         drop(vault);
 
         let mut vault = scratch.reopen();
-        let again = begin(&mut vault, Entry::Translate, "新文本", "8", 1_200 + 1_000).expect("复用");
+        let again = begin(&mut vault, Entry::Translate, "新文本", "8", 1_200 + 1_000, 180_000).expect("复用");
 
         // 上一轮留下的 Streaming 先按中断收尾，随即被本轮开跑替代：会话只剩本轮这一个是活的。
         assert_eq!(again.id, first.id);
@@ -271,26 +437,42 @@ mod tests {
     fn every_write_advances_the_revision() {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
-        let session = begin(&mut vault, Entry::Translate, "Hello", "1", 1_000).expect("开始");
+        let session = begin(&mut vault, Entry::Translate, "Hello", "1", 1_000, 180_000).expect("开始");
         let created = session.revision;
 
         complete(&mut vault, &session.id, "你好", 2_000).expect("完成");
 
         let read = vault.load(&session.id).expect("读").expect("存在");
-        // 建会话、追加用户消息、追加答复、标完成：每一步都落一次盘。
-        assert!(
-            read.revision > created + 1,
-            "完成一次问答要写好几步，revision 得跟着涨（{} -> {}）",
-            created,
-            read.revision
-        );
+        // 助手消息和最终状态一次落盘，避免进程中断后显示已完成但没有答复。
+        assert_eq!(read.revision, created + 1);
+    }
+
+    #[test]
+    fn a_partial_reply_and_sources_survive_restart_and_the_next_turn() {
+        let scratch = Scratch::new();
+        let mut store = scratch.reopen();
+        let session = begin(&mut store, Entry::Search, "查询", "1", 1_000, 180_000).unwrap();
+        store.checkpoint(&session.id, "1", "已收到的前半段").unwrap();
+        store.checkpoint(&session.id, "older", "过时数据").unwrap();
+        store.add_references(&session.id, "1", &[vault::Reference {
+            title: "来源".to_owned(), url: "https://example.com".to_owned(), run_id: "1".to_owned(),
+        }]).unwrap();
+        fail(&mut store, &session.id, "连接中断", 1_100).unwrap();
+        let mut store = scratch.reopen();
+        let saved = store.load(&session.id).unwrap().unwrap();
+        assert_eq!(saved.run.partial, "已收到的前半段");
+        assert_eq!(saved.references.len(), 1);
+        let next = continue_with(&mut store, &session.id, "2", "继续", 1_200).unwrap().unwrap();
+        assert!(next.run.partial.is_empty());
+        assert_eq!(next.references, saved.references);
+        assert!(next.messages.iter().any(|message| message.role == Role::Notice && message.text.contains("已收到的前半段")));
     }
 
     #[test]
     fn complete_appends_the_answer_and_marks_completed() {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
-        let session = begin(&mut vault, Entry::Translate, "Hello", "3", 1_000).expect("开始");
+        let session = begin(&mut vault, Entry::Translate, "Hello", "3", 1_000, 180_000).expect("开始");
         vault.begin_run(&session.id, "3", 1_100).expect("开跑");
 
         complete(&mut vault, &session.id, "你好", 2_000).expect("完成");
@@ -306,7 +488,7 @@ mod tests {
     fn fail_records_the_reason_without_an_assistant_message() {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
-        let session = begin(&mut vault, Entry::Translate, "Hello", "4", 1_000).expect("开始");
+        let session = begin(&mut vault, Entry::Translate, "Hello", "4", 1_000, 180_000).expect("开始");
         vault.begin_run(&session.id, "4", 1_100).expect("开跑");
 
         fail(&mut vault, &session.id, "401 密钥无效", 2_000).expect("失败");
@@ -321,7 +503,7 @@ mod tests {
     fn cancel_is_idempotent_and_only_touches_a_streaming_run() {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
-        let session = begin(&mut vault, Entry::Translate, "Hello", "5", 1_000).expect("开始");
+        let session = begin(&mut vault, Entry::Translate, "Hello", "5", 1_000, 180_000).expect("开始");
         vault.begin_run(&session.id, "5", 1_100).expect("开跑");
 
         cancel(&mut vault, &session.id, 2_000).expect("取消");
@@ -336,7 +518,7 @@ mod tests {
     fn cancel_leaves_a_completed_run_completed() {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
-        let session = begin(&mut vault, Entry::Translate, "Hello", "7", 1_000).expect("开始");
+        let session = begin(&mut vault, Entry::Translate, "Hello", "7", 1_000, 180_000).expect("开始");
         vault.begin_run(&session.id, "7", 1_100).expect("开跑");
         complete(&mut vault, &session.id, "你好", 2_000).expect("完成");
 
@@ -351,7 +533,7 @@ mod tests {
     fn close_cancels_a_running_generation_then_writes_the_slot() {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
-        let session = begin(&mut vault, Entry::Translate, "Hello", "6", 1_000).expect("开始");
+        let session = begin(&mut vault, Entry::Translate, "Hello", "6", 1_000, 180_000).expect("开始");
         vault.begin_run(&session.id, "6", 1_100).expect("开跑");
 
         close(&mut vault, Entry::Translate, &session.id, 5_000).expect("关闭");
@@ -367,7 +549,7 @@ mod tests {
     fn close_leaves_a_finished_run_alone() {
         let scratch = Scratch::new();
         let mut vault = scratch.reopen();
-        let session = begin(&mut vault, Entry::Translate, "Hello", "8", 1_000).expect("开始");
+        let session = begin(&mut vault, Entry::Translate, "Hello", "8", 1_000, 180_000).expect("开始");
         vault.begin_run(&session.id, "8", 1_100).expect("开跑");
         complete(&mut vault, &session.id, "你好", 2_000).expect("完成");
 
@@ -375,5 +557,59 @@ mod tests {
 
         let read = vault.load(&session.id).expect("读").expect("存在");
         assert_eq!(read.run.phase, RunPhase::Completed, "已完成不能被覆盖成取消");
+    }
+
+    #[test]
+    fn continue_with_reopens_the_chosen_session_without_a_slot() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let first = begin(&mut vault, Entry::Translate, "第一段", "1", 1_000, 180_000).expect("开始");
+
+        // 完整窗口从历史里点开旧会话：既没有槽位，也可能早过了 180 秒。
+        let again = continue_with(&mut vault, &first.id, "2", "接着问", 1_000 + 999_000)
+            .expect("续上")
+            .expect("会话存在");
+
+        assert_eq!(again.id, first.id, "必须复用点开的那个会话，不能被槽位改写");
+        assert_eq!(again.run.run_id, "2", "新一轮要换成本轮的 run_id");
+        assert_eq!(again.run.phase, RunPhase::Streaming);
+        assert_eq!(again.messages.len(), 2);
+        assert_eq!(again.messages[1].role, Role::User);
+        assert_eq!(again.messages[1].text, "接着问");
+        assert_eq!(
+            again.messages[1].run_id.as_deref(),
+            Some("2"),
+            "用户消息要盖本轮的章"
+        );
+    }
+
+    #[test]
+    fn continue_with_an_unknown_id_says_there_is_nothing_to_continue() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+
+        // 格式合法但磁盘上没有这个会话，才是「没有可续的会话」。
+        let found = continue_with(&mut vault, "0000000003e8-00", "1", "你好", 1_000).expect("不报错");
+
+        assert!(found.is_none());
+    }
+
+    #[test]
+    fn continue_with_folds_a_stale_streaming_round_first() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let first = begin(&mut vault, Entry::Quick, "问", "2", 1_000, 180_000).expect("开始");
+        drop(vault);
+
+        // 重新打开模拟上次进程被杀：会话停在 Streaming，没有槽位。
+        let mut vault = scratch.reopen();
+        let again = continue_with(&mut vault, &first.id, "3", "再问", 9_000)
+            .expect("续上")
+            .expect("会话存在");
+
+        // 旧轮先按中断收尾再开新轮，最终只剩本轮这一个活着的 run。
+        assert_eq!(again.run.run_id, "3");
+        assert_eq!(again.run.phase, RunPhase::Streaming);
+        assert_eq!(again.messages.len(), 2);
     }
 }

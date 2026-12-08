@@ -9,7 +9,10 @@
 use crate::theme::{Mode, Theme, Token};
 use std::mem::size_of;
 use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
+use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW, WM_SETFONT};
@@ -249,6 +252,20 @@ impl Painter {
         }
     }
 
+    /// 让 DWM 负责无边框窗口的圆角与阴影。
+    ///
+    /// 页面里的 `border-radius` 只能把内容画圆，窗口本身还是方块：四周会露出
+    /// 底色，也没有投影。这里把边框内嵌 1px 玻璃，DWM 才会给窗口投阴影，
+    /// 再让窗口按 Win11 的圆角画。返回是否生效，失败时调用方还能自己裁区域。
+    pub fn floating(&self, window: HWND) -> bool {
+        float_window(window)
+    }
+
+    /// 只给窗口设圆角偏好。带边框的常规窗口用它，阴影由系统自己画。
+    pub fn rounded(&self, window: HWND) -> bool {
+        round_window(window)
+    }
+
     /// 释放画刷。窗口销毁时调用，顺序必须在所有绘制之后。
     pub fn release(&self) {
         unsafe {
@@ -365,5 +382,52 @@ mod tests {
     fn target_size_leaves_room_for_a_hit_area() {
         assert!(metric::MIN_TARGET >= 24, "可点击元素过小会难以命中");
         assert!(metric::SPACE_2 >= 8, "相邻可点击元素至少留 8 像素间隔");
+    }
+}
+
+/// 让 DWM 负责无边框窗口的圆角与阴影。
+///
+/// 页面里的 `border-radius` 只能把内容画圆，窗口本身还是方块：四周会露出
+/// 底色，也没有投影。这里把边框内嵌 1px 玻璃，DWM 才会给窗口投阴影，
+/// 再让窗口按 Win11 的圆角画。返回是否生效，失败时调用方还能自己裁区域。
+pub fn float_window(window: HWND) -> bool {
+    // 边缘留给 DWM，内容区仍由 WebView 绘制。
+    let margins = MARGINS {
+        cxLeftWidth: 1,
+        cxRightWidth: 1,
+        cyTopHeight: 1,
+        cyBottomHeight: 1,
+    };
+    unsafe {
+        DwmExtendFrameIntoClientArea(window, &margins);
+    }
+    round_window(window)
+}
+
+/// 只给窗口设圆角偏好。带边框的常规窗口用它，阴影由系统自己画。
+pub fn round_window(window: HWND) -> bool {
+    // 33 / 34 是 Win11 SDK 里 DWMWA_WINDOW_CORNER_PREFERENCE 与
+    // DWMWA_BORDER_COLOR 的值，windows-sys 还没给这两个名字。
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: i32 = 2;
+    // DWM 的「不画边框」哨兵。
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    let round: i32 = DWMWCP_ROUND;
+    let border: u32 = DWMWA_COLOR_NONE;
+    unsafe {
+        let corner = DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &round as *const i32 as *const core::ffi::c_void,
+            size_of::<i32>() as u32,
+        );
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_BORDER_COLOR,
+            &border as *const u32 as *const core::ffi::c_void,
+            size_of::<u32>() as u32,
+        );
+        corner == 0
     }
 }

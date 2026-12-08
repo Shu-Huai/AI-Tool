@@ -11,6 +11,7 @@
 
 #![allow(dead_code)]
 
+use crate::attachments::{self, Upload};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -20,9 +21,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 会话文件的结构版本。字段只增不改，读旧文件时用 `#[serde(default)]` 兜底。
 pub const SCHEMA: u32 = 1;
-
-/// 小窗自动恢复的时间窗：关闭未满 3 分钟才续上同一个会话。
-pub const RESTORE_WINDOW_MILLIS: u64 = 180_000;
 
 /// 入口类型，同时决定小窗恢复槽位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +61,19 @@ pub enum Role {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranslationDirection {
+    pub source: String,
+    pub target: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReplyKind {
+    Translation(TranslationDirection),
+    FollowUp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub text: String,
@@ -70,12 +81,16 @@ pub struct Message {
     /// 同一次生成的消息共享 `run_id`，便于按请求重放和去重。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_kind: Option<ReplyKind>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reference {
     pub title: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +107,12 @@ pub struct Attachment {
     /// 应用数据目录内的相对路径，避免把用户的绝对路径写进会话。
     pub path: String,
     pub state: AttachmentState,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub media_type: String,
+    #[serde(default)]
+    pub size: u64,
 }
 
 /// 生成阶段。成功、取消、失败、进程中断必须互相可区分。
@@ -112,6 +133,8 @@ pub struct Run {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub partial: String,
 }
 
 impl Default for Run {
@@ -120,6 +143,7 @@ impl Default for Run {
             phase: RunPhase::Idle,
             run_id: String::new(),
             reason: None,
+            partial: String::new(),
         }
     }
 }
@@ -374,6 +398,7 @@ impl Vault {
             text: text.to_owned(),
             at,
             run_id: Some(session.run.run_id.clone()).filter(|value| !value.is_empty()),
+            reply_kind: None,
         });
         self.save(&mut session, at)?;
         Ok(session)
@@ -384,13 +409,171 @@ impl Vault {
         let mut session = self
             .load(id)?
             .ok_or_else(|| Error::Io(io::Error::new(io::ErrorKind::NotFound, id.to_owned())))?;
+        if !session.run.partial.is_empty() {
+            session.messages.push(Message {
+                role: Role::Notice,
+                text: format!("上一轮未完成的回复\n{}", session.run.partial),
+                at,
+                run_id: Some(session.run.run_id.clone()),
+                reply_kind: None,
+            });
+        }
         session.run = Run {
             phase: RunPhase::Streaming,
             run_id: run_id.to_owned(),
             reason: None,
+            partial: String::new(),
         };
         self.save(&mut session, at)?;
         Ok(session)
+    }
+
+    pub fn checkpoint(&mut self, id: &str, run_id: &str, partial: &str) -> Result<()> {
+        let Some(mut session) = self.load(id)? else { return Ok(()); };
+        if session.run.is_running() && session.run.run_id == run_id && session.run.partial != partial {
+            session.run.partial = partial.to_owned();
+            let updated_at = session.updated_at;
+            self.save(&mut session, updated_at)?;
+        }
+        Ok(())
+    }
+
+    pub fn add_references(&mut self, id: &str, run_id: &str, references: &[Reference]) -> Result<()> {
+        let Some(mut session) = self.load(id)? else { return Ok(()); };
+        if session.run.is_running() && session.run.run_id == run_id {
+            session.references.retain(|source| source.run_id != run_id);
+            session.references.extend_from_slice(references);
+            let updated_at = session.updated_at;
+            self.save(&mut session, updated_at)?;
+        }
+        Ok(())
+    }
+
+    /// 将已校验的文件保存到当前用户消息。只有附件文件都写完，会话才引用它们。
+    pub fn attach_to_run(
+        &mut self,
+        id: &str,
+        run_id: &str,
+        uploads: &[Upload],
+        at: u64,
+    ) -> Result<Session> {
+        let mut session = self
+            .load(id)?
+            .ok_or_else(|| Error::Io(io::Error::new(io::ErrorKind::NotFound, id.to_owned())))?;
+        if uploads.is_empty() {
+            return Ok(session);
+        }
+        attachments::validate_batch(uploads).map_err(attachment_error)?;
+        let has_message = session.messages.last().is_some_and(|message| {
+            message.role == Role::User && message.run_id.as_deref() == Some(run_id)
+        });
+        if !session.run.is_running() || session.run.run_id != run_id || !has_message {
+            return Err(attachment_error("只能给当前正在发送的用户消息添加附件。"));
+        }
+        if session.attachments.iter().any(|attachment| attachment.run_id == run_id) {
+            return Err(attachment_error("这条消息已经登记了附件。"));
+        }
+
+        let relative = self.attachment_directory(id, run_id)?;
+        let directory = self.root.join(&relative);
+        fs::create_dir_all(&directory)?;
+        let directory = self.resolve_attachment_directory(&directory)?;
+        let mut created = Vec::with_capacity(uploads.len());
+        let result = (|| -> Result<()> {
+            for (index, upload) in uploads.iter().enumerate() {
+                let filename = format!("{index}.bin");
+                let path = directory.join(&filename);
+                let mut file = fs::File::create_new(&path)?;
+                created.push(path);
+                file.write_all(upload.bytes())?;
+                file.sync_all()?;
+                session.attachments.push(Attachment {
+                    name: upload.name().to_owned(),
+                    path: format!("{relative}/{filename}"),
+                    state: AttachmentState::Ready,
+                    run_id: run_id.to_owned(),
+                    media_type: upload.media_type().to_owned(),
+                    size: upload.bytes().len() as u64,
+                });
+            }
+            self.save(&mut session, at)
+        })();
+        if let Err(error) = result {
+            for path in created {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
+        }
+        Ok(session)
+    }
+
+    /// 从会话原始的用户轮次读取附件。旧会话中没有轮次标识的附件仍可反序列化。
+    pub fn load_run_attachments(&self, session: &Session, run_id: &str) -> Result<Vec<Upload>> {
+        let records: Vec<_> = session
+            .attachments
+            .iter()
+            .filter(|attachment| attachment.run_id == run_id && !run_id.is_empty())
+            .collect();
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        if records.len() > attachments::MAX_COUNT {
+            return Err(attachment_error("会话中的附件数量超出上限。"));
+        }
+        let relative = self.attachment_directory(&session.id, run_id)?;
+        let directory = self.root.join(&relative);
+        let mut total = 0;
+        let mut uploads = Vec::with_capacity(records.len());
+        for (index, record) in records.into_iter().enumerate() {
+            let filename = format!("{index}.bin");
+            if record.path != format!("{relative}/{filename}") || record.state != AttachmentState::Ready {
+                return Err(attachment_error("会话中的附件位置或状态不合法。"));
+            }
+            let directory = self.resolve_attachment_directory(&directory)?;
+            let expected = directory.join(filename);
+            let path = expected.canonicalize().map_err(|_| {
+                attachment_error(format!("本地附件 {} 已丢失或无法访问。", record.name))
+            })?;
+            if path != expected {
+                return Err(attachment_error("附件文件位于会话附件目录之外。"));
+            }
+            let bytes = attachments::read_limited(&path, &record.name).map_err(attachment_error)?;
+            total += bytes.len();
+            if total > attachments::MAX_TOTAL_BYTES || bytes.len() as u64 != record.size {
+                return Err(attachment_error(format!("附件 {} 的本地大小不符合记录。", record.name)));
+            }
+            let upload = Upload::from_bytes(&record.name, bytes).map_err(attachment_error)?;
+            if upload.media_type() != record.media_type {
+                return Err(attachment_error(format!("附件 {} 的本地类型不符合记录。", record.name)));
+            }
+            uploads.push(upload);
+        }
+        Ok(uploads)
+    }
+
+    fn attachment_directory(&self, id: &str, run_id: &str) -> Result<String> {
+        self.session_path(id)?;
+        if run_id.is_empty()
+            || run_id.len() > 80
+            || !run_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(attachment_error("附件的消息标识不合法。"));
+        }
+        Ok(format!("attachments/{id}/run-{run_id}"))
+    }
+
+    fn resolve_attachment_directory(&self, directory: &Path) -> Result<PathBuf> {
+        let relative = directory
+            .strip_prefix(&self.root)
+            .map_err(|_| attachment_error("附件目录位于本地数据目录之外。"))?;
+        let expected = self.root.canonicalize()?.join(relative);
+        let directory = directory.canonicalize()?;
+        if directory != expected {
+            return Err(attachment_error("附件目录位于本地数据目录之外。"));
+        }
+        Ok(directory)
     }
 
     /// 结束当前生成。只接受终态，避免把已结束的会话又标回生成中。
@@ -407,6 +590,9 @@ impl Vault {
             .ok_or_else(|| Error::Io(io::Error::new(io::ErrorKind::NotFound, id.to_owned())))?;
         session.run.phase = phase;
         session.run.reason = reason.map(str::to_owned);
+        if phase == RunPhase::Completed {
+            session.run.partial.clear();
+        }
         self.save(&mut session, at)?;
         Ok(session)
     }
@@ -431,11 +617,14 @@ impl Vault {
     }
 
     /// 判断某入口是否应续用上次会话；超出时间窗就返回 `None` 让调用方新建。
-    pub fn resume(&self, entry: Entry, at: u64) -> Result<Option<Session>> {
+    pub fn resume(&self, entry: Entry, at: u64, window_millis: u64) -> Result<Option<Session>> {
+        if window_millis == 0 {
+            return Ok(None);
+        }
         let Some(slot) = self.slot(entry)? else {
             return Ok(None);
         };
-        if at.saturating_sub(slot.closed_at) >= RESTORE_WINDOW_MILLIS {
+        if at.saturating_sub(slot.closed_at) >= window_millis {
             return Ok(None);
         }
         self.load(&slot.session_id)
@@ -453,6 +642,10 @@ impl Vault {
         let bytes = serde_json::to_vec_pretty(slots)?;
         write_atomic(&self.slots_path(), &bytes).map_err(Error::Io)
     }
+}
+
+fn attachment_error(message: impl Into<String>) -> Error {
+    Error::Io(io::Error::new(io::ErrorKind::InvalidData, message.into()))
 }
 
 /// 临时文件写完并同步后再原子替换目标，避免进程中途退出留下半个文件。
@@ -529,6 +722,45 @@ mod tests {
         assert_eq!(loaded.created_at, 1_000);
         assert_eq!(loaded.run.phase, RunPhase::Idle);
         assert!(loaded.messages.is_empty());
+    }
+
+    #[test]
+    fn attachments_survive_reload_and_belong_only_to_their_original_turn() {
+        let mut scratch = Scratch::new();
+        let session = scratch.vault.create(Entry::Quick, "附件", 1_000).unwrap();
+        scratch.vault.begin_run(&session.id, "run-1", 1_100).unwrap();
+        scratch.vault.append(&session.id, Role::User, "看看文件", 1_100).unwrap();
+        let uploads = crate::attachments::parse_uploads(&serde_json::json!([
+            {"name": "notes.txt", "data": "aGVsbG8="}
+        ])).unwrap();
+        scratch.vault.attach_to_run(&session.id, "run-1", &uploads, 1_100).unwrap();
+        scratch.vault.finish_run(&session.id, RunPhase::Cancelled, None, 1_200).unwrap();
+        scratch.vault.begin_run(&session.id, "run-2", 1_300).unwrap();
+        let reopened = scratch.reopen();
+        let stored = reopened.load(&session.id).unwrap().unwrap();
+        assert_eq!(stored.attachments[0].run_id, "run-1");
+        assert_eq!(stored.attachments[0].media_type, "text/plain");
+        assert_eq!(stored.attachments[0].size, 5);
+        assert_eq!(reopened.load_run_attachments(&stored, "run-1").unwrap()[0].bytes(), b"hello");
+        assert!(reopened.load_run_attachments(&stored, "run-2").unwrap().is_empty());
+        fs::remove_file(reopened.root().join(&stored.attachments[0].path)).unwrap();
+        let error = reopened.load_run_attachments(&stored, "run-1").unwrap_err();
+        assert!(error.to_string().contains("已丢失"));
+    }
+
+    #[test]
+    fn rejects_attachment_paths_outside_the_run_directory() {
+        let mut scratch = Scratch::new();
+        let mut session = scratch.vault.create(Entry::Quick, "文件", 1_000).unwrap();
+        session.attachments.push(Attachment {
+            name: "test.txt".to_owned(),
+            path: "../outside".to_owned(),
+            state: AttachmentState::Ready,
+            run_id: "run-1".to_owned(),
+            media_type: "text/plain".to_owned(),
+            size: 5,
+        });
+        assert!(scratch.vault.load_run_attachments(&session, "run-1").is_err());
     }
 
     #[test]
@@ -655,9 +887,12 @@ mod tests {
             .close_slot(Entry::Quick, &session.id, 10_000)
             .expect("关闭登记");
 
-        let just_inside = vault.resume(Entry::Quick, 10_000 + 179_000).expect("恢复");
-        let exactly_at_the_edge = vault.resume(Entry::Quick, 10_000 + 180_000).expect("恢复");
-        let other_entry = vault.resume(Entry::Translate, 10_100).expect("恢复");
+        let just_inside = vault.resume(Entry::Quick, 10_000 + 179_000, 180_000).expect("恢复");
+        let exactly_at_the_edge = vault.resume(Entry::Quick, 10_000 + 180_000, 180_000).expect("恢复");
+        assert!(vault.resume(Entry::Quick, 10_000, 0).unwrap().is_none());
+        assert!(vault.resume(Entry::Quick, 11_000, 1_000).unwrap().is_none());
+        assert!(vault.resume(Entry::Quick, 10_999, 1_000).unwrap().is_some());
+        let other_entry = vault.resume(Entry::Translate, 10_100, 180_000).expect("恢复");
 
         assert_eq!(just_inside.map(|session| session.id), Some(session.id));
         assert!(exactly_at_the_edge.is_none(), "满 180 秒应视为过期");

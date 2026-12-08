@@ -1,0 +1,882 @@
+//! 完整窗口：左边历史会话，右边当前对话。
+//!
+//! 窗口与 WebView 的接线在这里；页面的 HTML 由纯函数拼出来，
+//! 排序、分组、转义这些能在普通单测里钉住，不依赖真实窗口。
+//!
+//! 与两个小窗的差别：完整窗口是正常激活的普通窗口，关闭只隐藏；
+//! 从历史点开一个会话只建立订阅，不重新发起生成；继续输入续在同一个会话上。
+
+use super::{build_view, create_window, place_process_window, App, CLASS};
+use crate::design::{self, ChatPage};
+use crate::selection;
+use crate::vault::{self, Entry, Role, RunPhase, Session, SessionSummary};
+use std::cell::{Cell, RefCell};
+use std::ptr::null_mut;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// 完整窗口的初始逻辑尺寸：原型里窗口宽 1120，左栏 242。
+const SIZE: (i32, i32) = (1120, 760);
+
+/// 完整窗口本体：一个窗口 + 一层 WebView。没有原生 `EDIT` 兜底——
+/// 这里的画面（历史列表 + 分栏）没有纯文本等价物，起不来就直接报错。
+pub struct Full {
+    window: Cell<HWND>,
+    view: RefCell<Option<wry::WebView>>,
+    /// 右侧当前打开的是哪个会话。
+    current: RefCell<Option<String>>,
+    /// 当前会话的完整内容：流式增量到达时整段重画，不必每个节拍读一次盘。
+    session: RefCell<Option<Session>>,
+}
+
+impl Full {
+    pub fn new() -> Self {
+        Self {
+            window: Cell::new(null_mut()),
+            view: RefCell::new(None),
+            current: RefCell::new(None),
+            session: RefCell::new(None),
+        }
+    }
+
+    pub fn window(&self) -> HWND {
+        self.window.get()
+    }
+
+    fn run_script(&self, script: &str) {
+        if let Some(view) = self.view.borrow().as_ref() {
+            let _ = view.evaluate_script(script);
+        }
+    }
+}
+
+/// 打开完整窗口：已有就前置并刷新，没有就创建。创建失败返回 `false`。
+pub fn open(app: &App) -> bool {
+    open_at(app, None)
+}
+
+pub fn open_at(app: &App, session_id: Option<&str>) -> bool {
+    let full = &app.full;
+    unsafe {
+        if full.window.get().is_null() && !create(app) {
+            return false;
+        }
+    }
+    let previous = full.current.borrow().clone();
+    let current = session_id.map(str::to_owned).or_else(|| previous.clone());
+    match current {
+        Some(id) => draw_session(app, &id, previous.as_deref() != Some(id.as_str())),
+        None => {
+            show(app, "新建会话", &design::welcome());
+            render_history(app);
+        }
+    }
+    refresh_model(app);
+    unsafe {
+        let window = full.window.get();
+        ShowWindow(window, if IsIconic(window) != 0 { SW_RESTORE } else { SW_SHOW });
+        let _ = SetForegroundWindow(window);
+    }
+    true
+}
+
+/// 打开设置页（由左侧「设置」或托盘菜单触发）。
+pub fn open_settings(app: &App) {
+    // 从网页点击进来时还在 WebView2 的回调里，建窗口要挪回消息循环。
+    unsafe { app.defer_settings() };
+}
+
+/// 把左侧历史列表按最近更新重画一遍。
+pub fn render_history(app: &App) {
+    let current = app.full.current.borrow().clone();
+    let html = history_html(&sessions(app), current.as_deref(), vault::now_millis());
+    app.full.run_script(&history_script(&html));
+}
+
+/// 打开一个历史会话：渲染全部消息；还在生成就只订阅，不重新发起。
+pub fn render_session(app: &App, id: &str) {
+    draw_session(app, id, true);
+}
+
+pub fn settle(app: &App, id: &str) {
+    if app.full.current.borrow().as_deref() == Some(id) {
+        draw_session(app, id, false);
+    } else {
+        render_history(app);
+    }
+}
+
+fn draw_session(app: &App, id: &str, navigate: bool) {
+    let loaded = app.vault.borrow().as_ref().and_then(|store| store.load(id).ok().flatten());
+    app.audience.borrow_mut().release("full");
+    let Some(mut session) = loaded else {
+        app.full.current.replace(None);
+        app.full.session.replace(None);
+        set_running(app, false);
+        show(app, "会话不见了", r#"<p class="notice">本地已找不到该会话。</p>"#);
+        render_history(app);
+        return;
+    };
+    let mut current_transcript = None;
+    if session.run.is_running() {
+        let binding = app.binding.borrow();
+        if binding.as_ref().is_some_and(|binding| binding.id == id) {
+            if let Some(live) = app.live.borrow().as_ref() {
+                if session.run.run_id == live.id.to_string() {
+                    app.audience.borrow_mut().watch("full", live.id);
+                    current_transcript = Some(transcript_for_live(&session, &live_reply(live), live));
+                }
+            }
+        }
+        if current_transcript.is_none() {
+            session.run.phase = RunPhase::Failed;
+            session.run.reason = Some(crate::session::INTERRUPTED.to_owned());
+        }
+    }
+    let title = session_title(&session);
+    let running = current_transcript.is_some();
+    let html = current_transcript.unwrap_or_else(|| transcript_html(&session, None));
+    app.full.current.replace(Some(session.id.clone()));
+    app.full.session.replace(Some(session));
+    if navigate {
+        show(app, &title, &html);
+    } else {
+        app.full.run_script(&transcript_script(&html));
+    }
+    set_running(app, running);
+    render_history(app);
+}
+
+pub fn refresh_model(app: &App) {
+    let model = serde_json::Value::String(app.model_name());
+    app.full.run_script(&format!("window.setModel({model});"));
+}
+
+pub fn run_view_script(app: &App, script: &str) {
+    app.full.run_script(script);
+}
+
+pub fn set_running(app: &App, running: bool) {
+    app.full.run_script(&format!("window.setRunning({running});"));
+}
+
+pub fn update_references(app: &App, run: u64, references: &[vault::Reference]) {
+    let run_id = run.to_string();
+    let mut current = app.full.session.borrow_mut();
+    if let Some(session) = current.as_mut().filter(|session| session.run.run_id == run_id) {
+        session.references.retain(|source| source.run_id != run_id);
+        session.references.extend_from_slice(references);
+    }
+}
+
+/// 清空右栏，回到「新建会话」。
+pub fn new_session(app: &App) {
+    app.full.current.replace(None);
+    app.full.session.replace(None);
+    app.audience.borrow_mut().release("full");
+    set_running(app, false);
+    show(app, "新建会话", &design::welcome());
+    render_history(app);
+    app.full.run_script("document.getElementById('draft').focus();");
+}
+
+/// 流式增量到了：把当前会话连同这段还在长的正文一起重画。
+pub fn deliver(app: &App, run: u64, reply_html: &str) {
+    let full = &app.full;
+    let Some(session) = full.session.borrow().clone() else {
+        return;
+    };
+    if session.run.run_id != run.to_string() {
+        return;
+    }
+    let live = app.live.borrow();
+    let html = live.as_ref().filter(|live| live.id == run).map_or_else(
+        || transcript_html(&session, Some(reply_html)),
+        |live| transcript_for_live(&session, reply_html, live),
+    );
+    full.run_script(&transcript_script(&html));
+}
+
+/// 页面发来的消息：打开会话、发消息、新建、设置等。
+pub fn handle(app: &App, message: &serde_json::Value) {
+    match message["kind"].as_str() {
+        Some("open") => {
+            if let Some(id) = message["id"].as_str() {
+                render_session(app, id);
+            }
+        }
+        Some("send") => {
+            if let Some(text) = message["text"].as_str() {
+                let text = text.trim();
+                if !text.is_empty() {
+                    let ask = if message["search"] == true { crate::chat::Ask::ChatSearch } else { crate::chat::Ask::Chat };
+                    let accepted = app.message_uploads("full", message)
+                        .is_some_and(|uploads| send(app, text, ask, uploads));
+                    let literal = serde_json::Value::String(text.to_owned());
+                    app.full.run_script(&format!("window.finishSend({accepted},{literal});"));
+                }
+            }
+        }
+        Some("new") => new_session(app),
+        Some("pick-attachments") => app.pick_attachments("full", message),
+        Some("stop") => unsafe { app.cancel_from("full"); },
+        Some("settings") => open_settings(app),
+        Some("diagnostic") => {
+            if let Some(text) = message["text"].as_str() {
+                selection::diagnostic(&format!("完整窗口：{text}"));
+            }
+        }
+        other => selection::diagnostic(&format!(
+            "完整窗口发来一条看不懂的消息，已忽略（{other:?}）"
+        )),
+    }
+}
+
+/// 在当前打开的会话上接着问：续同一个会话，不走入口槽位。
+pub fn send(app: &App, text: &str, ask: crate::chat::Ask, uploads: Vec<crate::attachments::Upload>) -> bool {
+    let Some(id) = app.full.current.borrow().clone() else {
+        return unsafe { app.ask(ask, Entry::Quick, "full", text, uploads) };
+    };
+    let entry = app
+        .full
+        .session
+        .borrow()
+        .as_ref()
+        .map(|session| session.entry)
+        .unwrap_or(Entry::Quick);
+    unsafe { app.ask_in(&id, entry, text, ask, uploads) }
+}
+
+/// 在右侧正文末尾补一句提示（没配置、会话不存在之类），不留白屏。
+pub fn notice(app: &App, text: &str) {
+    let literal = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned());
+    app.full.run_script(&format!("window.setNotice({literal});"));
+}
+
+/// 窗口尺寸变了或换屏了，把渲染层贴回客户区。
+pub fn layout(app: &App) {
+    let full = &app.full;
+    unsafe {
+        let window = full.window.get();
+        if window.is_null() {
+            return;
+        }
+        let slot = full.view.borrow();
+        let Some(view) = slot.as_ref() else {
+            return;
+        };
+        let mut client = RECT::default();
+        GetClientRect(window, &mut client);
+        let _ = view.set_bounds(wry::Rect {
+            position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(0, 0)),
+            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(
+                client.right.max(1) as u32,
+                client.bottom.max(1) as u32,
+            )),
+        });
+    }
+}
+
+/// 建窗口并挂上渲染层。渲染层起不来时给出可诊断的提示，不留白屏。
+unsafe fn create(app: &App) -> bool {
+    let window = match create_window(
+        0,
+        CLASS,
+        "AI Tool",
+        WS_OVERLAPPEDWINDOW,
+        [CW_USEDEFAULT, CW_USEDEFAULT, 1, 1],
+        null_mut(),
+    ) {
+        Ok(window) => window,
+        Err(error) => {
+            selection::diagnostic(&format!("完整窗口建不出来：{error}"));
+            return false;
+        }
+    };
+    // 窗口建出来才知道它在哪块屏；先按逻辑尺寸放大再居中。
+    place_process_window(window, SIZE);
+    // 标题栏也按界面的浅色处理，否则深色标题挂在浅色页面上很跳。
+    app.painter.apply_title_bar(window);
+    let mut client = RECT::default();
+    GetClientRect(window, &mut client);
+    let history = history_html(&sessions(app), None, vault::now_millis());
+    let model = app.model_name();
+    let hint = app.compose_hint();
+    let html = page(&ChatPage {
+        model: &model,
+        history: &history,
+        title: "新建会话",
+        conversation: &design::welcome(),
+        hint: &hint,
+    });
+    match build_view(window, &html, client.right, client.bottom, "full") {
+        Some(view) => {
+            *app.full.view.borrow_mut() = Some(view);
+            app.full.window.set(window);
+            true
+        }
+        None => {
+            selection::diagnostic("完整窗口的 WebView 起不来");
+            let text = super::wide(
+                "完整窗口的渲染层起不来：这台机器可能缺少 Microsoft Edge WebView2 运行时。\n\
+                 装上 WebView2 Runtime 后再打开完整窗口。",
+            );
+            MessageBoxW(
+                null_mut(),
+                text.as_ptr(),
+                super::wide("完整窗口无法显示").as_ptr(),
+                MB_ICONERROR | MB_OK,
+            );
+            DestroyWindow(window);
+            false
+        }
+    }
+}
+
+fn sessions(app: &App) -> Vec<SessionSummary> {
+    app.vault
+        .borrow()
+        .as_ref()
+        .and_then(|store| store.list().ok())
+        .map(|listing| listing.sessions)
+        .unwrap_or_default()
+}
+
+fn entry_icon(entry: Entry) -> &'static str {
+    match entry {
+        Entry::Translate => "language",
+        Entry::Search => "find",
+        Entry::Explain => "book",
+        Entry::Quick => "chat",
+    }
+}
+
+/// 本地日历日（1970 起的天数），用来把历史分成「今天」和「更早」。
+///
+/// 直接按毫秒除以一天是 UTC 的日界，在东八区会把凌晨的会话算到前一天。
+fn local_day(millis: u64) -> i64 {
+    // Unix 毫秒 → FILETIME（1601 起的 100 纳秒）。
+    let ticks = millis.saturating_add(11_644_473_600_000).saturating_mul(10_000);
+    let utc = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut system = SYSTEMTIME::default();
+    let mut date = SYSTEMTIME::default();
+    unsafe {
+        // SystemTimeToTzSpecificLocalTime 传空时区就按本机当前时区算。
+        if FileTimeToSystemTime(&utc, &mut system) == 0
+            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &system, &mut date) == 0
+        {
+            // 转不出来就退回 UTC 日界，分组的精度不如上面，但不至于整栏空掉。
+            return (millis / 86_400_000) as i64;
+        }
+    }
+    let (year, month, day) = (
+        i64::from(date.wYear),
+        i64::from(date.wMonth),
+        i64::from(date.wDay),
+    );
+    // 公历日 → 1970 起的连续天数（Howard Hinnant 的 days_from_civil）。
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn session_title(session: &Session) -> String {
+    if session.title.trim().is_empty() {
+        "未命名会话".to_owned()
+    } else {
+        session.title.trim().to_owned()
+    }
+}
+
+/// 左侧历史列表：最近更新在前，分成「今天 / 更早」两组。
+pub fn history_html(sessions: &[SessionSummary], current: Option<&str>, now: u64) -> String {
+    if sessions.is_empty() {
+        return "<p class=\"side-empty\">还没有会话。发一次翻译、搜索、解释或聊天，就会出现在这里。</p>"
+            .to_owned();
+    }
+    let mut ordered: Vec<&SessionSummary> = sessions.iter().collect();
+    ordered.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    let today = local_day(now);
+    let mut recent = String::new();
+    let mut earlier = String::new();
+    for session in ordered {
+        let title = if session.title.trim().is_empty() {
+            "未命名"
+        } else {
+            session.title.trim()
+        };
+        let row = format!(
+            "<button class=\"side-row\" type=\"button\" data-history=\"{id}\" aria-current=\"{active}\" title=\"{title}\">{icon}<span>{title}</span></button>",
+            id = crate::render::escape(&session.id),
+            active = if current == Some(session.id.as_str()) { "true" } else { "false" },
+            icon = design::icon(entry_icon(session.entry)),
+            title = crate::render::escape(title),
+        );
+        if local_day(session.updated_at) == today {
+            recent.push_str(&row);
+        } else {
+            earlier.push_str(&row);
+        }
+    }
+    let mut out = String::new();
+    if !recent.is_empty() {
+        out.push_str("<div class=\"history-section\"><p class=\"history-group\">今天</p>");
+        out.push_str(&recent);
+        out.push_str("</div>");
+    }
+    if !earlier.is_empty() {
+        out.push_str("<div class=\"history-section\"><p class=\"history-group\">更早</p>");
+        out.push_str(&earlier);
+        out.push_str("</div>");
+    }
+    out
+}
+
+/// 把保存的消息按会话顺序渲染。
+pub fn messages_html(session: &Session, messages: &[vault::Message]) -> String {
+    let mut out = String::new();
+    for message in messages {
+        out.push_str(&match message.role {
+            Role::User => user_with_attachments(&message.text, session.attachments.iter().filter(|attachment| {
+                message.run_id.as_deref() == Some(attachment.run_id.as_str())
+            })),
+            Role::Assistant => {
+                let sources: Vec<_> = session.references.iter().filter(|source| {
+                    message.run_id.as_deref() == Some(source.run_id.as_str())
+                }).collect();
+                reply(&message.text, &sources, message.run_id.as_deref().unwrap_or_default(), None, None)
+            }
+            Role::Tool | Role::Notice => format!(
+                "<p class=\"notice\">{}</p>",
+                crate::render::escape(&message.text)
+            ),
+        });
+    }
+    out
+}
+
+pub fn session_messages(session: &Session, messages: &[vault::Message]) -> String {
+    if session.entry == Entry::Translate {
+        translation_messages_html(session, messages)
+    } else {
+        messages_html(session, messages)
+    }
+}
+
+/// 翻译轮次按原文和对应回复排版。旧记录缺少方向时只显示原文标记。
+fn translation_messages_html(session: &Session, mut messages: &[vault::Message]) -> String {
+    let mut out = String::new();
+    while let Some((message, rest)) = messages.split_first() {
+        if let Some(answer) = rest.first().filter(|answer| {
+            message.role == Role::User && answer.role == Role::Assistant
+                && message.run_id == answer.run_id
+                && answer.reply_kind != Some(vault::ReplyKind::FollowUp)
+                && !message.run_id.as_deref().is_some_and(|run| {
+                    session.attachments.iter().any(|attachment| attachment.run_id == run)
+                        || session.references.iter().any(|source| source.run_id == run)
+                })
+        }) {
+            let direction = match &answer.reply_kind {
+                Some(vault::ReplyKind::Translation(direction)) => Some(direction),
+                _ => None,
+            };
+            let answer_html = messages_html(session, std::slice::from_ref(answer));
+            let legacy_round = message.at.to_string();
+            let round = message.run_id.as_deref().unwrap_or(&legacy_round);
+            out.push_str(&translation_turn(&message.text, direction, &answer_html, round));
+            messages = &rest[1..];
+        } else {
+            out.push_str(&messages_html(session, std::slice::from_ref(message)));
+            messages = rest;
+        }
+    }
+    out
+}
+
+pub fn translation_turn(original: &str, direction: Option<&vault::TranslationDirection>, reply: &str, round: &str) -> String {
+    use crate::render::escape;
+    let label = direction.map_or_else(|| "原文".to_owned(), |direction| {
+        format!("{} <span class=\"sr-only\">译为</span>{} {}", escape(design::language_label(&direction.source)),
+            design::icon("arrow"), escape(design::language_label(&direction.target)))
+    });
+    let original_text = format!("<p class=\"translation-original\">{}</p>", escape(original));
+    let original_html = if original.chars().nth(96).is_some() || original.lines().nth(3).is_some() {
+        let preview: String = original.chars().take(120).collect();
+        format!("<details class=\"translation-source\" data-source-run=\"translation-{}\">\
+                 <summary><span class=\"translation-preview translation-original\" aria-hidden=\"true\">{}</span>\
+                 <span class=\"translation-expand\">展开原文</span><span class=\"translation-collapse\">收起原文</span>\
+                 </summary>{original_text}</details>", escape(round), escape(&preview))
+    } else {
+        original_text
+    };
+    format!("<article class=\"translation-turn\"><p class=\"translation-direction\">{label}</p>\
+             {original_html}{reply}</article>")
+}
+
+/// 右侧对话的流式内容、来源和终态接在消息列表后面。
+pub fn transcript_html(session: &Session, current_reply: Option<&str>) -> String {
+    let mut out = session_messages(session, &session.messages);
+    if let Some(reply_html) = current_reply {
+        out.push_str(reply_html);
+        return out;
+    }
+    let note = match session.run.phase {
+        RunPhase::Failed => Some(format!("这一轮失败：{}", session.run.reason.as_deref().unwrap_or("未记录原因"))),
+        RunPhase::Cancelled => Some("这一轮已停止。".to_owned()),
+        RunPhase::Completed => session.run.reason.clone(),
+        _ => None,
+    };
+    if session.run.phase == RunPhase::Completed {
+        if let Some(note) = note {
+            out.push_str(&format!("<p class=\"reply-note\">{}</p>", crate::render::escape(&note)));
+        }
+    } else {
+        let sources: Vec<_> = session.references.iter()
+            .filter(|source| source.run_id == session.run.run_id).collect();
+        if !session.run.partial.is_empty() || note.is_some() || !sources.is_empty() {
+            out.push_str(&reply(&session.run.partial, &sources, &session.run.run_id, None, note.as_deref()));
+        }
+    }
+    out
+}
+
+fn transcript_for_live(session: &Session, reply_html: &str, live: &crate::live::Live) -> String {
+    if let Some((direction, round)) = &live.translation {
+        if let Some((question, next)) = crate::session::translation_turn(session, round) {
+            let mut html = session_messages(session, &session.messages[..question]);
+            html.push_str(&translation_turn(&session.messages[question].text, Some(direction), reply_html, round));
+            html.push_str(&session_messages(session, &session.messages[next..]));
+            return html;
+        }
+    }
+    transcript_html(session, Some(reply_html))
+}
+
+pub fn user_message(text: &str) -> String {
+    user_with_attachments(text, std::iter::empty())
+}
+
+fn user_with_attachments<'a>(
+    text: &str,
+    files: impl Iterator<Item = &'a vault::Attachment>,
+) -> String {
+    let files: String = files.map(|file| {
+        let status = match file.state {
+            vault::AttachmentState::Pending => " · 等待中",
+            vault::AttachmentState::Ready => "",
+            vault::AttachmentState::Failed => " · 读取失败",
+        };
+        format!(
+            "<span class=\"attachment-chip\">{}<span>{}</span></span>",
+            design::icon("clip"),
+            crate::render::escape(&format!("{}{status}", file.name)),
+        )
+    }).collect();
+    let files = if files.is_empty() { files } else { format!("<div class=\"attachment-list\">{files}</div>") };
+    format!(
+        "<div class=\"user-row\"><div class=\"user-bubble\">{}{files}</div></div>",
+        crate::render::escape(text)
+    )
+}
+
+pub fn live_reply(live: &crate::live::Live) -> String {
+    let sources: Vec<_> = live.references().iter().collect();
+    reply(live.partial(), &sources, &live.id.to_string(), Some(live.progress()), None)
+}
+
+pub fn reply(text: &str, sources: &[&vault::Reference], run: &str, progress: Option<&str>, note: Option<&str>) -> String {
+    use crate::render::{cited_markdown, escape, markdown, references};
+    let has_body = !text.trim().is_empty();
+    let answer = if has_body && !sources.is_empty() {
+        cited_markdown(text, sources)
+    } else if has_body {
+        markdown(text)
+    } else if let Some(progress) = progress {
+        format!("<p class=\"reply-progress\" role=\"status\">{}<span class=\"stream\" aria-hidden=\"true\"></span></p>", escape(progress))
+    } else {
+        String::new()
+    };
+    let note = note.map_or_else(String::new, |note| format!("<p class=\"reply-note\">{}</p>", escape(note)));
+    let sources = references(sources, run);
+    let sourced = !sources.is_empty();
+    let copy = if has_body && progress.is_none() {
+        let (style, label) = if sourced {
+            ("btn subtle copy-reply", "<span class=\"copy-reply-label\" aria-live=\"polite\">复制</span>")
+        } else {
+            ("icon-btn", "")
+        };
+        format!("<button class=\"{style}\" type=\"button\" title=\"复制回复\" \
+                 aria-label=\"复制回复\" data-action=\"copy\">{}{label}</button>", design::icon("copy"))
+    } else {
+        String::new()
+    };
+    let toolbar = if sourced || !copy.is_empty() {
+        format!("<div class=\"response-toolbar{}\">{sources}{copy}</div>",
+            if sourced { " response-toolbar-sources" } else { "" })
+    } else {
+        String::new()
+    };
+    let style = if sourced { " sourced-reply" } else { "" };
+    let lookup = if sourced {
+        format!("<div class=\"lookup-label\">{}<span>联网检索</span></div>", design::icon("globe"))
+    } else {
+        String::new()
+    };
+    format!(
+        "<div class=\"assistant-row\"><span class=\"mark\"></span>\
+         <div class=\"response{style}\">{lookup}<div class=\"answer-text\">{answer}</div>{note}{toolbar}</div></div>"
+    )
+}
+
+/// 完整窗口的整页。
+pub fn page(view: &ChatPage<'_>) -> String {
+    design::chat_page(view)
+}
+
+fn history_script(html: &str) -> String {
+    let literal = serde_json::to_string(html).unwrap_or_else(|_| "\"\"".to_owned());
+    format!("window.setHistory({literal});")
+}
+
+fn transcript_script(html: &str) -> String {
+    let literal = serde_json::to_string(html).unwrap_or_else(|_| "\"\"".to_owned());
+    format!("window.setTranscript({literal});")
+}
+
+/// 同时换标题和正文，并把滚动条放到底。
+fn show(app: &App, title: &str, html: &str) {
+    let title = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".to_owned());
+    let html = serde_json::to_string(html).unwrap_or_else(|_| "\"\"".to_owned());
+    let id = serde_json::to_string(&*app.full.current.borrow()).unwrap_or_else(|_| "null".to_owned());
+    let kind = app.full.session.borrow().as_ref().map_or("", |session| match session.entry {
+        Entry::Translate => "翻译",
+        Entry::Search => "搜索",
+        Entry::Explain => "解释",
+        Entry::Quick => "",
+    });
+    let kind = serde_json::Value::String(kind.to_owned());
+    app.full
+        .run_script(&format!("window.setConversation({title},{html},{id},{kind});"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::{Message, Run};
+
+    fn summary(id: &str, title: &str, updated_at: u64) -> SessionSummary {
+        SessionSummary {
+            id: id.to_owned(),
+            entry: Entry::Translate,
+            title: title.to_owned(),
+            updated_at,
+            revision: 1,
+            messages: 1,
+            phase: RunPhase::Completed,
+        }
+    }
+
+    #[test]
+    fn history_puts_the_most_recently_updated_first() {
+        let listing = [
+            summary("0000000001-00", "旧", 1_000),
+            summary("0000000002-00", "新", 9_000),
+            summary("0000000003-00", "中", 5_000),
+        ];
+
+        let html = history_html(&listing, None, 9_000);
+
+        let newest = html.find("新").expect("新会话");
+        let middle = html.find("中").expect("中间会话");
+        let oldest = html.find("旧").expect("旧会话");
+        assert!(newest < middle && middle < oldest, "{html}");
+    }
+
+    #[test]
+    fn history_escapes_titles_and_marks_the_open_session() {
+        let listing = [summary("0000000001-00", "<img src=x onerror=1>", 1_000)];
+
+        let html = history_html(&listing, Some("0000000001-00"), 60_000);
+
+        assert!(!html.contains("<img"), "{html}");
+        assert!(html.contains("&lt;img"), "{html}");
+        assert!(html.contains("aria-current=\"true\""), "{html}");
+        assert!(html.contains("今天"), "{html}");
+    }
+
+    #[test]
+    fn history_groups_older_sessions_under_a_second_heading() {
+        // 2026-01-01 与 2026-01-03（UTC），中间隔了两天，必然分属两组。
+        let listing = [
+            summary("a", "很早", 1_767_225_600_000),
+            summary("b", "刚刚", 1_767_398_400_000),
+        ];
+        let html = history_html(&listing, None, 1_767_398_400_000);
+        let today = html.find("今天").expect("今天分组");
+        let earlier = html.find("更早").expect("更早分组");
+        assert!(today < earlier, "{html}");
+    }
+
+    #[test]
+    fn history_says_so_when_there_is_nothing_yet() {
+        let html = history_html(&[], None, 1_000);
+        assert!(html.contains("还没有会话"), "{html}");
+    }
+
+    fn sample_session(entry: Entry, phase: RunPhase) -> Session {
+        Session {
+            schema: vault::SCHEMA,
+            id: "0000000001-00".to_owned(),
+            entry,
+            title: "问个问题".to_owned(),
+            revision: 2,
+            created_at: 1_000,
+            updated_at: 2_000,
+            run: Run {
+                phase,
+                run_id: "7".to_owned(),
+                reason: None,
+                partial: String::new(),
+            },
+            messages: vec![
+                Message {
+                    role: Role::User,
+                    text: "`代码` 怎么读".to_owned(),
+                    at: 1_500,
+                    run_id: Some("7".to_owned()),
+                    reply_kind: None,
+                },
+                Message {
+                    role: Role::Assistant,
+                    text: "**这样**读".to_owned(),
+                    at: 1_600,
+                    run_id: Some("7".to_owned()),
+                    reply_kind: None,
+                },
+            ],
+            references: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn transcript_renders_both_sides_and_the_running_round() {
+        let session = sample_session(Entry::Quick, RunPhase::Streaming);
+
+        let current = reply("还在长", &[], "8", Some("正在思考…"), None);
+        let html = transcript_html(&session, Some(&current));
+
+        // 用户原话按纯文本转义，助手正文才走 Markdown。
+        assert!(html.contains("`代码` 怎么读"), "{html}");
+        assert!(html.contains("<strong>这样</strong>"), "{html}");
+        assert!(html.contains("user-bubble"), "{html}");
+        assert!(html.contains("assistant-row"), "{html}");
+        assert!(html.contains("还在长"), "流式正文要出现在最后");
+        assert!(html.contains("data-action=\"copy\""), "助手消息要能复制");
+    }
+
+    #[test]
+    fn full_transcript_keeps_translation_in_its_own_card() {
+        let mut session = sample_session(Entry::Translate, RunPhase::Completed);
+        session.messages[1].reply_kind = Some(vault::ReplyKind::Translation(vault::TranslationDirection {
+            source: "中文".into(),
+            target: "English".into(),
+        }));
+        let html = transcript_html(&session, None);
+        assert!(html.contains("class=\"translation-turn\""));
+        assert!(html.contains(&format!(r#"中文 <span class="sr-only">译为</span>{} 英语"#, design::icon("arrow"))));
+        assert!(!html.contains("class=\"user-bubble\""));
+    }
+
+    #[test]
+    fn live_retranslation_uses_the_original_turn_when_opened_in_full_window() {
+        let session = sample_session(Entry::Translate, RunPhase::Streaming);
+        let (_, receiver) = std::sync::mpsc::channel();
+        let mut live = crate::live::Live::start(8, crate::chat::Ask::Translate, receiver, Default::default());
+        live.translation = Some((vault::TranslationDirection { source: "中文".into(), target: "Deutsch".into() }, "7".into()));
+        let html = transcript_for_live(&session, &reply("Neue Übersetzung", &[], "8", Some("正在翻译…"), None), &live);
+        assert_eq!(html.matches("class=\"translation-turn\"").count(), 1);
+        assert!(html.contains(&format!(r#"中文 <span class="sr-only">译为</span>{} 德语"#, design::icon("arrow"))));
+        assert!(html.contains("Neue Übersetzung"));
+        assert!(!html.contains("<strong>这样</strong>"));
+    }
+
+    #[test]
+    fn failed_search_renders_the_saved_partial_reply_and_its_sources() {
+        let mut session = sample_session(Entry::Search, RunPhase::Failed);
+        session.messages.truncate(1);
+        session.run.partial = "已收到一部分".to_owned();
+        session.run.reason = Some("连接中断".to_owned());
+        session.references.push(vault::Reference {
+            title: "示例来源".to_owned(),
+            url: "https://example.com".to_owned(),
+            run_id: session.run.run_id.clone(),
+        });
+        let html = transcript_html(&session, None);
+        assert!(html.contains("已收到一部分") && html.contains("连接中断"));
+        assert!(html.contains(r#"href="https://example.com""#) && html.contains("示例来源"));
+        assert!(html.contains(r#"<details class="references""#));
+        assert!(html.contains("1 个来源") && html.contains("example.com"));
+        assert!(html.contains("联网检索"));
+        assert!(html.contains(r#"</div><p class="reply-note">这一轮失败：连接中断</p>"#));
+    }
+
+    #[test]
+    fn progress_with_sources_has_no_copy_button_before_an_answer() {
+        let source = vault::Reference {
+            title: "示例来源".to_owned(), url: "https://example.com".to_owned(), run_id: "8".to_owned(),
+        };
+        let html = reply("", &[&source], "8", Some("正在根据来源整理答案…"), None);
+        assert!(html.contains(r#"role="status">正在根据来源整理答案…"#));
+        assert!(html.contains("1 个来源") && !html.contains("data-action=\"copy\""));
+    }
+
+    #[test]
+    fn long_translation_original_uses_a_collapsed_disclosure() {
+        let original = "一段很长的原文。".repeat(30);
+        let html = translation_turn(&original, None, "<p>译文</p>", "1");
+        assert!(html.contains("<details class=\"translation-source\""));
+        assert!(html.contains("data-source-run=\"translation-1\""));
+        assert!(html.contains("展开原文"));
+        assert!(html.contains(&original));
+        assert!(!html.contains(" open"));
+    }
+
+    #[test]
+    fn transcript_shows_the_reason_a_round_failed() {
+        let mut session = sample_session(Entry::Explain, RunPhase::Failed);
+        session.run.reason = Some("端点连不上".to_owned());
+        let html = transcript_html(&session, None);
+        assert!(html.contains("这一轮失败：端点连不上"), "{html}");
+    }
+
+    #[test]
+    fn page_has_the_hooks_the_scripts_touch() {
+        let html = page(&ChatPage {
+            model: "m",
+            history: "<p>今天</p>",
+            title: "t",
+            conversation: "<p>b</p>",
+            hint: "",
+        });
+
+        assert!(html.contains("id=\"history\""), "{html}");
+        assert!(html.contains("id=\"content\""), "{html}");
+        assert!(html.contains("id=\"composer\""), "{html}");
+        assert!(html.contains("window.setHistory"), "{html}");
+        assert!(html.contains("kind:'open'"), "{html}");
+    }
+
+    #[test]
+    fn local_day_is_stable_for_the_same_moment() {
+        let moment = 1_767_398_400_000u64;
+        assert_eq!(local_day(moment), local_day(moment));
+    }
+}
