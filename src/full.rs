@@ -26,8 +26,10 @@ pub struct Full {
     view: RefCell<Option<wry::WebView>>,
     /// 右侧当前打开的是哪个会话。
     current: RefCell<Option<String>>,
-    /// 当前会话的完整内容：流式增量到达时整段重画，不必每个节拍读一次盘。
+    /// 当前会话已经读进内存的内容：流式增量到达时整段重画，不必每个节拍读一次盘。
     session: RefCell<Option<Session>>,
+    /// 正文窗口还能往前读到哪里；`None` 表示已经到头。
+    before: RefCell<Option<String>>,
 }
 
 impl Full {
@@ -37,6 +39,7 @@ impl Full {
             view: RefCell::new(None),
             current: RefCell::new(None),
             session: RefCell::new(None),
+            before: RefCell::new(None),
         }
     }
 
@@ -90,8 +93,9 @@ pub fn open_settings(app: &App) {
 /// 把左侧历史列表按最近更新重画一遍。
 pub fn render_history(app: &App) {
     let current = app.full.current.borrow().clone();
-    let html = history_html(&sessions(app), current.as_deref(), vault::now_millis());
-    app.full.run_script(&history_script(&html));
+    let page = sessions_page(app, 0, HISTORY_BATCH);
+    let html = history_html(&page.sessions, current.as_deref(), vault::now_millis());
+    app.full.run_script(&history_script(&html, page.has_more));
 }
 
 /// 打开一个历史会话：渲染全部消息；还在生成就只订阅，不重新发起。
@@ -108,11 +112,36 @@ pub fn settle(app: &App, id: &str) {
 }
 
 fn draw_session(app: &App, id: &str, navigate: bool) {
-    let loaded = app.vault.borrow().as_ref().and_then(|store| store.load(id).ok().flatten());
+    // 生成中的会话必须整段读：流式重画按轮取下标，缺了前面的消息会错位。
+    // 已经结束的会话只读会话头和最后几段，往前的留给上滚。
+    let (loaded, before) = {
+        let store = app.vault.borrow();
+        match store.as_ref() {
+            Some(store)
+                if store
+                    .meta(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|meta| meta.phase == RunPhase::Streaming) =>
+            {
+                (store.load(id).ok().flatten(), None)
+            }
+            Some(store) => match store.tail(id, TRANSCRIPT_TAIL) {
+                Ok(Some(transcript)) => {
+                    let mut session = transcript.session;
+                    session.messages = transcript.messages;
+                    (Some(session), transcript.before)
+                }
+                _ => (None, None),
+            },
+            None => (None, None),
+        }
+    };
     app.audience.borrow_mut().release("full");
     let Some(mut session) = loaded else {
         app.full.current.replace(None);
         app.full.session.replace(None);
+        app.full.before.replace(None);
         set_running(app, false);
         show(app, "会话不见了", r#"<p class="notice">本地已找不到该会话。</p>"#);
         render_history(app);
@@ -139,13 +168,55 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
     let html = current_transcript.unwrap_or_else(|| transcript_html(&session, None));
     app.full.current.replace(Some(session.id.clone()));
     app.full.session.replace(Some(session));
+    app.full.before.replace(before);
     if navigate {
         show(app, &title, &html);
     } else {
         app.full.run_script(&transcript_script(&html));
     }
+    let more = app.full.before.borrow().is_some();
+    app.full.run_script(&format!("window.setOlder({more});"));
     set_running(app, running);
     render_history(app);
+}
+
+/// 上滚到顶：往前再读一批正文，插在当前内容前面。
+fn load_older(app: &App, message: &serde_json::Value) {
+    let Some(id) = app.full.current.borrow().clone() else {
+        return;
+    };
+    if message["id"].as_str() != Some(id.as_str()) {
+        return;
+    }
+    let Some(before) = app.full.before.borrow().clone() else {
+        app.full.run_script("window.setOlder(false);");
+        return;
+    };
+    let transcript = app
+        .vault
+        .borrow()
+        .as_ref()
+        .and_then(|store| store.older(&id, &before, TRANSCRIPT_TAIL).ok().flatten());
+    let Some(transcript) = transcript else {
+        app.full.run_script("window.setOlder(false);");
+        return;
+    };
+    let html = {
+        let mut current = app.full.session.borrow_mut();
+        let Some(session) = current.as_mut().filter(|session| session.id == id) else {
+            return;
+        };
+        let html = session_messages(session, &transcript.messages);
+        let mut merged = transcript.messages;
+        let mut messages = std::mem::take(&mut session.messages);
+        merged.append(&mut messages);
+        session.messages = merged;
+        html
+    };
+    app.full.before.replace(transcript.before);
+    let literal = serde_json::to_string(&html).unwrap_or_else(|_| "\"\"".to_owned());
+    let more = app.full.before.borrow().is_some();
+    app.full.run_script(&format!("window.prependTranscript({literal},{more});"));
 }
 
 pub fn refresh_model(app: &App) {
@@ -218,6 +289,25 @@ pub fn handle(app: &App, message: &serde_json::Value) {
                 }
             }
         }
+        Some("history-more") => {
+            let offset = message["offset"].as_u64().unwrap_or(0) as usize;
+            let limit = message["limit"]
+                .as_u64()
+                .map_or(HISTORY_BATCH, |value| value.clamp(1, 100) as usize);
+            let current = app.full.current.borrow().clone();
+            let page = sessions_page(app, offset, limit);
+            let html = if page.sessions.is_empty() {
+                String::new()
+            } else {
+                history_html(&page.sessions, current.as_deref(), vault::now_millis())
+            };
+            let literal = serde_json::to_string(&html).unwrap_or_else(|_| "\"\"".to_owned());
+            app.full.run_script(&format!(
+                "window.appendHistory({literal},{});",
+                page.has_more
+            ));
+        }
+        Some("older") => load_older(app, message),
         Some("new") => new_session(app),
         Some("pick-attachments") => app.pick_attachments("full", message),
         Some("stop") => unsafe { app.cancel_from("full"); },
@@ -300,7 +390,11 @@ unsafe fn create(app: &App) -> bool {
     app.painter.apply_title_bar(window);
     let mut client = RECT::default();
     GetClientRect(window, &mut client);
-    let history = history_html(&sessions(app), None, vault::now_millis());
+    let history = history_html(
+        &sessions_page(app, 0, HISTORY_BATCH).sessions,
+        None,
+        vault::now_millis(),
+    );
     let model = app.model_name();
     let hint = app.compose_hint();
     let html = page(&ChatPage {
@@ -334,12 +428,17 @@ unsafe fn create(app: &App) -> bool {
     }
 }
 
-fn sessions(app: &App) -> Vec<SessionSummary> {
+/// 侧栏一次加载多少条会话。首屏和「再往下」都用这个数。
+pub const HISTORY_BATCH: usize = 20;
+
+/// 打开历史会话时一次读几轮正文；上滚再往前读这么多。
+pub const TRANSCRIPT_TAIL: usize = 8;
+
+fn sessions_page(app: &App, offset: usize, limit: usize) -> vault::SessionPage {
     app.vault
         .borrow()
         .as_ref()
-        .and_then(|store| store.list().ok())
-        .map(|listing| listing.sessions)
+        .and_then(|store| store.page(offset, limit).ok())
         .unwrap_or_default()
 }
 
@@ -412,14 +511,20 @@ pub fn history_html(sessions: &[SessionSummary], current: Option<&str>, now: u64
         } else {
             session.title.trim()
         };
+        let group = if local_day(session.updated_at) == today {
+            "today"
+        } else {
+            "earlier"
+        };
         let row = format!(
-            "<button class=\"side-row\" type=\"button\" data-history=\"{id}\" aria-current=\"{active}\" title=\"{title}\">{icon}<span>{title}</span></button>",
+            "<button class=\"side-row\" type=\"button\" data-history=\"{id}\" data-group=\"{group}\" aria-current=\"{active}\" title=\"{title}\">{icon}<span>{title}</span></button>",
             id = crate::render::escape(&session.id),
             active = if current == Some(session.id.as_str()) { "true" } else { "false" },
             icon = design::icon(entry_icon(session.entry)),
             title = crate::render::escape(title),
+            group = group,
         );
-        if local_day(session.updated_at) == today {
+        if group == "today" {
             recent.push_str(&row);
         } else {
             earlier.push_str(&row);
@@ -427,12 +532,16 @@ pub fn history_html(sessions: &[SessionSummary], current: Option<&str>, now: u64
     }
     let mut out = String::new();
     if !recent.is_empty() {
-        out.push_str("<div class=\"history-section\"><p class=\"history-group\">今天</p>");
+        out.push_str(
+            "<div class=\"history-section\" data-group=\"today\"><p class=\"history-group\">今天</p>",
+        );
         out.push_str(&recent);
         out.push_str("</div>");
     }
     if !earlier.is_empty() {
-        out.push_str("<div class=\"history-section\"><p class=\"history-group\">更早</p>");
+        out.push_str(
+            "<div class=\"history-section\" data-group=\"earlier\"><p class=\"history-group\">更早</p>",
+        );
         out.push_str(&earlier);
         out.push_str("</div>");
     }
@@ -640,9 +749,9 @@ pub fn page(view: &ChatPage<'_>) -> String {
     design::chat_page(view)
 }
 
-fn history_script(html: &str) -> String {
+fn history_script(html: &str, has_more: bool) -> String {
     let literal = serde_json::to_string(html).unwrap_or_else(|_| "\"\"".to_owned());
-    format!("window.setHistory({literal});")
+    format!("window.setHistory({literal},{has_more});")
 }
 
 fn transcript_script(html: &str) -> String {
@@ -681,6 +790,40 @@ mod tests {
             messages: 1,
             phase: RunPhase::Completed,
         }
+    }
+
+    #[test]
+    fn history_rows_carry_the_group_they_belong_to() {
+        let now = 1_000_000_000_000;
+        let listing = [summary("0000000001-00", "今天的事", now - 1_000)];
+
+        let html = history_html(&listing, None, now);
+
+        assert!(
+            html.contains("data-history=\"0000000001-00\" data-group=\"today\""),
+            "行自己的分组必须落在按钮上，追加时才知道放回哪一组：{html}"
+        );
+        assert!(html.contains("data-group=\"earlier\"") == false, "{html}");
+    }
+
+    #[test]
+    fn older_sessions_are_marked_as_the_earlier_group() {
+        let now = 1_000_000_000_000;
+        let listing = [summary("0000000001-00", "很久以前", now - 30 * 24 * 3600 * 1000)];
+
+        let html = history_html(&listing, None, now);
+
+        assert!(
+            html.contains("data-history=\"0000000001-00\" data-group=\"earlier\""),
+            "{html}"
+        );
+        assert!(html.contains("data-group=\"today\"") == false, "{html}");
+    }
+
+    #[test]
+    fn history_script_tells_the_page_whether_more_exist() {
+        assert!(history_script("", true).contains("window.setHistory(\"\",true)"));
+        assert!(history_script("", false).contains("window.setHistory(\"\",false)"));
     }
 
     #[test]
@@ -763,6 +906,7 @@ mod tests {
             ],
             references: Vec::new(),
             attachments: Vec::new(),
+            written: 0,
         }
     }
 

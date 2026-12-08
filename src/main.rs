@@ -4,6 +4,7 @@ mod audience;
 mod attachments;
 mod chat;
 mod clipboard;
+mod dav;
 mod design;
 mod full;
 mod hotkey;
@@ -25,6 +26,7 @@ mod theme;
 mod ui;
 mod render;
 mod vault;
+mod vault_sync;
 mod webdav;
 
 use selection::{Outcome, Report, Request, Selection};
@@ -1522,6 +1524,7 @@ impl App {
         let binding = self.binding.borrow().clone();
         if let Some(binding) = binding {
             full::settle(self, &binding.id);
+            self.sync.local_changed();
         }
     }
 
@@ -1549,6 +1552,8 @@ impl App {
         if let Err(error) = outcome {
             selection::diagnostic(&format!("写入答复失败（{}）：{error}", binding.id));
         }
+        // 会话变了，WebDAV 配好时让同步尽快跑一轮。
+        self.sync.local_changed();
     }
 
     /// 生成失败：原因只记在运行状态里，不当成答复。
@@ -1563,6 +1568,7 @@ impl App {
         if let Err(error) = session::fail(store, &binding.id, reason, vault::now_millis()) {
             selection::diagnostic(&format!("登记失败原因失败（{}）：{error}", binding.id));
         }
+        self.sync.local_changed();
     }
 
     /// 拖动边缘改刷窗口尺寸：左边/上边拖动时以右下角为锚点，窗口往左往上长。

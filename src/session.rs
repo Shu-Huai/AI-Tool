@@ -88,7 +88,8 @@ pub fn replace_translation(
     } else {
         session.messages.insert(answer, message);
     }
-    vault.save(&mut session, at)
+    // 就地改写（或插到中间）不是追加，必须整段重写，否则新内容不会落盘。
+    vault.rewrite(&mut session, at)
 }
 
 /// 返回原文下标，以及该条译文之后第一条消息的下标。

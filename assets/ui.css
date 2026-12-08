@@ -83,6 +83,7 @@ h1, h2, h3, p, ul { margin: 0; }
 .find:focus-within { outline: 2px solid var(--primary); }
 .history-scroll { flex: 1; overflow-y: auto; min-height: 0; padding: 3px; margin-inline: -3px; scrollbar-gutter: stable; }
 .history-section + .history-section { margin-top: 14px; }
+#history-sentinel { height: 1px; }
 .history-group { padding: 0 8px 8px; color: var(--muted); font-size: 11px; font-weight: 650; }
 .history-group + .history-group, .side-row + .history-group { margin-top: 16px; }
 .side-row { display: flex; align-items: center; justify-content: flex-start; border-radius: 8px; gap: 9px; min-height: 36px; width: 100%; padding: 7px 9px; color: var(--muted); text-align: left; font-size: 12px; }

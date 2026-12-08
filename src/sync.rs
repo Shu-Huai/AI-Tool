@@ -1,6 +1,9 @@
 //! 单设备的配置同步调度，网络运行在后台线程，设置由主线程应用。
 
+use crate::dav::Dav;
 use crate::settings::Settings;
+use crate::vault::{now_millis, Vault};
+use crate::vault_sync::Report;
 use crate::webdav::{Choice, Config, Device, Outcome};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -15,6 +18,8 @@ struct Reply {
     sent: Settings,
     device: Device,
     result: Result<Outcome, String>,
+    /// 会话镜像的结果；`Ok(None)` 表示这台机器还没配 WebDAV。
+    sessions: Result<Option<Report>, String>,
 }
 
 pub struct Controller {
@@ -80,7 +85,8 @@ impl Controller {
         let sender = self.sender.clone();
         std::thread::spawn(move || {
             let result = device.sync(&settings, &choices);
-            let _ = sender.send(Reply { sent: settings, device, result });
+            let sessions = sync_sessions(&device);
+            let _ = sender.send(Reply { sent: settings, device, result, sessions });
         });
         Ok(())
     }
@@ -108,7 +114,11 @@ impl Controller {
                 } else {
                     format!("已同步可合并的设置，仍有 {count} 项冲突。")
                 };
-                let notes: Vec<_> = [Some(status), outcome.warning, warning].into_iter().flatten().collect();
+                let sessions = describe_sessions(&reply.sessions);
+                let notes: Vec<_> = [Some(status), outcome.warning, warning, sessions]
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 Ok(notes.join(" "))
             });
             match outcome {
@@ -152,6 +162,47 @@ impl Controller {
             "conflicts":conflicts,
         })
     }
+}
+
+
+/// 把一次会话镜像的结果说成人话。
+fn describe_sessions(result: &Result<Option<Report>, String>) -> Option<String> {
+    match result {
+        Ok(None) => None,
+        Ok(Some(report)) => {
+            if report.pushed == 0 && report.pulled == 0 && report.removed == 0 && report.conflicts.is_empty() {
+                return Some("会话已是最新。".to_owned());
+            }
+            let mut parts = Vec::new();
+            if report.pushed > 0 {
+                parts.push(format!("上传 {}", report.pushed));
+            }
+            if report.pulled > 0 {
+                parts.push(format!("下载 {}", report.pulled));
+            }
+            if report.removed > 0 {
+                parts.push(format!("删除 {}", report.removed));
+            }
+            if !report.conflicts.is_empty() {
+                parts.push(format!("分叉另存 {} 份", report.conflicts.len()));
+            }
+            Some(format!("会话{}。", parts.join("、")))
+        }
+        Err(error) => Some(format!("会话同步失败：{error}")),
+    }
+}
+
+/// 会话镜像跟着设置同步一起跑：配了 WebDAV 就会话也走一遍。
+fn sync_sessions(device: &Device) -> Result<Option<Report>, String> {
+    let (url, username, password) = device.credentials()?;
+    if url.trim().is_empty() {
+        return Ok(None);
+    }
+    let root = crate::session::root(&Settings::path());
+    let mut vault = Vault::open(&root).map_err(|error| error.to_string())?;
+    let id = vault.device().to_owned();
+    let mut dav = Dav::new(&url, &username, &password)?;
+    crate::vault_sync::sync(&mut vault, &mut dav, &id, now_millis()).map(Some)
 }
 
 fn field_label(path: &str) -> &str {
@@ -224,6 +275,27 @@ mod tests {
         assert_eq!(result.language, "English");
         assert_eq!(result.provider_params["custom"], 2);
         assert_eq!(result.provider_params["other"], 3);
+    }
+
+    #[test]
+    fn session_counts_read_as_one_sentence() {
+        let report = Report { pushed: 2, pulled: 1, removed: 0, conflicts: vec!["c".to_owned()] };
+        assert_eq!(
+            describe_sessions(&Ok(Some(report))).unwrap(),
+            "会话上传 2、下载 1、分叉另存 1 份。"
+        );
+        assert_eq!(
+            describe_sessions(&Ok(Some(Report::default()))).unwrap(),
+            "会话已是最新。"
+        );
+        assert!(describe_sessions(&Ok(None)).is_none());
+        assert!(describe_sessions(&Err("连不上".to_owned())).unwrap().contains("会话同步失败"));
+    }
+
+    #[test]
+    fn a_device_without_webdav_has_nothing_to_mirror() {
+        let device = Device::default();
+        assert!(sync_sessions(&device).unwrap().is_none());
     }
 
     #[test]

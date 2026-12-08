@@ -4,10 +4,14 @@
 //! 也不碰界面。上层（划词窗、快捷聊天、完整窗口）都通过同一套接口读写，
 //! 保证三个入口看到的是同一份会话。
 //!
-//! 落盘约定：
-//! - 每个会话一个 JSON 文件，路径 `sessions/<id>.json`，文件本身即唯一状态源；
-//! - 写入走「临时文件 + 原子替换」，中途崩溃不会留下半个会话；
-//! - 每条会话带 `revision`，每次保存自增，方便后续据此判断跨窗口重复提交。
+//! 落盘约定（schema 2，见 `docs/会话存储与同步设计.md`）：
+//! - 一个会话一个目录 `sessions/<id>/`，头部在 `meta.json`；
+//! - 消息按段存放 `chunks/<device>-<首条时间戳>-<序号>.jsonl`，每行一条消息；
+//! - 段一旦封段就不再改写，新消息只进新段（改写整段只发生在换目标语言重译）；
+//! - 流式半成品写 `pending.json`，不进消息段，也不参与同步；
+//! - 文件名带设备前缀，跨设备追加不会写同一个文件；
+//! - 写入走「临时文件 + 原子替换」，中途崩溃不会留下半个文件；
+//! - 旧版扁平文件 `sessions/<id>.json` 在打开数据目录时自动迁移。
 
 #![allow(dead_code)]
 
@@ -20,7 +24,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 会话文件的结构版本。字段只增不改，读旧文件时用 `#[serde(default)]` 兜底。
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
+
+/// 单段最多容纳的消息条数（约 8 轮问答）。超过就封段开新文件。
+const CHUNK_MESSAGES: usize = 16;
+
+/// 单段字节上限。与条数上限先到先封，保证单次解析不卡界面。
+const CHUNK_BYTES: u64 = 32 * 1024;
 
 /// 入口类型，同时决定小窗恢复槽位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,7 +165,11 @@ impl Run {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// 内存中的完整会话。浏览历史时不要用它——那条路径按段读，见 `load`。
+///
+/// `written` 记录「已经落到消息段里的条数」，`save` 只追加它之后的新消息。
+/// 就地改写（例如换目标语言重译）不走 `save`，走 `rewrite`。
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default = "default_schema")]
     pub schema: u32,
@@ -177,10 +191,121 @@ pub struct Session {
     pub references: Vec<Reference>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    /// 已落盘的条数。不写进文件，读回时等于消息总数。
+    #[serde(skip)]
+    pub written: usize,
 }
+
+impl PartialEq for Session {
+    fn eq(&self, other: &Self) -> bool {
+        self.schema == other.schema
+            && self.id == other.id
+            && self.entry == other.entry
+            && self.title == other.title
+            && self.revision == other.revision
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.run == other.run
+            && self.messages == other.messages
+            && self.references == other.references
+            && self.attachments == other.attachments
+    }
+}
+
+impl Eq for Session {}
 
 fn default_schema() -> u32 {
     SCHEMA
+}
+
+/// `meta.json` 的内容：会话的一切，除了消息正文。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Meta {
+    #[serde(default = "default_schema")]
+    schema: u32,
+    id: String,
+    entry: Entry,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    created_at: u64,
+    #[serde(default)]
+    updated_at: u64,
+    #[serde(default)]
+    run: Run,
+    /// 消息总条数，供列表显示与判断「还有没有更早的」。
+    #[serde(default)]
+    messages: usize,
+    /// 消息段字节数合计，供同步与诊断。
+    #[serde(default)]
+    bytes: u64,
+    #[serde(default)]
+    chunks: Vec<String>,
+    #[serde(default)]
+    references: Vec<Reference>,
+    #[serde(default)]
+    attachments: Vec<Attachment>,
+}
+
+impl Meta {
+    fn of(session: &Session, bytes: u64, chunks: Vec<String>) -> Self {
+        Self {
+            schema: SCHEMA,
+            id: session.id.clone(),
+            entry: session.entry,
+            title: session.title.clone(),
+            revision: session.revision,
+            created_at: session.created_at,
+            updated_at: session.updated_at,
+            run: session.run.clone(),
+            messages: session.messages.len(),
+            bytes,
+            chunks,
+            references: session.references.clone(),
+            attachments: session.attachments.clone(),
+        }
+    }
+
+    /// 拼回一个空壳会话：只有头部，消息留给调用方按段补。
+    fn shell(&self) -> Session {
+        Session {
+            schema: self.schema,
+            id: self.id.clone(),
+            entry: self.entry,
+            title: self.title.clone(),
+            revision: self.revision,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            run: self.run.clone(),
+            messages: Vec::new(),
+            references: self.references.clone(),
+            attachments: self.attachments.clone(),
+            written: 0,
+        }
+    }
+
+    fn summary(&self) -> SessionSummary {
+        SessionSummary {
+            id: self.id.clone(),
+            entry: self.entry,
+            title: self.title.clone(),
+            updated_at: self.updated_at,
+            revision: self.revision,
+            messages: self.messages,
+            phase: self.run.phase,
+        }
+    }
+}
+
+/// 流式半成品。与消息段分开存，段才能保持只读。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Pending {
+    #[serde(default)]
+    run_id: String,
+    #[serde(default)]
+    partial: String,
 }
 
 impl Session {
@@ -198,7 +323,7 @@ impl Session {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: String,
     pub entry: Entry,
@@ -214,6 +339,51 @@ pub struct SessionSummary {
 pub struct Listing {
     pub sessions: Vec<SessionSummary>,
     pub skipped: usize,
+}
+
+/// 一页会话摘要。`has_more` 由总条数算出来，调用方不用再猜。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionPage {
+    pub sessions: Vec<SessionSummary>,
+    pub has_more: bool,
+    pub skipped: usize,
+}
+
+/// 打开会话时读到的一段：`messages` 只是窗口，`before` 是继续往前读的游标。
+/// 这里给出的 `session` 只用于渲染（`messages` 为空、`written` 归零），不要写回。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transcript {
+    pub session: Session,
+    pub messages: Vec<Message>,
+    pub before: Option<String>,
+}
+
+/// 一份会话由哪些文件组成：同步只按清单搬运文件，不解析消息。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionManifest {
+    pub id: String,
+    pub revision: u64,
+    pub updated_at: u64,
+    pub chunks: Vec<String>,
+    pub attachments: Vec<String>,
+}
+
+impl Transcript {
+    pub fn has_more(&self) -> bool {
+        self.before.is_some()
+    }
+}
+
+/// `index.json` 的内容：把每个 `meta.json` 的列表字段汇总到一个小文件。
+/// 它是派生缓存，不参与同步，坏了就重建。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct IndexDoc {
+    #[serde(default)]
+    schema: u32,
+    #[serde(default)]
+    updated_at: u64,
+    #[serde(default)]
+    entries: Vec<SessionSummary>,
 }
 
 /// 小窗恢复槽位：记录了这个入口上次用的会话和关闭时刻。
@@ -267,19 +437,48 @@ pub fn now_millis() -> u64 {
 
 pub struct Vault {
     root: PathBuf,
+    /// 本机设备前缀。跨设备追加靠它区分消息段。
+    device: String,
+    /// 本次打开后读过的文件数与字节数，供懒加载验收断言。
+    reads: std::cell::Cell<(usize, u64)>,
 }
 
 impl Vault {
     /// 打开（必要时创建）数据目录。目录结构：
-    /// `sessions/` 放会话文件，`slots.json` 放四个入口的恢复槽位。
+    /// `sessions/<id>/` 放会话目录，`slots.json` 放四个入口的恢复槽位，
+    /// `tombstones/` 放删除墓碑，`device.json` 记本机设备前缀。
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();
         fs::create_dir_all(root.join("sessions"))?;
-        Ok(Self { root })
+        let device = read_device(&root)?;
+        let vault = Self {
+            root,
+            device,
+            reads: std::cell::Cell::new((0, 0)),
+        };
+        // 迁移是尽力而为：失败留到下次打开再试，不影响已迁移的会话。
+        vault.migrate_flat_sessions();
+        Ok(vault)
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// 本机设备前缀，写进消息段文件名。
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// 自本次打开以来从磁盘读了多少文件、多少字节。
+    /// 懒加载的验收靠它：打开一个长会话不该读完所有段。
+    pub fn read_stats(&self) -> (usize, u64) {
+        self.reads.get()
+    }
+
+    fn note_read(&self, bytes: usize) {
+        let (files, total) = self.reads.get();
+        self.reads.set((files + 1, total + bytes as u64));
     }
 
     fn sessions_dir(&self) -> PathBuf {
@@ -290,7 +489,15 @@ impl Vault {
         self.root.join("slots.json")
     }
 
-    fn session_path(&self, id: &str) -> Result<PathBuf> {
+    fn index_path(&self) -> PathBuf {
+        self.root.join("index.json")
+    }
+
+    fn tombstones_dir(&self) -> PathBuf {
+        self.root.join("tombstones")
+    }
+
+    fn session_dir(&self, id: &str) -> Result<PathBuf> {
         if id.is_empty()
             || !id
                 .bytes()
@@ -298,6 +505,23 @@ impl Vault {
         {
             return Err(Error::InvalidId(id.to_owned()));
         }
+        Ok(self.sessions_dir().join(id))
+    }
+
+    fn meta_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.session_dir(id)?.join("meta.json"))
+    }
+
+    fn chunks_dir(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.session_dir(id)?.join("chunks"))
+    }
+
+    fn pending_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.session_dir(id)?.join("pending.json"))
+    }
+
+    /// 旧版扁平文件的位置，仅用于迁移与兜底读取。
+    fn flat_path(&self, id: &str) -> Result<PathBuf> {
         Ok(self.sessions_dir().join(format!("{id}.json")))
     }
 
@@ -316,8 +540,10 @@ impl Vault {
             messages: Vec::new(),
             references: Vec::new(),
             attachments: Vec::new(),
+            written: 0,
         };
-        self.write_session(&session)?;
+        fs::create_dir_all(self.chunks_dir(&session.id)?)?;
+        self.write_meta(&session)?;
         Ok(session)
     }
 
@@ -325,7 +551,7 @@ impl Vault {
     fn free_id(&self, at: u64) -> Result<String> {
         for attempt in 0..=u32::from(u8::MAX) {
             let id = format!("{at:012x}-{attempt:02x}");
-            if !self.session_path(&id)?.exists() {
+            if !self.session_dir(&id)?.exists() && !self.flat_path(&id)?.exists() {
                 return Ok(id);
             }
         }
@@ -335,30 +561,385 @@ impl Vault {
         )))
     }
 
-    pub fn load(&self, id: &str) -> Result<Option<Session>> {
-        let path = self.session_path(id)?;
+    /// 读一个会话的头部。找不到返回 `None`。
+    pub fn meta(&self, id: &str) -> Result<Option<SessionSummary>> {
+        let path = self.meta_path(id)?;
         match fs::read(&path) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Ok(bytes) => Ok(Some(serde_json::from_slice::<Meta>(&bytes)?.summary())),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(Error::Io(error)),
         }
     }
 
-    /// 保存会话。`revision` 自增、`updated_at` 刷新，`created_at` 保持不变。
+    /// 读回完整会话。会读全部消息段，只用于「继续这一轮对话」，
+    /// 浏览历史请走按段读取，不要把整段历史拉进内存。
+    pub fn load(&self, id: &str) -> Result<Option<Session>> {
+        let Some(meta) = self.read_meta(id)? else {
+            return self.load_flat(id);
+        };
+        let mut session = meta.shell();
+        for name in self.chunk_names(id)? {
+            session.messages.extend(self.read_chunk(id, &name)?);
+        }
+        let pending = self.read_pending(id)?;
+        if session.run.is_running() && pending.run_id == session.run.run_id {
+            session.run.partial = pending.partial;
+        }
+        session.written = session.messages.len();
+        Ok(Some(session))
+    }
+
+    /// 旧版扁平文件的兜底读取：迁移失败或用户直接放回旧文件时仍能打开。
+    fn load_flat(&self, id: &str) -> Result<Option<Session>> {
+        let path = self.flat_path(id)?;
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let mut session: Session = serde_json::from_slice(&bytes)?;
+                session.written = session.messages.len();
+                Ok(Some(session))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::Io(error)),
+        }
+    }
+
+    /// 会话的同步清单；会话不存在时是 `None`。
+    pub fn manifest(&self, id: &str) -> Result<Option<SessionManifest>> {
+        let Some(meta) = self.read_meta(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(SessionManifest {
+            id: id.to_owned(),
+            revision: meta.revision,
+            updated_at: meta.updated_at,
+            chunks: self.chunk_names(id)?,
+            attachments: self.attachment_files(id)?,
+        }))
+    }
+
+    /// 本机所有会话的清单，按 id 升序。
+    pub fn manifests(&self) -> Result<Vec<SessionManifest>> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(self.sessions_dir()) else {
+            return Ok(out);
+        };
+        let mut ids: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if self.session_dir(&name).is_ok() {
+                ids.push(name);
+            }
+        }
+        ids.sort();
+        for id in ids {
+            if let Some(manifest) = self.manifest(&id)? {
+                out.push(manifest);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 会话目录下所有附件文件的相对路径（`/` 分隔）。
+    pub fn attachment_files(&self, id: &str) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        let directory = self.session_dir(id)?.join("attachments");
+        let mut files = Vec::new();
+        collect_files(&directory, &mut String::new(), &mut files)?;
+        for name in files {
+            out.push(format!("sessions/{id}/attachments/{name}"));
+        }
+        Ok(out)
+    }
+
+    /// 按相对路径读取数据目录里的一个文件；路径越界返回 `InvalidId`。
+    pub fn read_relative(&self, relative: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.resolve_relative(relative)?;
+        match fs::read(&path) {
+            Ok(bytes) => {
+                self.note_read(bytes.len());
+                Ok(Some(bytes))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::Io(error)),
+        }
+    }
+
+    /// 按相对路径原子写入数据目录里的一个文件。
+    pub fn write_relative(&self, relative: &str, bytes: &[u8]) -> Result<()> {
+        let path = self.resolve_relative(relative)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_atomic(&path, bytes).map_err(Error::Io)
+    }
+
+    fn resolve_relative(&self, relative: &str) -> Result<PathBuf> {
+        if relative.is_empty() || relative.contains('\\') || relative.starts_with('/') {
+            return Err(Error::InvalidId(relative.to_owned()));
+        }
+        let mut path = self.root.clone();
+        for part in relative.split('/') {
+            if part.is_empty() || part == "." || part == ".." || part.contains(':') {
+                return Err(Error::InvalidId(relative.to_owned()));
+            }
+            path.push(part);
+        }
+        Ok(path)
+    }
+
+    /// 只读会话尾部：会话头 + 最后若干条消息，不碰更早的段。
+    pub fn tail(&self, id: &str, count: usize) -> Result<Option<Transcript>> {
+        let Some(meta) = self.read_meta(id)? else {
+            let Some(session) = self.load_flat(id)? else {
+                return Ok(None);
+            };
+            let before = None;
+            let messages = session.messages.clone();
+            return Ok(Some(Transcript { session, messages, before }));
+        };
+        let names = self.chunk_names(id)?;
+        let end = names.len();
+        Ok(Some(self.window(meta.shell(), &names, end, count)?))
+    }
+
+    /// 从 `before` 指向的那一段往前再读一批；`before` 来自上一次返回。
+    pub fn older(&self, id: &str, before: &str, count: usize) -> Result<Option<Transcript>> {
+        let Some(meta) = self.read_meta(id)? else {
+            return Ok(None);
+        };
+        let names = self.chunk_names(id)?;
+        let Some(end) = names.iter().position(|name| name == before) else {
+            return Ok(Some(Transcript { session: meta.shell(), messages: Vec::new(), before: None }));
+        };
+        Ok(Some(self.window(meta.shell(), &names, end, count)?))
+    }
+
+    /// 从第 `end` 段往前凑够 `count` 条（至少凑到一个提问开头），不读更早的段。
+    fn window(&self, mut session: Session, names: &[String], end: usize, count: usize) -> Result<Transcript> {
+        let want = count.max(1);
+        let mut index = end.min(names.len());
+        let mut messages: Vec<Message> = Vec::new();
+        let mut before = None;
+        while index > 0 {
+            index -= 1;
+            let mut merged = self.read_chunk(&session.id, &names[index])?;
+            merged.append(&mut messages);
+            messages = merged;
+            before = if index > 0 { Some(names[index - 1].clone()) } else { None };
+            // 从一轮的提问处开始渲染，译文配对才不会断在半截。
+            if messages.len() >= want && messages.first().map(|message| message.role) == Some(Role::User) {
+                break;
+            }
+            if messages.len() >= want.saturating_mul(8) {
+                break;
+            }
+        }
+        if session.run.is_running() {
+            let pending = self.read_pending(&session.id)?;
+            if pending.run_id == session.run.run_id {
+                session.run.partial = pending.partial;
+            }
+        }
+        session.written = 0;
+        Ok(Transcript { session, messages, before })
+    }
+
+    fn read_meta(&self, id: &str) -> Result<Option<Meta>> {
+        let path = self.meta_path(id)?;
+        match fs::read(&path) {
+            Ok(bytes) => {
+                self.note_read(bytes.len());
+                Ok(Some(serde_json::from_slice(&bytes)?))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::Io(error)),
+        }
+    }
+
+    fn read_pending(&self, id: &str) -> Result<Pending> {
+        match fs::read(self.pending_path(id)?) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Pending::default()),
+            Err(error) => Err(Error::Io(error)),
+        }
+    }
+
+    /// 本设备的消息段，按「首条时间戳、文件名」排序，跨设备交错也得到全局时间序。
+    fn chunk_names(&self, id: &str) -> Result<Vec<String>> {
+        let directory = self.chunks_dir(id)?;
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(Error::Io(error)),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            // `.jsonl.tmp` 不匹配这个后缀，写到一半的临时文件不会被读进来。
+            if name.ends_with(".jsonl") {
+                names.push(name);
+            }
+        }
+        names.sort_by_key(|name| chunk_key(name));
+        Ok(names)
+    }
+
+    fn read_chunk(&self, id: &str, name: &str) -> Result<Vec<Message>> {
+        let bytes = fs::read(self.chunks_dir(id)?.join(name))?;
+        self.note_read(bytes.len());
+        let mut messages = Vec::new();
+        for line in bytes.split(|byte| *byte == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            messages.push(serde_json::from_slice::<Message>(line)?);
+        }
+        Ok(messages)
+    }
+
+    /// 保存会话。只追加 `written` 之后的新消息，不再整份重写。
+    /// `revision` 自增、`updated_at` 刷新，`created_at` 保持不变。
     pub fn save(&mut self, session: &mut Session, at: u64) -> Result<()> {
         session.schema = SCHEMA;
         session.revision += 1;
         session.updated_at = at;
-        self.write_session(session)
+        if session.written <= session.messages.len() {
+            if session.written < session.messages.len() {
+                let fresh = session.messages[session.written..].to_vec();
+                self.append_messages(&session.id, &fresh)?;
+            }
+            session.written = session.messages.len();
+        } else {
+            // 条数变少说明有删除，只能整段重写。
+            self.rewrite_chunks(&session.id, &session.messages)?;
+            session.written = session.messages.len();
+        }
+        self.write_meta(session)
     }
 
-    fn write_session(&self, session: &Session) -> Result<()> {
-        let path = self.session_path(&session.id)?;
-        let bytes = serde_json::to_vec_pretty(session)?;
-        write_atomic(&path, &bytes).map_err(Error::Io)
+    /// 就地改写已有消息（换目标语言重译）。整段重写但只重写消息段，
+    /// 不改动的历史仍然留在原处。
+    pub fn rewrite(&mut self, session: &mut Session, at: u64) -> Result<()> {
+        session.schema = SCHEMA;
+        session.revision += 1;
+        session.updated_at = at;
+        self.rewrite_chunks(&session.id, &session.messages)?;
+        session.written = session.messages.len();
+        self.write_meta(session)
     }
 
-    /// 按最近更新倒序列出所有会话。读不懂的文件计入 `skipped`，不影响其余结果。
+    /// 只写头部，不碰消息段。状态变化（生成阶段、引用、附件）走这里。
+    pub fn save_meta(&mut self, session: &mut Session, at: u64) -> Result<()> {
+        session.schema = SCHEMA;
+        session.revision += 1;
+        session.updated_at = at;
+        self.write_meta(session)
+    }
+
+    fn write_meta(&self, session: &Session) -> Result<()> {
+        let directory = self.session_dir(&session.id)?;
+        fs::create_dir_all(directory.join("chunks"))?;
+        let chunks = self.chunk_names(&session.id)?;
+        let chunks_dir = self.chunks_dir(&session.id)?;
+        let mut bytes = 0u64;
+        for name in &chunks {
+            bytes += fs::metadata(chunks_dir.join(name))?.len();
+        }
+        let meta = Meta::of(session, bytes, chunks);
+        let bytes = serde_json::to_vec_pretty(&meta)?;
+        write_atomic(&self.meta_path(&session.id)?, &bytes).map_err(Error::Io)?;
+        if session.run.is_running() {
+            self.write_pending(session)?;
+        } else {
+            let _ = fs::remove_file(self.pending_path(&session.id)?);
+        }
+        self.sync_index(session);
+        Ok(())
+    }
+
+    fn write_pending(&self, session: &Session) -> Result<()> {
+        let pending = Pending {
+            run_id: session.run.run_id.clone(),
+            partial: session.run.partial.clone(),
+        };
+        let bytes = serde_json::to_vec(&pending)?;
+        write_atomic(&self.pending_path(&session.id)?, &bytes).map_err(Error::Io)
+    }
+
+    /// 追加消息到本设备当前段；段满了就开新段。
+    ///
+    /// 只在本段仍是「全局最后一段」时继续写：别的设备插进来之后再往旧段里
+    /// 追加，自己的新消息就会排到对方前面去。此时另开新段，交错顺序交给
+    /// 段名里的首条时间戳。单设备连续对话因此是一段到底，读尾部只碰一两个文件。
+    fn append_messages(&self, id: &str, messages: &[Message]) -> Result<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        fs::create_dir_all(self.chunks_dir(id)?)?;
+        let names = self.chunk_names(id)?;
+        let current = names
+            .iter()
+            .rev()
+            .find(|name| name.starts_with(&format!("{}-", self.device)))
+            .cloned()
+            .filter(|name| names.last() == Some(name));
+        if let Some(name) = current {
+            let path = self.chunks_dir(id)?.join(&name);
+            let size = fs::metadata(&path)?.len();
+            let count = count_lines(&path)?;
+            if size < CHUNK_BYTES && count + messages.len() <= CHUNK_MESSAGES {
+                return append_lines(&path, messages);
+            }
+        }
+        let seq = names
+            .iter()
+            .filter(|name| name.starts_with(&format!("{}-", self.device)))
+            .count()
+            + 1;
+        let first_at = messages.first().map_or(0, |message| message.at);
+        let name = format!("{}-{first_at:012x}-{seq:04x}.jsonl", self.device);
+        write_lines(&self.chunks_dir(id)?.join(name), messages)
+    }
+
+    /// 整段重写：先写新段，再删旧段，保证中途崩溃还能读到旧内容。
+    fn rewrite_chunks(&self, id: &str, messages: &[Message]) -> Result<()> {
+        let directory = self.chunks_dir(id)?;
+        fs::create_dir_all(&directory)?;
+        let mut written = Vec::new();
+        let mut part: Vec<Message> = Vec::new();
+        let mut bytes = 0usize;
+        let mut seq = 0;
+        for message in messages {
+            let size = serde_json::to_vec(message).map(|bytes| bytes.len() + 1)?;
+            if !part.is_empty() && (part.len() >= CHUNK_MESSAGES || bytes + size > CHUNK_BYTES as usize) {
+                seq += 1;
+                let name = chunk_name(&self.device, seq, part.first().map_or(0, |m| m.at));
+                write_lines(&directory.join(&name), &part)?;
+                written.push(name);
+                part.clear();
+                bytes = 0;
+            }
+            bytes += size;
+            part.push(message.clone());
+        }
+        if !part.is_empty() {
+            seq += 1;
+            let name = chunk_name(&self.device, seq, part.first().map_or(0, |m| m.at));
+            write_lines(&directory.join(&name), &part)?;
+            written.push(name);
+        }
+        for name in self.chunk_names(id)? {
+            if !written.contains(&name) {
+                let _ = fs::remove_file(directory.join(name));
+            }
+        }
+        Ok(())
+    }
+
+    /// 按最近更新倒序列出所有会话。坏文件计入 `skipped`，不影响其余结果。
     pub fn list(&self) -> Result<Listing> {
         let mut listing = Listing::default();
         let entries = match fs::read_dir(self.sessions_dir()) {
@@ -369,12 +950,22 @@ impl Vault {
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
+            if path.is_dir() {
+                // 扫描式列表要把读过的字节记进统计，否则「懒加载只读一个文件」
+                // 的验收会被这条兜底路径悄悄绕过。
+                let read = fs::read(path.join("meta.json")).inspect(|bytes| self.note_read(bytes.len()));
+                match read.and_then(|bytes| serde_json::from_slice::<Meta>(&bytes).map_err(io::Error::other)) {
+                    Ok(meta) => listing.sessions.push(meta.summary()),
+                    Err(_) => listing.skipped += 1,
+                }
+                continue;
+            }
             if path.extension().and_then(|value| value.to_str()) != Some("json") {
                 continue;
             }
-            match fs::read(&path).and_then(|bytes| {
-                serde_json::from_slice::<Session>(&bytes).map_err(io::Error::other)
-            }) {
+            // 旧版扁平文件：还能读就照常列出，交给后续迁移。
+            let read = fs::read(&path).inspect(|bytes| self.note_read(bytes.len()));
+            match read.and_then(|bytes| serde_json::from_slice::<Session>(&bytes).map_err(io::Error::other)) {
                 Ok(session) => listing.sessions.push(session.summary()),
                 Err(_) => listing.skipped += 1,
             }
@@ -424,18 +1015,24 @@ impl Vault {
             reason: None,
             partial: String::new(),
         };
+        // 半成品换了新的 run_id，先把旧 pending 清掉再写。
         self.save(&mut session, at)?;
         Ok(session)
     }
 
+    /// 流式过程中的半成品只落 `pending.json`，不写消息段，也不刷 revision。
     pub fn checkpoint(&mut self, id: &str, run_id: &str, partial: &str) -> Result<()> {
-        let Some(mut session) = self.load(id)? else { return Ok(()); };
-        if session.run.is_running() && session.run.run_id == run_id && session.run.partial != partial {
-            session.run.partial = partial.to_owned();
-            let updated_at = session.updated_at;
-            self.save(&mut session, updated_at)?;
+        let Some(meta) = self.read_meta(id)? else { return Ok(()); };
+        if meta.run.phase != RunPhase::Streaming || meta.run.run_id != run_id {
+            return Ok(());
         }
-        Ok(())
+        let pending = Pending {
+            run_id: run_id.to_owned(),
+            partial: partial.to_owned(),
+        };
+        let bytes = serde_json::to_vec(&pending)?;
+        fs::create_dir_all(self.session_dir(id)?)?;
+        write_atomic(&self.pending_path(id)?, &bytes).map_err(Error::Io)
     }
 
     pub fn add_references(&mut self, id: &str, run_id: &str, references: &[Reference]) -> Result<()> {
@@ -444,7 +1041,7 @@ impl Vault {
             session.references.retain(|source| source.run_id != run_id);
             session.references.extend_from_slice(references);
             let updated_at = session.updated_at;
-            self.save(&mut session, updated_at)?;
+            self.save_meta(&mut session, updated_at)?;
         }
         Ok(())
     }
@@ -496,7 +1093,7 @@ impl Vault {
                     size: upload.bytes().len() as u64,
                 });
             }
-            self.save(&mut session, at)
+            self.save_meta(&mut session, at)
         })();
         if let Err(error) = result {
             for path in created {
@@ -551,8 +1148,9 @@ impl Vault {
         Ok(uploads)
     }
 
+    /// 附件落在会话目录内，随会话一起同步。
     fn attachment_directory(&self, id: &str, run_id: &str) -> Result<String> {
-        self.session_path(id)?;
+        self.session_dir(id)?;
         if run_id.is_empty()
             || run_id.len() > 80
             || !run_id
@@ -561,7 +1159,7 @@ impl Vault {
         {
             return Err(attachment_error("附件的消息标识不合法。"));
         }
-        Ok(format!("attachments/{id}/run-{run_id}"))
+        Ok(format!("sessions/{id}/attachments/run-{run_id}"))
     }
 
     fn resolve_attachment_directory(&self, directory: &Path) -> Result<PathBuf> {
@@ -593,14 +1191,114 @@ impl Vault {
         if phase == RunPhase::Completed {
             session.run.partial.clear();
         }
-        self.save(&mut session, at)?;
+        self.save_meta(&mut session, at)?;
         Ok(session)
+    }
+
+    /// 改名。只动头部，不碰消息段。
+    pub fn rename(&mut self, id: &str, title: &str, at: u64) -> Result<()> {
+        let mut session = self
+            .load(id)?
+            .ok_or_else(|| Error::Io(io::Error::new(io::ErrorKind::NotFound, id.to_owned())))?;
+        session.title = title.to_owned();
+        self.save_meta(&mut session, at)
+    }
+
+    /// 删除会话：先写墓碑（同步用），再删目录。已删除的会话不会再被推回来。
+    pub fn delete(&mut self, id: &str, at: u64) -> Result<()> {
+        let directory = self.session_dir(id)?;
+        if !directory.exists() && !self.flat_path(id)?.exists() {
+            return Ok(());
+        }
+        fs::create_dir_all(self.tombstones_dir())?;
+        let tombstone = serde_json::json!({ "id": id, "deleted_at": at, "device": self.device });
+        write_atomic(
+            &self.tombstones_dir().join(format!("{id}.json")),
+            &serde_json::to_vec_pretty(&tombstone)?,
+        )
+        .map_err(Error::Io)?;
+        if directory.exists() {
+            fs::remove_dir_all(&directory)?;
+        }
+        let _ = fs::remove_file(self.flat_path(id)?);
+        if let Some(mut doc) = self.read_index() {
+            doc.entries.retain(|entry| entry.id != id);
+            doc.updated_at = now_millis();
+            let _ = self.write_index(&doc);
+        }
+        Ok(())
+    }
+
+    /// 复制一份会话到新的标识下（同步分叉时保留本地那份）。
+    pub fn copy_session(&mut self, id: &str, at: u64) -> Result<Option<String>> {
+        let Some(source) = self.read_meta(id)? else {
+            return Ok(None);
+        };
+        let new_id = self.free_id(at)?;
+        copy_tree(&self.session_dir(id)?, &self.session_dir(&new_id)?).map_err(Error::Io)?;
+        let mut copy = source;
+        copy.id = new_id.clone();
+        copy.revision = 1;
+        copy.created_at = at;
+        copy.updated_at = at;
+        copy.title = format!("{}（冲突副本）", copy.title);
+        write_atomic(&self.meta_path(&new_id)?, &serde_json::to_vec_pretty(&copy)?).map_err(Error::Io)?;
+        Ok(Some(new_id))
+    }
+
+    /// 删掉本地会话文件，不写墓碑：只有一个方向（远端已删）时才这么干。
+    pub fn drop_session(&self, id: &str) -> Result<()> {
+        let directory = self.session_dir(id)?;
+        if directory.exists() {
+            fs::remove_dir_all(&directory)?;
+        }
+        let _ = fs::remove_file(self.flat_path(id)?);
+        if let Some(mut doc) = self.read_index() {
+            doc.entries.retain(|entry| entry.id != id);
+            let _ = self.write_index(&doc);
+        }
+        Ok(())
+    }
+
+    /// 墓碑列表，供同步时告诉其它设备哪些会话已经消失。
+    pub fn tombstones(&self) -> Result<Vec<String>> {
+        let entries = match fs::read_dir(self.tombstones_dir()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(Error::Io(error)),
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if let Some(id) = name.strip_suffix(".json") {
+                ids.push(id.to_owned());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// 墓碑与删除时间，供同步判断谁更晚。
+    pub fn tombstone_times(&self) -> Result<Vec<(String, u64)>> {
+        let mut out = Vec::new();
+        for id in self.tombstones()? {
+            let path = self.tombstones_dir().join(format!("{id}.json"));
+            let at = fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|value| value["deleted_at"].as_u64())
+                .unwrap_or(0);
+            out.push((id, at));
+        }
+        Ok(out)
     }
 
     /// 小窗关闭时登记槽位，供 3 分钟内恢复。
     pub fn close_slot(&mut self, entry: Entry, session_id: &str, at: u64) -> Result<()> {
         // 先校验会话存在，避免槽位指向已删除的会话。
-        self.session_path(session_id)?;
+        if self.meta(session_id)?.is_none() && !self.flat_path(session_id)?.exists() {
+            return Err(Error::InvalidId(session_id.to_owned()));
+        }
         let mut slots = self.read_slots()?;
         slots.insert(
             entry.slot().to_owned(),
@@ -642,6 +1340,260 @@ impl Vault {
         let bytes = serde_json::to_vec_pretty(slots)?;
         write_atomic(&self.slots_path(), &bytes).map_err(Error::Io)
     }
+
+    /// 迁移前的整目录备份，落在数据目录旁边的 `vault.backup-<时间戳>`。
+    /// 备份失败不阻止迁移（迁移本身是「写新文件再改名」，旧内容仍在原地），
+    /// 但会在标准错误里留一行记录。
+    fn backup_before_migration(&self) -> Option<PathBuf> {
+        let mut name = self.root.clone().into_os_string();
+        name.push(format!(".backup-{}", now_millis()));
+        let target = PathBuf::from(name);
+        match copy_tree(&self.root, &target) {
+            Ok(()) => Some(target),
+            Err(error) => {
+                eprintln!("会话存储升级：备份失败，继续迁移（{error}）");
+                None
+            }
+        }
+    }
+
+    fn read_index(&self) -> Option<IndexDoc> {
+        let bytes = fs::read(self.index_path()).ok()?;
+        self.note_read(bytes.len());
+        let doc: IndexDoc = serde_json::from_slice(&bytes).ok()?;
+        (doc.schema == SCHEMA).then_some(doc)
+    }
+
+    fn write_index(&self, doc: &IndexDoc) -> Result<()> {
+        let bytes = serde_json::to_vec(&doc)?;
+        write_atomic(&self.index_path(), &bytes).map_err(Error::Io)
+    }
+
+    /// 扫所有 meta 重建列表缓存，返回重建出来的摘要。
+    pub fn rebuild_index(&self) -> Result<Vec<SessionSummary>> {
+        let sessions = self.list()?.sessions;
+        let doc = IndexDoc {
+            schema: SCHEMA,
+            updated_at: now_millis(),
+            entries: sessions.clone(),
+        };
+        self.write_index(&doc)?;
+        Ok(sessions)
+    }
+
+    /// 分页读取会话列表。只读 `index.json` 一个小文件；
+    /// 索引缺失或 schema 不符时先重建一次。
+    pub fn page(&self, offset: usize, limit: usize) -> Result<SessionPage> {
+        let doc = match self.read_index() {
+            Some(doc) => doc,
+            None => {
+                // 只扫一遍目录：list() 已经拿到全部摘要，顺手写回索引。
+                let listing = self.list()?;
+                let doc = IndexDoc {
+                    schema: SCHEMA,
+                    updated_at: now_millis(),
+                    entries: listing.sessions,
+                };
+                self.write_index(&doc)?;
+                return Ok(Self::slice(doc.entries, offset, limit, listing.skipped));
+            }
+        };
+        Ok(Self::slice(doc.entries, offset, limit, 0))
+    }
+
+    fn slice(entries: Vec<SessionSummary>, offset: usize, limit: usize, skipped: usize) -> SessionPage {
+        let total = entries.len();
+        let sessions: Vec<SessionSummary> = entries.into_iter().skip(offset).take(limit).collect();
+        SessionPage {
+            has_more: offset + sessions.len() < total,
+            sessions,
+            skipped,
+        }
+    }
+
+    /// 头部写完后同步更新列表缓存。索引不存在就现扫一遍。
+    fn sync_index(&self, session: &Session) {
+        let mut doc = match self.read_index() {
+            Some(doc) => doc,
+            None => match self.list() {
+                Ok(listing) => IndexDoc {
+                    schema: SCHEMA,
+                    updated_at: now_millis(),
+                    entries: listing.sessions,
+                },
+                Err(_) => return,
+            },
+        };
+        let summary = session.summary();
+        doc.entries.retain(|entry| entry.id != summary.id);
+        doc.entries.push(summary);
+        doc.entries.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then(left.id.cmp(&right.id))
+        });
+        doc.updated_at = now_millis();
+        let _ = self.write_index(&doc);
+    }
+
+    /// 把旧版扁平会话文件迁成目录。幂等：目录已存在就跳过。
+    /// 迁移会改写磁盘布局，所以先整目录备份一份，出问题能原样拿回。
+    fn migrate_flat_sessions(&self) {
+        let some_flat = fs::read_dir(self.sessions_dir())
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    let path = entry.path();
+                    path.is_file()
+                        && path.extension().and_then(|value| value.to_str()) == Some("json")
+                })
+            })
+            .unwrap_or(false);
+        if !some_flat {
+            return;
+        }
+        if let Some(backup) = self.backup_before_migration() {
+            eprintln!("会话存储升级：旧文件已备份到 {}", backup.display());
+        }
+        let Ok(entries) = fs::read_dir(self.sessions_dir()) else { return; };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else { continue; };
+            let Ok(mut session) = serde_json::from_slice::<Session>(&bytes) else { continue; };
+            let Ok(directory) = self.session_dir(&session.id) else { continue; };
+            if directory.join("meta.json").exists() {
+                let _ = fs::rename(&path, path.with_extension("json.migrated"));
+                continue;
+            }
+            if fs::create_dir_all(self.chunks_dir(&session.id).unwrap_or(directory.clone())).is_err() {
+                continue;
+            }
+            session.written = 0;
+            session.schema = SCHEMA;
+            session.revision = session.revision.max(1);
+            if !session.messages.is_empty() {
+                let messages = session.messages.clone();
+                if self.append_messages(&session.id, &messages).is_err() {
+                    continue;
+                }
+            }
+            session.written = session.messages.len();
+            if self.write_meta(&session).is_err() {
+                continue;
+            }
+            let _ = fs::rename(&path, path.with_extension("json.migrated"));
+        }
+    }
+}
+
+/// 段文件名里的排序键：首条消息时间戳优先，其次文件名。
+fn chunk_key(name: &str) -> (u64, String) {
+    let at = name
+        .split('-')
+        .nth(1)
+        .and_then(|value| u64::from_str_radix(value, 16).ok())
+        .unwrap_or(0);
+    (at, name.to_owned())
+}
+
+fn chunk_name(device: &str, seq: usize, first_at: u64) -> String {
+    format!("{device}-{first_at:012x}-{seq:04x}.jsonl")
+}
+
+/// 递归收集目录下的文件，`prefix` 是相对路径前缀（`/` 分隔）。
+fn collect_files(directory: &Path, prefix: &mut String, out: &mut Vec<String>) -> Result<()> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let inner = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        if entry.path().is_dir() {
+            let mut deeper = inner.clone();
+            collect_files(&entry.path(), &mut deeper, out)?;
+        } else {
+            out.push(format!("{inner}"));
+        }
+    }
+    Ok(())
+}
+
+fn count_lines(path: &Path) -> io::Result<usize> {
+    let bytes = fs::read(path)?;
+    Ok(bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+        .count())
+}
+
+
+fn lines_of(messages: &[Message]) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for message in messages {
+        let line = serde_json::to_vec(message).map_err(io::Error::other)?;
+        bytes.extend_from_slice(&line);
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
+/// 新段整文件写入：临时文件 + 原子替换，中途崩溃不会留下半段。
+fn write_lines(path: &Path, messages: &[Message]) -> Result<()> {
+    let bytes = lines_of(messages)?;
+    write_atomic(path, &bytes).map_err(Error::Io)
+}
+
+/// 在段尾追加：只写新增字节，不重写历史。
+fn append_lines(path: &Path, messages: &[Message]) -> Result<()> {
+    let bytes = lines_of(messages)?;
+    let mut file = fs::OpenOptions::new().append(true).create(true).open(path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn read_device(root: &Path) -> io::Result<String> {
+    let path = root.join("device.json");
+    #[derive(Serialize, Deserialize)]
+    struct Device {
+        id: String,
+    }
+    if let Ok(bytes) = fs::read(&path) {
+        if let Ok(device) = serde_json::from_slice::<Device>(&bytes) {
+            if device.id.len() == 8 && device.id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Ok(device.id.to_ascii_lowercase());
+            }
+        }
+    }
+    let seed = now_millis()
+        ^ ((std::process::id() as u64) << 32)
+        ^ SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.subsec_nanos() as u64)
+            .unwrap_or(0);
+    let id = format!("{:08x}", (seed as u32) ^ ((seed >> 32) as u32));
+    let bytes = serde_json::to_vec_pretty(&Device { id: id.clone() }).map_err(io::Error::other)?;
+    write_atomic(&path, &bytes)?;
+    Ok(id)
+}
+
+/// 递归复制目录。备份用，遇到个别读不了的文件就跳过，不让整个备份失败。
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        if source.is_dir() {
+            copy_tree(&source, &target)?;
+        } else if fs::copy(&source, &target).is_err() {
+            eprintln!("会话存储升级：{} 未能备份", source.display());
+        }
+    }
+    Ok(())
 }
 
 fn attachment_error(message: impl Into<String>) -> Error {
@@ -704,13 +1656,53 @@ mod tests {
         }
     }
 
+    /// 递归收集目录里的临时文件，用来验证原子写不留残骸。
+    fn temporary_files(directory: &Path) -> Vec<String> {
+        let mut leftovers = Vec::new();
+        let Ok(entries) = fs::read_dir(directory) else { return leftovers; };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                leftovers.extend(temporary_files(&path));
+                continue;
+            }
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if name.ends_with(".tmp") {
+                leftovers.push(name);
+            }
+        }
+        leftovers
+    }
+
+    fn chunk_modified(vault: &Vault, id: &str, name: &str) -> std::time::SystemTime {
+        fs::metadata(vault.chunks_dir(id).expect("段目录").join(name))
+            .and_then(|metadata| metadata.modified())
+            .expect("读段修改时间")
+    }
+
+    fn chunk_totals(vault: &Vault, id: &str) -> (usize, u64) {
+        let directory = vault.chunks_dir(id).expect("段目录");
+        let mut count = 0;
+        let mut bytes = 0;
+        for entry in fs::read_dir(directory).expect("读段目录").flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
+                count += 1;
+                bytes += fs::metadata(&path).expect("读大小").len();
+            }
+        }
+        (count, bytes)
+    }
+
     #[test]
-    fn creates_a_session_file_that_a_fresh_vault_can_read_back() {
+    fn creates_a_session_that_a_fresh_vault_can_read_back() {
         let scratch = Scratch::new();
         let mut vault = Vault::open(&scratch.path).expect("打开");
         let created = vault
             .create(Entry::Translate, "翻译 · 选中的段落", 1_000)
             .expect("新建会话");
+
+        assert!(vault.session_dir(&created.id).unwrap().join("meta.json").exists());
 
         let reopened = scratch.reopen();
         let loaded = reopened.load(&created.id).expect("读取").expect("存在");
@@ -741,6 +1733,7 @@ mod tests {
         assert_eq!(stored.attachments[0].run_id, "run-1");
         assert_eq!(stored.attachments[0].media_type, "text/plain");
         assert_eq!(stored.attachments[0].size, 5);
+        assert!(stored.attachments[0].path.starts_with("sessions/"));
         assert_eq!(reopened.load_run_attachments(&stored, "run-1").unwrap()[0].bytes(), b"hello");
         assert!(reopened.load_run_attachments(&stored, "run-2").unwrap().is_empty());
         fs::remove_file(reopened.root().join(&stored.attachments[0].path)).unwrap();
@@ -765,8 +1758,8 @@ mod tests {
 
     #[test]
     fn saving_advances_the_revision_and_keeps_the_creation_time() {
-        let _scratch = Scratch::new();
-        let mut vault = Vault::open(&_scratch.path).expect("打开");
+        let scratch = Scratch::new();
+        let mut vault = Vault::open(&scratch.path).expect("打开");
         let mut session = vault.create(Entry::Search, "搜索", 100).expect("新建");
 
         vault.save(&mut session, 200).expect("保存一次");
@@ -810,15 +1803,10 @@ mod tests {
     fn listing_orders_by_recent_update_and_counts_broken_files() {
         let scratch = Scratch::new();
         let mut vault = Vault::open(&scratch.path).expect("打开");
-        let older = vault
-            .create(Entry::Translate, "旧会话", 1_000)
-            .expect("新建");
+        let older = vault.create(Entry::Translate, "旧会话", 1_000).expect("新建");
         let newer = vault.create(Entry::Explain, "新会话", 2_000).expect("新建");
-        fs::write(
-            vault.sessions_dir().join("deadbeef-00.json"),
-            "{ 坏掉的 json",
-        )
-        .expect("写入坏文件");
+        fs::write(vault.sessions_dir().join("deadbeef-00.json"), "{ 坏掉的 json")
+            .expect("写入坏文件");
 
         let listing = vault.list().expect("列目录");
 
@@ -831,19 +1819,58 @@ mod tests {
         assert_eq!(ids, vec![newer.id.as_str(), older.id.as_str()]);
     }
 
+    /// 同一台设备连续对话应当一直写在同一个段里，否则读尾部会读一堆碎文件。
+    #[test]
+    fn one_device_keeps_its_conversation_in_a_single_segment() {
+        let mut scratch = Scratch::new();
+        let created = scratch.vault.create(Entry::Quick, "单段", 1_000).unwrap();
+        let mut session = created.clone();
+        for round in 0..8 {
+            let at = 1_000 + round * 10;
+            session.messages.push(Message { role: Role::User, text: format!("问{round}"), at, run_id: None, reply_kind: None });
+            session.messages.push(Message { role: Role::Assistant, text: format!("答{round}"), at: at + 1, run_id: None, reply_kind: None });
+            scratch.vault.save(&mut session, at + 2).unwrap();
+        }
+        assert_eq!(chunk_totals(&scratch.vault, &created.id).0, 1);
+        assert_eq!(scratch.vault.load(&created.id).unwrap().unwrap().messages.len(), 16);
+    }
+
+    /// 打开历史会话只读会话头和最后一个段，不把全部消息读进内存。
+    #[test]
+    fn tail_reads_only_the_last_segment() {
+        let mut scratch = Scratch::new();
+        let created = scratch.vault.create(Entry::Quick, "尾部", 1_000).unwrap();
+        let mut session = created.clone();
+        for round in 0..20 {
+            let at = 1_000 + round * 10;
+            session.messages.push(Message { role: Role::User, text: format!("问{round}"), at, run_id: None, reply_kind: None });
+            session.messages.push(Message { role: Role::Assistant, text: format!("答{round}"), at: at + 1, run_id: None, reply_kind: None });
+            scratch.vault.save(&mut session, at + 2).unwrap();
+        }
+        let reopened = scratch.reopen();
+        let transcript = reopened.tail(&created.id, 6).unwrap().unwrap();
+        assert_eq!(transcript.messages.len(), 8, "只该读最后一个段");
+        assert_eq!(transcript.messages[0].role, Role::User);
+        assert!(transcript.has_more());
+        assert!(reopened.read_stats().0 <= 3, "读文件数 {:?}", reopened.read_stats());
+
+        let before = transcript.before.clone().expect("还有更早的段");
+        let guards = reopened.read_stats().0;
+        let older = reopened.older(&created.id, &before, 6).unwrap().unwrap();
+        assert_eq!(older.messages.len(), 16);
+        assert!(older.messages.last().unwrap().at < transcript.messages[0].at);
+        assert!(reopened.read_stats().0 - guards <= 2, "{:?}", reopened.read_stats());
+    }
+
     #[test]
     fn write_leaves_no_temporary_file_behind() {
         let scratch = Scratch::new();
         let mut vault = Vault::open(&scratch.path).expect("打开");
         let mut session = vault.create(Entry::Search, "搜索", 5).expect("新建");
         vault.save(&mut session, 6).expect("保存");
+        vault.append(&session.id, Role::User, "问一句", 7).expect("追加");
 
-        let leftovers: Vec<String> = fs::read_dir(vault.sessions_dir())
-            .expect("读目录")
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".tmp"))
-            .collect();
+        let leftovers = temporary_files(vault.root());
 
         assert!(leftovers.is_empty(), "不应残留临时文件：{leftovers:?}");
     }
@@ -943,5 +1970,292 @@ mod tests {
         assert_ne!(first.id, second.id);
         assert!(vault.load(&first.id).expect("读取").is_some());
         assert!(vault.load(&second.id).expect("读取").is_some());
+    }
+
+    // ---- 分段存储新增：写入只追加、跨设备排序、迁移、半成品、改写、删除 ----
+
+    #[test]
+    fn appending_writes_only_the_new_segment() {
+        let mut scratch = Scratch::new();
+        let session = scratch.vault.create(Entry::Quick, "长会话", 1_000).unwrap();
+        for index in 0..40u64 {
+            scratch
+                .vault
+                .append(&session.id, Role::User, &format!("第 {index} 轮"), 2_000 + index)
+                .unwrap();
+        }
+        let (chunks_before, bytes_before) = chunk_totals(&scratch.vault, &session.id);
+        assert!(chunks_before > 1, "40 条消息应当切成多段，实际 {chunks_before}");
+
+        let first_chunk = scratch
+            .vault
+            .chunk_names(&session.id)
+            .unwrap()
+            .first()
+            .cloned()
+            .unwrap();
+        let first_before = fs::read(scratch.vault.chunks_dir(&session.id).unwrap().join(&first_chunk)).unwrap();
+        let mtime_before = chunk_modified(&scratch.vault, &session.id, &first_chunk);
+
+        scratch
+            .vault
+            .append(&session.id, Role::User, "又一轮", 9_000)
+            .unwrap();
+
+        let (_, bytes_after) = chunk_totals(&scratch.vault, &session.id);
+        let first_after = fs::read(scratch.vault.chunks_dir(&session.id).unwrap().join(&first_chunk)).unwrap();
+        assert!(bytes_after - bytes_before < 2_048, "追加只应新增少量字节");
+        assert_eq!(first_before, first_after, "已封段的历史段不可被改写");
+        assert_eq!(
+            mtime_before,
+            chunk_modified(&scratch.vault, &session.id, &first_chunk),
+            "追加不得重写历史段（整份重写会刷新修改时间）"
+        );
+    }
+
+    #[test]
+    fn segments_from_another_device_interleave_by_timestamp() {
+        let mut scratch = Scratch::new();
+        let session = scratch.vault.create(Entry::Quick, "跨设备", 1_000).unwrap();
+        // 本机完成第一轮，段在本轮结束时封口。
+        scratch.vault.begin_run(&session.id, "run-1", 2_000).unwrap();
+        scratch.vault.append(&session.id, Role::User, "第一问", 2_000).unwrap();
+        scratch.vault.append(&session.id, Role::Assistant, "第一答", 2_100).unwrap();
+        scratch.vault.finish_run(&session.id, RunPhase::Completed, None, 2_100).unwrap();
+
+        // 另一台设备在 3000 前后续了一轮，文件名与内容都由对方决定。
+        let foreign = scratch
+            .vault
+            .chunks_dir(&session.id)
+            .unwrap()
+            .join("deadbeef-000000000bb8-0001.jsonl");
+        fs::write(
+            &foreign,
+            "{\"role\":\"user\",\"text\":\"第二问\",\"at\":3000}\n\
+             {\"role\":\"assistant\",\"text\":\"第二答\",\"at\":3100}\n",
+        )
+        .unwrap();
+
+        // 本机接着问第三轮：上一轮已封口，必须开新段。
+        scratch.vault.begin_run(&session.id, "run-3", 4_000).unwrap();
+        scratch.vault.append(&session.id, Role::User, "第三问", 4_000).unwrap();
+
+        let loaded = scratch.reopen().load(&session.id).unwrap().unwrap();
+        let texts: Vec<&str> = loaded.messages.iter().map(|message| message.text.as_str()).collect();
+        assert_eq!(texts, vec!["第一问", "第一答", "第二问", "第二答", "第三问"]);
+        assert_eq!(scratch.vault.chunk_names(&session.id).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn legacy_flat_sessions_are_migrated_on_open() {
+        let scratch = Scratch::new();
+        let id = "aaaaaaaaaaaa-00";
+        let legacy = Session {
+            schema: 1,
+            id: id.to_owned(),
+            entry: Entry::Translate,
+            title: "旧会话".to_owned(),
+            revision: 4,
+            created_at: 100,
+            updated_at: 200,
+            run: Run::default(),
+            messages: vec![Message {
+                role: Role::User,
+                text: "旧消息".to_owned(),
+                at: 150,
+                run_id: None,
+                reply_kind: None,
+            }],
+            references: Vec::new(),
+            attachments: Vec::new(),
+            written: 0,
+        };
+        let flat = scratch.vault.sessions_dir().join(format!("{id}.json"));
+        fs::write(&flat, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let reopened = scratch.reopen();
+        let loaded = reopened.load(id).unwrap().unwrap();
+
+        assert_eq!(loaded.messages.len(), 1);
+        assert_eq!(loaded.messages[0].text, "旧消息");
+        assert_eq!(loaded.schema, SCHEMA);
+        assert!(reopened.session_dir(id).unwrap().join("meta.json").exists());
+        assert!(!reopened.flat_path(id).unwrap().exists(), "迁移后旧文件应改名");
+        assert!(reopened.flat_path(id).unwrap().with_extension("json.migrated").exists());
+
+        // 幂等：再打开一次不会重复迁移或丢消息。
+        let again = scratch.reopen().load(id).unwrap().unwrap();
+        assert_eq!(again.messages.len(), 1);
+    }
+
+    #[test]
+    fn checkpoint_stores_partial_text_without_rewriting_segments() {
+        let mut scratch = Scratch::new();
+        let session = scratch.vault.create(Entry::Quick, "流式", 1_000).unwrap();
+        scratch.vault.begin_run(&session.id, "run-1", 1_100).unwrap();
+        scratch.vault.append(&session.id, Role::User, "问题", 1_100).unwrap();
+        let (_, bytes_before) = chunk_totals(&scratch.vault, &session.id);
+        let names = scratch.vault.chunk_names(&session.id).unwrap();
+        let before: Vec<_> = names.iter().map(|name| chunk_modified(&scratch.vault, &session.id, name)).collect();
+
+        scratch.vault.checkpoint(&session.id, "run-1", "已经生成的半句话").unwrap();
+        let after: Vec<_> = names.iter().map(|name| chunk_modified(&scratch.vault, &session.id, name)).collect();
+        assert_eq!(before, after, "半成品不得改动任何消息段");
+
+        let (_, bytes_after) = chunk_totals(&scratch.vault, &session.id);
+        assert_eq!(bytes_before, bytes_after, "半成品不得写进消息段");
+        assert!(scratch.vault.pending_path(&session.id).unwrap().exists());
+
+        let loaded = scratch.reopen().load(&session.id).unwrap().unwrap();
+        assert_eq!(loaded.run.partial, "已经生成的半句话");
+
+        scratch.vault.finish_run(&session.id, RunPhase::Completed, None, 1_200).unwrap();
+        assert!(!scratch.vault.pending_path(&session.id).unwrap().exists(), "终态应清掉半成品");
+    }
+
+    #[test]
+    fn paging_reads_only_the_index_file() {
+        let mut scratch = Scratch::new();
+        for index in 0..25 {
+            let mut session = scratch
+                .vault
+                .create(Entry::Quick, &format!("会话{index}"), 1_000 + index)
+                .expect("建会话");
+            scratch.vault.save(&mut session, 1_000 + index).expect("落盘");
+        }
+        // 重新打开，读统计归零，测量一次分页到底读了什么。
+        let vault = scratch.reopen();
+        assert_eq!(vault.read_stats(), (0, 0));
+
+        let first = vault.page(0, 20).expect("第一页");
+        assert_eq!(first.sessions.len(), 20);
+        assert!(first.has_more, "25 条里还有第 21 条之后的");
+        let (files, _) = vault.read_stats();
+        assert!(files <= 1, "分页只该读 index.json，实际读了 {files} 个文件");
+
+        let second = vault.page(20, 20).expect("第二页");
+        assert_eq!(second.sessions.len(), 5);
+        assert!(!second.has_more);
+    }
+
+    #[test]
+    fn a_missing_index_is_rebuilt_from_meta_files() {
+        let mut scratch = Scratch::new();
+        for index in 0..3 {
+            let mut session = scratch
+                .vault
+                .create(Entry::Explain, &format!("会话{index}"), 500 + index)
+                .expect("建会话");
+            scratch.vault.save(&mut session, 500 + index).expect("落盘");
+        }
+        fs::remove_file(scratch.path.join("index.json")).expect("删掉索引");
+
+        let page = scratch.vault.page(0, 10).expect("重建后分页");
+
+        assert_eq!(page.sessions.len(), 3, "索引缺失时应扫 meta 重建");
+        assert!(scratch.path.join("index.json").exists(), "重建后应写回索引");
+        let reloaded = scratch.vault.page(0, 10).expect("再读一次");
+        assert_eq!(reloaded.sessions, page.sessions);
+    }
+
+    #[test]
+    fn migrating_flat_sessions_first_copies_a_backup() {
+        let scratch = Scratch::new();
+        fs::create_dir_all(scratch.path.join("sessions")).unwrap();
+        let legacy = Session {
+            schema: 1,
+            id: "0123456789ab-00".to_owned(),
+            entry: Entry::Quick,
+            title: "旧会话".to_owned(),
+            revision: 3,
+            created_at: 1_000,
+            updated_at: 2_000,
+            run: Run::default(),
+            messages: vec![Message {
+                role: Role::User,
+                text: "旧消息".to_owned(),
+                at: 1_000,
+                run_id: None,
+                reply_kind: None,
+            }],
+            references: Vec::new(),
+            attachments: Vec::new(),
+            written: 0,
+        };
+        fs::write(
+            scratch.path.join("sessions/0123456789ab-00.json"),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let vault = Vault::open(&scratch.path).expect("升级数据目录");
+
+        let loaded = vault.load("0123456789ab-00").unwrap().expect("迁移后的会话");
+        assert_eq!(loaded.messages.len(), 1);
+
+        let parent = scratch.path.parent().expect("父目录");
+        let backup = fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let own = scratch
+                    .path
+                    .file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                name.starts_with(&format!("{own}.backup-"))
+            })
+            .expect("迁移前应留下备份");
+        let saved = backup.path().join("sessions/0123456789ab-00.json");
+        assert!(saved.exists(), "备份里应保留旧的扁平会话文件");
+    }
+
+    #[test]
+    fn rewrite_replaces_a_message_in_place() {
+        let mut scratch = Scratch::new();
+        let session = scratch.vault.create(Entry::Translate, "重译", 1_000).unwrap();
+        for (index, text) in ["原文", "旧译文", "追问"].iter().enumerate() {
+            scratch
+                .vault
+                .append(&session.id, if index == 0 { Role::User } else { Role::Assistant }, text, 1_100 + index as u64)
+                .unwrap();
+        }
+        let mut loaded = scratch.vault.load(&session.id).unwrap().unwrap();
+        loaded.messages[1].text = "新译文".to_owned();
+        scratch.vault.rewrite(&mut loaded, 1_500).unwrap();
+
+        let reloaded = scratch.reopen().load(&session.id).unwrap().unwrap();
+        assert_eq!(reloaded.messages.len(), 3);
+        assert_eq!(reloaded.messages[1].text, "新译文");
+        assert_eq!(reloaded.messages[2].text, "追问");
+        assert_eq!(reloaded.revision, 5);
+    }
+
+    #[test]
+    fn deleting_writes_a_tombstone_and_hides_the_session() {
+        let mut scratch = Scratch::new();
+        let session = scratch.vault.create(Entry::Search, "待删", 1_000).unwrap();
+        scratch.vault.append(&session.id, Role::User, "问", 1_100).unwrap();
+
+        scratch.vault.delete(&session.id, 2_000).unwrap();
+
+        assert!(scratch.vault.load(&session.id).unwrap().is_none());
+        assert!(!scratch.vault.session_dir(&session.id).unwrap().exists());
+        assert_eq!(scratch.vault.tombstones().unwrap(), vec![session.id.clone()]);
+        assert!(scratch.vault.list().unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn renaming_updates_meta_and_survives_reload() {
+        let mut scratch = Scratch::new();
+        let session = scratch.vault.create(Entry::Explain, "旧标题", 1_000).unwrap();
+        scratch.vault.append(&session.id, Role::User, "问", 1_100).unwrap();
+
+        scratch.vault.rename(&session.id, "新标题", 1_200).unwrap();
+
+        let reloaded = scratch.reopen().load(&session.id).unwrap().unwrap();
+        assert_eq!(reloaded.title, "新标题");
+        assert_eq!(reloaded.messages.len(), 1);
     }
 }

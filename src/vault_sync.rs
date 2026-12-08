@@ -1,0 +1,580 @@
+//! 会话历史的 WebDAV 镜像：只搬运文件，不合并消息内容。
+//!
+//! 冲突口径按设计文档来：段文件一旦封段就是只读的，远端与本地各自新增的段
+//! 互相补齐即可；真正可能冲突的只有会话头（标题、版本号、更新时间）。这里
+//! 的 [`plan`] 只决定「拉、推、删」，具体搬运由 [`crate::webdav`] 的远端层
+//! 执行。版本号是单调的保存次数：远端更大说明对方在这条线上更靠后，本地
+//! 更大说明自己更靠后；两边一样大却不是同一份，就是真的分叉了，本地副本
+//! 另存为冲突会话，不覆盖任何一方。
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::vault::{self, Vault};
+
+/// 远端索引文件的版本号；布局变了才动它。
+pub const INDEX_SCHEMA: u32 = 1;
+/// 索引文件在远端目录里的名字。
+pub const REMOTE_INDEX: &str = "index.json";
+/// 会话文件相对数据目录的位置（本地与远端共用这一套相对路径）。
+fn local_dir(id: &str) -> String {
+    format!("sessions/{id}")
+}
+
+/// 一份会话在索引里的样子。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub revision: u64,
+    pub updated_at: u64,
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub chunks: Vec<String>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deleted: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// 同步索引：id → 会话摘要。只增不改的段文件名也记在这里，下载时不必探测目录。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Index {
+    pub schema: u32,
+    #[serde(default)]
+    pub sessions: BTreeMap<String, Entry>,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Index { schema: INDEX_SCHEMA, sessions: BTreeMap::new() }
+    }
+}
+
+impl Index {
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let index: Index = serde_json::from_slice(bytes)
+            .map_err(|_| "远端会话索引损坏或格式不正确。".to_owned())?;
+        if index.schema != INDEX_SCHEMA {
+            return Err("远端会话索引版本不受支持。".to_owned());
+        }
+        for id in index.sessions.keys() {
+            if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-') {
+                return Err("远端会话索引里有不认识的会话标识。".to_owned());
+            }
+        }
+        Ok(index)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+}
+
+/// 一次同步要做的事。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// 远端更新（或本地缺失），要下载。
+    pub pull: Vec<String>,
+    /// 本地更新（或远端缺失），要上传。
+    pub push: Vec<String>,
+    /// 本地已删除，要删远端。
+    pub remove_remote: Vec<String>,
+    /// 远端已删除，要删本地。
+    pub remove_local: Vec<String>,
+    /// 两边都改过且不是同一条线：保留本地，远端那份也要拉下来留档。
+    pub conflicts: Vec<String>,
+}
+
+impl Plan {
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.pull.is_empty()
+            && self.push.is_empty()
+            && self.remove_remote.is_empty()
+            && self.remove_local.is_empty()
+            && self.conflicts.is_empty()
+    }
+}
+
+/// 按「版本号优先、更新时间次之」决定每个会话谁说了算。
+pub fn plan(local: &Index, remote: &Index) -> Plan {
+    let mut plan = Plan::default();
+    let ids: Vec<&String> = local
+        .sessions
+        .keys()
+        .chain(remote.sessions.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for id in ids {
+        decide(id, local.sessions.get(id), remote.sessions.get(id), &mut plan);
+    }
+    plan
+}
+
+fn decide(id: &str, local: Option<&Entry>, remote: Option<&Entry>, plan: &mut Plan) {
+    let id = id.to_owned();
+    match (local, remote) {
+        (None, None) => {}
+        (Some(_), None) => plan.push.push(id),
+        (None, Some(entry)) => {
+            if !entry.deleted {
+                plan.pull.push(id);
+            }
+        }
+        (Some(local), Some(remote)) => {
+            if local.deleted && remote.deleted {
+                return;
+            }
+            if local.deleted {
+                if local.updated_at >= remote.updated_at {
+                    plan.remove_remote.push(id);
+                } else {
+                    plan.pull.push(id);
+                }
+                return;
+            }
+            if remote.deleted {
+                if remote.updated_at > local.updated_at {
+                    plan.remove_local.push(id);
+                } else {
+                    plan.push.push(id);
+                }
+                return;
+            }
+            if local.revision == remote.revision && local.updated_at == remote.updated_at {
+                return;
+            }
+            if remote.revision > local.revision {
+                plan.pull.push(id);
+                return;
+            }
+            if local.revision > remote.revision {
+                plan.push.push(id);
+                return;
+            }
+            // 版本号一样大却不是同一份：两条线各自保存过一次，谁都不该被覆盖。
+            plan.pull.push(id.clone());
+            plan.conflicts.push(id);
+        }
+    }
+}
+
+/// 把本地会话头 + 墓碑整理成索引；`device` 记下这些会话最后是这台机器写的。
+pub fn local_index(vault: &Vault, device: &str) -> vault::Result<Index> {
+    let mut index = Index::default();
+    for manifest in vault.manifests()? {
+        index.sessions.insert(
+            manifest.id.clone(),
+            Entry {
+                revision: manifest.revision,
+                updated_at: manifest.updated_at,
+                device: device.to_owned(),
+                chunks: manifest.chunks,
+                attachments: manifest.attachments,
+                deleted: false,
+            },
+        );
+    }
+    for (id, deleted_at) in vault.tombstone_times()? {
+        let entry = index.sessions.entry(id).or_default();
+        entry.deleted = true;
+        entry.updated_at = entry.updated_at.max(deleted_at);
+    }
+    Ok(index)
+}
+
+/// 合并两份索引：同一条线取版本大的，分叉时两边都留着（本地为准）。
+pub fn merge(local: &Index, remote: &Index) -> Index {
+    let mut merged = local.clone();
+    for (id, entry) in &remote.sessions {
+        match merged.sessions.get(id) {
+            None => {
+                merged.sessions.insert(id.clone(), entry.clone());
+            }
+            Some(current) => {
+                let take = if entry.deleted || current.deleted {
+                    entry.deleted && entry.updated_at > current.updated_at
+                } else {
+                    entry.revision > current.revision
+                };
+                if take {
+                    merged.sessions.insert(id.clone(), entry.clone());
+                }
+            }
+        }
+    }
+    merged
+}
+
+/// 远端文件的最小子集：同步只用到这三个动作。
+pub trait RemoteFiles {
+    fn get(&mut self, path: &str) -> Result<Option<Vec<u8>>, String>;
+    fn put(&mut self, path: &str, bytes: &[u8]) -> Result<(), String>;
+    fn delete(&mut self, path: &str) -> Result<(), String>;
+}
+
+impl RemoteFiles for crate::dav::Dav {
+    fn get(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        self.get(path)
+    }
+
+    fn put(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        self.put(path, bytes)
+    }
+
+    fn delete(&mut self, path: &str) -> Result<(), String> {
+        self.delete(path)
+    }
+}
+
+/// 一次同步的结果，用来给界面报数。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub pushed: usize,
+    pub pulled: usize,
+    pub removed: usize,
+    /// 分叉时另存的副本标识。
+    pub conflicts: Vec<String>,
+}
+
+/// 把本地会话镜像到远端，再把远端别人的会话拉回来。
+pub fn sync(
+    vault: &mut Vault,
+    remote: &mut dyn RemoteFiles,
+    device: &str,
+    at: u64,
+) -> Result<Report, String> {
+    let remote_index = match remote.get(REMOTE_INDEX)? {
+        Some(bytes) => Index::decode(&bytes)?,
+        None => Index::default(),
+    };
+    let local = local_index(vault, device).map_err(|error| error.to_string())?;
+    let plan = plan(&local, &remote_index);
+    let mut report = Report::default();
+
+    // 分叉：本地这次保存另存为副本，原标识跟随远端，才不会再撞第二次。
+    for id in &plan.conflicts {
+        if let Ok(Some(copy)) = vault.copy_session(id, at) {
+            report.conflicts.push(copy);
+        }
+        vault.drop_session(id).map_err(|error| error.to_string())?;
+    }
+    for id in &plan.pull {
+        let Some(entry) = remote_index.sessions.get(id) else { continue };
+        pull_files(vault, remote, id, entry)?;
+        report.pulled += 1;
+    }
+    for id in &plan.remove_local {
+        vault.drop_session(id).map_err(|error| error.to_string())?;
+        report.removed += 1;
+    }
+    for id in &plan.push {
+        push_files(vault, remote, id)?;
+        report.pushed += 1;
+    }
+    for id in &plan.remove_remote {
+        let Some(entry) = remote_index.sessions.get(id) else { continue };
+        for file in session_files(id, entry) {
+            remote.delete(&remote_path(&file))?;
+        }
+        report.removed += 1;
+    }
+
+    let updated = local_index(vault, device).map_err(|error| error.to_string())?;
+    let merged = merge(&updated, &remote_index);
+    remote.put(REMOTE_INDEX, &merged.encode())?;
+    Ok(report)
+}
+
+fn remote_path(relative: &str) -> String {
+    format!("vault/{relative}")
+}
+
+/// 一个会话由哪些文件组成（相对数据目录的路径）。
+fn session_files(id: &str, entry: &Entry) -> Vec<String> {
+    let base = local_dir(id);
+    let mut files = Vec::new();
+    for chunk in &entry.chunks {
+        files.push(format!("{base}/chunks/{chunk}"));
+    }
+    files.extend(entry.attachments.iter().cloned());
+    files.push(format!("{base}/meta.json"));
+    files
+}
+
+fn push_files(vault: &Vault, remote: &mut dyn RemoteFiles, id: &str) -> Result<(), String> {
+    let Some(manifest) = vault.manifest(id).map_err(|error| error.to_string())? else {
+        return Ok(());
+    };
+    let entry = Entry {
+        revision: manifest.revision,
+        updated_at: manifest.updated_at,
+        chunks: manifest.chunks,
+        attachments: manifest.attachments,
+        ..Entry::default()
+    };
+    for file in session_files(id, &entry) {
+        let Some(bytes) = vault.read_relative(&file).map_err(|error| error.to_string())? else {
+            continue;
+        };
+        remote.put(&remote_path(&file), &bytes)?;
+    }
+    Ok(())
+}
+
+fn pull_files(
+    vault: &Vault,
+    remote: &mut dyn RemoteFiles,
+    id: &str,
+    entry: &Entry,
+) -> Result<(), String> {
+    // 段文件是不可变的：本地已经有了就不必再下载。
+    for file in session_files(id, entry) {
+        let keep = file.ends_with("meta.json") == false
+            && vault
+                .read_relative(&file)
+                .map_err(|error| error.to_string())?
+                .is_some();
+        if keep {
+            continue;
+        }
+        if let Some(bytes) = remote.get(&remote_path(&file))? {
+            vault
+                .write_relative(&file, &bytes)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::Role;
+
+    fn entry(revision: u64, updated_at: u64, device: &str) -> Entry {
+        Entry { revision, updated_at, device: device.to_owned(), ..Entry::default() }
+    }
+
+    fn deleted(updated_at: u64) -> Entry {
+        Entry { deleted: true, updated_at, ..Entry::default() }
+    }
+
+    fn index(items: &[(&str, Entry)]) -> Index {
+        let mut index = Index::default();
+        for (id, entry) in items {
+            index.sessions.insert((*id).to_owned(), entry.clone());
+        }
+        index
+    }
+
+    #[test]
+    fn a_new_local_session_is_pushed() {
+        let plan = plan(&index(&[("aaaa", entry(1, 100, "a"))]), &Index::default());
+        assert_eq!(plan.push, ["aaaa"]);
+        assert!(plan.pull.is_empty());
+    }
+
+    #[test]
+    fn a_new_remote_session_is_pulled() {
+        let plan = plan(&Index::default(), &index(&[("bbbb", entry(3, 300, "b"))]));
+        assert_eq!(plan.pull, ["bbbb"]);
+        assert!(plan.push.is_empty());
+    }
+
+    #[test]
+    fn the_further_along_line_wins() {
+        let local = index(&[("cccc", entry(2, 200, "a"))]);
+        let remote = index(&[("cccc", entry(5, 400, "b"))]);
+        assert_eq!(plan(&local, &remote).pull, ["cccc"]);
+        assert_eq!(plan(&remote, &local).push, ["cccc"]);
+    }
+
+    #[test]
+    fn same_revision_from_two_devices_is_a_conflict() {
+        let local = index(&[("dddd", entry(4, 400, "a"))]);
+        let remote = index(&[("dddd", entry(4, 401, "b"))]);
+        let plan = plan(&local, &remote);
+        assert_eq!(plan.conflicts, ["dddd"]);
+        assert_eq!(plan.pull, ["dddd"], "远端那份要拉下来留档");
+    }
+
+    #[test]
+    fn identical_entries_do_nothing() {
+        let local = index(&[("eeee", entry(7, 700, "a"))]);
+        let plan = plan(&local, &local);
+        assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn a_local_delete_removes_the_remote_copy() {
+        let local = index(&[("ffff", deleted(900))]);
+        let remote = index(&[("ffff", entry(3, 800, "b"))]);
+        assert_eq!(plan(&local, &remote).remove_remote, ["ffff"]);
+    }
+
+    #[test]
+    fn a_remote_delete_removes_the_local_copy() {
+        let local = index(&[("9999", entry(3, 800, "a"))]);
+        let remote = index(&[("9999", deleted(900))]);
+        assert_eq!(plan(&local, &remote).remove_local, ["9999"]);
+    }
+
+    #[test]
+    fn editing_after_a_remote_delete_brings_the_session_back() {
+        let local = index(&[("8888", entry(4, 950, "a"))]);
+        let remote = index(&[("8888", deleted(900))]);
+        assert_eq!(plan(&local, &remote).push, ["8888"]);
+    }
+
+    #[test]
+    fn merging_takes_the_newer_entry_and_keeps_both_when_forked() {
+        let merged = merge(
+            &index(&[("7777", entry(2, 200, "a"))]),
+            &index(&[("7777", entry(3, 300, "b")), ("6666", entry(1, 100, "b"))]),
+        );
+        assert_eq!(merged.sessions["7777"].revision, 3);
+        assert_eq!(merged.sessions["6666"].device, "b");
+    }
+
+    #[test]
+    fn local_index_carries_sessions_and_tombstones() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai-tool-sync-{}-{}",
+            std::process::id(),
+            vault::now_millis()
+        ));
+        let mut store = Vault::open(&dir).expect("打开数据目录");
+        let kept = store.create(vault::Entry::Quick, "保留", 1_000).unwrap();
+        let gone = store.create(vault::Entry::Quick, "删掉", 1_001).unwrap();
+        store.delete(&gone.id, 2_000).unwrap();
+
+        let index = local_index(&store, "dev-a").expect("整理索引");
+
+        assert_eq!(index.sessions[&kept.id].revision, 1);
+        assert!(!index.sessions[&kept.id].deleted);
+        assert_eq!(index.sessions[&kept.id].device, "dev-a");
+        assert!(index.sessions[&gone.id].deleted);
+        assert_eq!(index.sessions[&gone.id].updated_at, 2_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        files: BTreeMap<String, Vec<u8>>,
+    }
+
+    impl RemoteFiles for Fake {
+        fn get(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.files.get(path).cloned())
+        }
+
+        fn put(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+            self.files.insert(path.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+
+        fn delete(&mut self, path: &str) -> Result<(), String> {
+            self.files.remove(path);
+            Ok(())
+        }
+    }
+
+    fn vault_at(tag: &str) -> (std::path::PathBuf, Vault) {
+        let dir = std::env::temp_dir().join(format!(
+            "ai-tool-sync-{tag}-{}-{}",
+            std::process::id(),
+            vault::now_millis()
+        ));
+        let store = Vault::open(&dir).expect("打开数据目录");
+        (dir, store)
+    }
+
+    fn ask(store: &mut Vault, text: &str, at: u64) -> String {
+        let session = store.create(vault::Entry::Quick, text, at).unwrap();
+        store.append(&session.id, Role::User, text, at).unwrap();
+        session.id
+    }
+
+    #[test]
+    fn sessions_travel_between_two_devices() {
+        let mut remote = Fake::default();
+        let (dir_a, mut a) = vault_at("a");
+        let (dir_b, mut b) = vault_at("b");
+        let id = ask(&mut a, "你好", 1_000);
+
+        let device_a = a.device().to_owned();
+        sync(&mut a, &mut remote, &device_a, 2_000).expect("上传");
+        let device_b = b.device().to_owned();
+        let report = sync(&mut b, &mut remote, &device_b, 2_100).expect("下载");
+
+        assert_eq!(report.pulled, 1);
+        let loaded = b.load(&id).unwrap().expect("会话应已存在");
+        assert_eq!(loaded.messages.len(), 1);
+        assert_eq!(loaded.messages[0].text, "你好");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn a_local_delete_travels_to_the_other_device() {
+        let mut remote = Fake::default();
+        let (dir_a, mut a) = vault_at("c");
+        let (dir_b, mut b) = vault_at("d");
+        let id = ask(&mut a, "会消失", 1_000);
+        let device_a = a.device().to_owned();
+        let device_b = b.device().to_owned();
+        sync(&mut a, &mut remote, &device_a, 2_000).unwrap();
+        sync(&mut b, &mut remote, &device_b, 2_100).unwrap();
+
+        a.delete(&id, 3_000).unwrap();
+        sync(&mut a, &mut remote, &device_a, 3_100).unwrap();
+        let report = sync(&mut b, &mut remote, &device_b, 3_200).unwrap();
+
+        assert_eq!(report.removed, 1);
+        assert!(b.load(&id).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn both_devices_saving_at_the_same_revision_keeps_both() {
+        let mut remote = Fake::default();
+        let (dir_a, mut a) = vault_at("e");
+        let (dir_b, mut b) = vault_at("f");
+        let id = ask(&mut a, "原始", 1_000);
+        let device_a = a.device().to_owned();
+        let device_b = b.device().to_owned();
+        sync(&mut a, &mut remote, &device_a, 2_000).unwrap();
+        sync(&mut b, &mut remote, &device_b, 2_100).unwrap();
+
+        // 两边各自保存一次，版本号会一样大：这时谁都不该覆盖谁。
+        a.append(&id, Role::User, "甲补充", 3_000).unwrap();
+        b.append(&id, Role::User, "乙补充", 3_500).unwrap();
+        sync(&mut a, &mut remote, &device_a, 4_000).unwrap();
+        let report = sync(&mut b, &mut remote, &device_b, 4_100).unwrap();
+
+        assert_eq!(report.conflicts.len(), 1, "同版本不同内容应判为分叉");
+        let copy = &report.conflicts[0];
+        let kept = b.load(copy).unwrap().expect("本地那份要留下");
+        assert!(kept.title.ends_with("（冲突副本）"));
+        assert!(kept.messages.iter().any(|message| message.text == "乙补充"));
+        let original = b.load(&id).unwrap().expect("原标识跟随远端");
+        assert!(original.messages.iter().any(|message| message.text == "甲补充"));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn decoding_rejects_foreign_schemas_and_odd_ids() {
+        assert!(Index::decode(br#"{"schema":99,"sessions":{}}"#).is_err());
+        assert!(Index::decode(br#"{"schema":1,"sessions":{"../evil":{}}}"#).is_err());
+        assert!(Index::decode(Index::default().encode().as_slice()).is_ok());
+    }
+}
