@@ -257,6 +257,7 @@ document.addEventListener('change', ({target}) => {
   }
 });
 document.addEventListener('keydown',(event) => {
+  if (event.key==='Escape' && document.querySelector('.select-wrap > select:is(:open)')) return;
   const key=/^[a-z0-9]$|^F(?:[1-9]|10|11)$/i.test(event.key)?event.key.toUpperCase():
     /^Digit[0-9]$/.test(event.code)?event.code.slice(-1):'';
   const combination=key&&(event.ctrlKey||event.altKey)&&!event.metaKey&&!event.getModifierState('AltGraph')?

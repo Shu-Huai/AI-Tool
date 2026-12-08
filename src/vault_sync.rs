@@ -7,7 +7,7 @@
 //! 更大说明自己更靠后；两边一样大却不是同一份，就是真的分叉了，本地副本
 //! 另存为冲突会话，不覆盖任何一方。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,8 @@ pub struct Entry {
     pub attachments: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub deleted: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    tombstone_published: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -63,7 +65,7 @@ impl Index {
             return Err("远端会话索引版本不受支持。".to_owned());
         }
         for id in index.sessions.keys() {
-            if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-') {
+            if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) || byte == b'-') {
                 return Err("远端会话索引里有不认识的会话标识。".to_owned());
             }
         }
@@ -101,14 +103,14 @@ impl Plan {
     }
 }
 
-/// 按「版本号优先、更新时间次之」决定每个会话谁说了算。
+/// 删除优先于版本号；其余会话按版本号决定搬运方向。
 pub fn plan(local: &Index, remote: &Index) -> Plan {
     let mut plan = Plan::default();
     let ids: Vec<&String> = local
         .sessions
         .keys()
         .chain(remote.sessions.keys())
-        .collect::<std::collections::BTreeSet<_>>()
+        .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     for id in ids {
@@ -121,9 +123,17 @@ fn decide(id: &str, local: Option<&Entry>, remote: Option<&Entry>, plan: &mut Pl
     let id = id.to_owned();
     match (local, remote) {
         (None, None) => {}
-        (Some(_), None) => plan.push.push(id),
+        (Some(entry), None) => {
+            if entry.deleted {
+                plan.remove_remote.push(id);
+            } else {
+                plan.push.push(id);
+            }
+        }
         (None, Some(entry)) => {
-            if !entry.deleted {
+            if entry.deleted {
+                plan.remove_local.push(id);
+            } else {
                 plan.pull.push(id);
             }
         }
@@ -132,19 +142,11 @@ fn decide(id: &str, local: Option<&Entry>, remote: Option<&Entry>, plan: &mut Pl
                 return;
             }
             if local.deleted {
-                if local.updated_at >= remote.updated_at {
-                    plan.remove_remote.push(id);
-                } else {
-                    plan.pull.push(id);
-                }
+                plan.remove_remote.push(id);
                 return;
             }
             if remote.deleted {
-                if remote.updated_at > local.updated_at {
-                    plan.remove_local.push(id);
-                } else {
-                    plan.push.push(id);
-                }
+                plan.remove_local.push(id);
                 return;
             }
             if local.revision == remote.revision && local.updated_at == remote.updated_at {
@@ -178,13 +180,12 @@ pub fn local_index(vault: &Vault, device: &str) -> vault::Result<Index> {
                 chunks: manifest.chunks,
                 attachments: manifest.attachments,
                 deleted: false,
+                tombstone_published: false,
             },
         );
     }
     for (id, deleted_at) in vault.tombstone_times()? {
-        let entry = index.sessions.entry(id).or_default();
-        entry.deleted = true;
-        entry.updated_at = entry.updated_at.max(deleted_at);
+        index.sessions.insert(id, deleted_entry(deleted_at, false));
     }
     Ok(index)
 }
@@ -197,19 +198,22 @@ pub fn merge(local: &Index, remote: &Index) -> Index {
             None => {
                 merged.sessions.insert(id.clone(), entry.clone());
             }
-            Some(current) => {
-                let take = if entry.deleted || current.deleted {
-                    entry.deleted && entry.updated_at > current.updated_at
-                } else {
-                    entry.revision > current.revision
-                };
-                if take {
-                    merged.sessions.insert(id.clone(), entry.clone());
-                }
+            Some(current) if current.deleted && entry.deleted => {
+                let updated_at = current.updated_at.max(entry.updated_at);
+                let published = current.tombstone_published || entry.tombstone_published;
+                merged.sessions.insert(id.clone(), deleted_entry(updated_at, published));
             }
+            Some(current) if entry.deleted || (!current.deleted && entry.revision > current.revision) => {
+                merged.sessions.insert(id.clone(), entry.clone());
+            }
+            Some(_) => {}
         }
     }
     merged
+}
+
+fn deleted_entry(updated_at: u64, tombstone_published: bool) -> Entry {
+    Entry { updated_at, deleted: true, tombstone_published, ..Entry::default() }
 }
 
 /// 远端文件的最小子集：同步只用到这三个动作。
@@ -250,13 +254,25 @@ pub fn sync(
     device: &str,
     at: u64,
 ) -> Result<Report, String> {
-    let remote_index = match remote.get(REMOTE_INDEX)? {
-        Some(bytes) => Index::decode(&bytes)?,
-        None => Index::default(),
-    };
+    let original = read_index(remote)?;
+    let mut remote_index = original.clone();
     let local = local_index(vault, device).map_err(|error| error.to_string())?;
-    let plan = plan(&local, &remote_index);
     let mut report = Report::default();
+    let candidates = local.sessions.keys().chain(original.sessions.keys()).collect::<BTreeSet<_>>();
+
+    // A stale writer may replace index.json. Check a separate, permanent marker
+    // before using an active entry from either device's index.
+    for id in candidates {
+        let here = local.sessions.get(id);
+        let there = original.sessions.get(id);
+        if let Some(deleted) = reconcile_deletion(vault, remote, id, here, there, false)? {
+            report.removed += usize::from(here.is_some_and(|entry| !entry.deleted)
+                || there.is_some_and(|entry| !entry.deleted));
+            remote_index.sessions.insert(id.clone(), deleted);
+        }
+    }
+    let plan = plan(&local, &remote_index);
+    let mut transfer_errors = BTreeMap::new();
 
     // 分叉：本地这次保存另存为副本，原标识跟随远端，才不会再撞第二次。
     for id in &plan.conflicts {
@@ -267,29 +283,115 @@ pub fn sync(
     }
     for id in &plan.pull {
         let Some(entry) = remote_index.sessions.get(id) else { continue };
-        pull_files(vault, remote, id, entry)?;
-        report.pulled += 1;
-    }
-    for id in &plan.remove_local {
-        vault.drop_session(id).map_err(|error| error.to_string())?;
-        report.removed += 1;
+        match pull_files(vault, remote, id, entry) {
+            Ok(()) => report.pulled += 1,
+            Err(error) => { transfer_errors.insert(id, error); }
+        }
     }
     for id in &plan.push {
-        push_files(vault, remote, id)?;
-        report.pushed += 1;
-    }
-    for id in &plan.remove_remote {
-        let Some(entry) = remote_index.sessions.get(id) else { continue };
-        for file in session_files(id, entry) {
-            remote.delete(&remote_path(&file))?;
+        match push_files(vault, remote, id) {
+            Ok(()) => report.pushed += 1,
+            Err(error) => { transfer_errors.insert(id, error); }
         }
-        report.removed += 1;
     }
 
+    // A peer can delete while this device is transferring a session. Recheck
+    // before publishing, and remove anything uploaded after the peer's DELETE.
     let updated = local_index(vault, device).map_err(|error| error.to_string())?;
-    let merged = merge(&updated, &remote_index);
-    remote.put(REMOTE_INDEX, &merged.encode())?;
+    let after_transfer = plan.pull.iter().chain(&plan.push)
+        .chain(updated.sessions.iter().filter_map(|(id, entry)| {
+            (entry.deleted && !remote_index.sessions.get(id).is_some_and(|remote| remote.deleted))
+                .then_some(id)
+        }))
+        .collect::<BTreeSet<_>>();
+    let pushed = plan.push.iter().collect::<BTreeSet<_>>();
+    let pulled = plan.pull.iter().collect::<BTreeSet<_>>();
+    for id in after_transfer {
+        if let Some(deleted) = reconcile_deletion(
+            vault, remote, id, updated.sessions.get(id), remote_index.sessions.get(id), pushed.contains(id),
+        )? {
+            if transfer_errors.remove(id).is_none() {
+                report.pushed -= usize::from(pushed.contains(id));
+                report.pulled -= usize::from(pulled.contains(id));
+            }
+            report.removed += 1;
+            remote_index.sessions.insert(id.clone(), deleted);
+        }
+    }
+    if let Some(error) = transfer_errors.into_values().next() {
+        return Err(error);
+    }
+
+    if report.pulled > 0 || !report.conflicts.is_empty() {
+        vault.rebuild_index().map_err(|error| error.to_string())?;
+    }
+    let latest = read_index(remote)?;
+    let merged = merge(&merge(&updated, &remote_index), &latest);
+    if merged != latest {
+        remote.put(REMOTE_INDEX, &merged.encode())?;
+    }
     Ok(report)
+}
+
+fn read_index(remote: &mut dyn RemoteFiles) -> Result<Index, String> {
+    match remote.get(REMOTE_INDEX)? {
+        Some(bytes) => Index::decode(&bytes),
+        None => Ok(Index::default()),
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Tombstone {
+    id: String,
+    deleted_at: u64,
+}
+
+fn reconcile_deletion(
+    vault: &mut Vault,
+    remote: &mut dyn RemoteFiles,
+    id: &str,
+    local: Option<&Entry>,
+    listed: Option<&Entry>,
+    pushed: bool,
+) -> Result<Option<Entry>, String> {
+    let indexed = listed.filter(|entry| entry.deleted);
+    let published = indexed.is_some_and(|entry| entry.tombstone_published);
+    let local_deleted = local.filter(|entry| entry.deleted);
+    if let Some(entry) = indexed.filter(|_| published && local_deleted.is_some() && !pushed) {
+        if vault.has_session_files(id).map_err(|error| error.to_string())? {
+            vault.delete(id, entry.updated_at).map_err(|error| error.to_string())?;
+        }
+        return Ok(Some(entry.clone()));
+    }
+    let path = remote_path(&format!("tombstones/{id}.json"));
+    let marker = match remote.get(&path)? {
+        Some(bytes) => {
+            let marker: Tombstone = serde_json::from_slice(&bytes)
+                .map_err(|_| "远端会话删除记录损坏。".to_owned())?;
+            if marker.id != id {
+                return Err("远端会话删除记录与会话标识不匹配。".to_owned());
+            }
+            Some(marker)
+        }
+        None => None,
+    };
+    let deleted_at = local_deleted.map(|entry| entry.updated_at)
+        .into_iter()
+        .chain(indexed.map(|entry| entry.updated_at))
+        .chain(marker.as_ref().map(|marker| marker.deleted_at))
+        .max();
+    let Some(deleted_at) = deleted_at else { return Ok(None) };
+    vault.delete(id, deleted_at).map_err(|error| error.to_string())?;
+    if marker.is_none() {
+        let marker = Tombstone { id: id.to_owned(), deleted_at };
+        let bytes = serde_json::to_vec(&marker).map_err(|error| error.to_string())?;
+        remote.put(&path, &bytes)?;
+    }
+    if !published || pushed || local.is_some_and(|entry| !entry.deleted) {
+        // Delete the per-session collection, including files absent from a stale index.
+        remote.delete(&remote_path(&local_dir(id)))?;
+    }
+    Ok(Some(deleted_entry(deleted_at, true)))
 }
 
 fn remote_path(relative: &str) -> String {
@@ -427,10 +529,13 @@ mod tests {
     }
 
     #[test]
-    fn editing_after_a_remote_delete_brings_the_session_back() {
+    fn a_newer_edit_never_replaces_a_tombstone() {
         let local = index(&[("8888", entry(4, 950, "a"))]);
         let remote = index(&[("8888", deleted(900))]);
-        assert_eq!(plan(&local, &remote).push, ["8888"]);
+        assert_eq!(plan(&local, &remote).remove_local, ["8888"]);
+        assert_eq!(plan(&remote, &local).remove_remote, ["8888"]);
+        assert!(merge(&local, &remote).sessions["8888"].deleted);
+        assert!(merge(&remote, &local).sessions["8888"].deleted);
     }
 
     #[test]
@@ -468,6 +573,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         files: BTreeMap<String, Vec<u8>>,
+        delete_during_put: Option<String>,
+        fail_delete_once: bool,
     }
 
     impl RemoteFiles for Fake {
@@ -476,12 +583,24 @@ mod tests {
         }
 
         fn put(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+            if let Some(id) = self.delete_during_put.as_ref().filter(|id| {
+                path == format!("vault/sessions/{id}/meta.json")
+            }).cloned() {
+                self.delete_during_put = None;
+                let marker = Tombstone { id: id.clone(), deleted_at: 2_000 };
+                self.files.insert(format!("vault/tombstones/{id}.json"), serde_json::to_vec(&marker).unwrap());
+                self.delete(&format!("vault/sessions/{id}"))?;
+            }
             self.files.insert(path.to_owned(), bytes.to_vec());
             Ok(())
         }
 
         fn delete(&mut self, path: &str) -> Result<(), String> {
-            self.files.remove(path);
+            if std::mem::take(&mut self.fail_delete_once) {
+                return Err("模拟服务器暂未删除".to_owned());
+            }
+            let collection = format!("{path}/");
+            self.files.retain(|file, _| file != path && !file.starts_with(&collection));
             Ok(())
         }
     }
@@ -532,15 +651,63 @@ mod tests {
         let device_b = b.device().to_owned();
         sync(&mut a, &mut remote, &device_a, 2_000).unwrap();
         sync(&mut b, &mut remote, &device_b, 2_100).unwrap();
+        let stale_index = remote.files[REMOTE_INDEX].clone();
+        let unindexed = format!("vault/sessions/{id}/attachments/run-1/orphan.bin");
+        remote.put(&unindexed, b"orphan").unwrap();
+        b.close_slot(vault::Entry::Quick, &id, 2_200).unwrap();
+        b.append(&id, Role::User, "断网时继续", 3_150).unwrap();
 
         a.delete(&id, 3_000).unwrap();
         sync(&mut a, &mut remote, &device_a, 3_100).unwrap();
+        assert!(!remote.files.keys().any(|path| path.starts_with(&format!("vault/sessions/{id}/"))));
+        assert!(Index::decode(&remote.files[REMOTE_INDEX]).unwrap().sessions[&id].deleted);
+        // 另一台设备可能在删除后提交了先前读到的远端索引。
+        remote.put(REMOTE_INDEX, &stale_index).unwrap();
         let report = sync(&mut b, &mut remote, &device_b, 3_200).unwrap();
 
         assert_eq!(report.removed, 1);
         assert!(b.load(&id).unwrap().is_none());
+        assert_eq!(b.tombstone_times().unwrap(), [(id.clone(), 3_000)]);
+        assert!(b.page(0, 10).unwrap().sessions.is_empty());
+        assert!(b.slot(vault::Entry::Quick).unwrap().is_none());
+        assert!(Index::decode(&remote.files[REMOTE_INDEX]).unwrap().sessions[&id].deleted);
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn a_delete_between_a_push_and_index_publication_removes_the_late_upload() {
+        let (dir, mut store) = vault_at("concurrent-delete");
+        let id = ask(&mut store, "最后一次上传", 1_000);
+        let mut remote = Fake { delete_during_put: Some(id.clone()), ..Fake::default() };
+        let report = sync(&mut store, &mut remote, "device-a", 2_100).unwrap();
+
+        assert_eq!(report.pushed, 0);
+        assert_eq!(report.removed, 1);
+        assert!(store.is_deleted(&id));
+        assert!(!store.has_session_files(&id).unwrap());
+        assert!(!remote.files.keys().any(|path| path.starts_with(&format!("vault/sessions/{id}/"))));
+        assert!(Index::decode(&remote.files[REMOTE_INDEX]).unwrap().sessions[&id].deleted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_remote_delete_keeps_the_marker_and_retries_the_collection() {
+        let (dir, mut store) = vault_at("retry-delete");
+        let id = ask(&mut store, "待删", 1_000);
+        let mut remote = Fake::default();
+        sync(&mut store, &mut remote, "device-a", 1_100).unwrap();
+        let collection = format!("vault/sessions/{id}");
+        store.delete(&id, 2_000).unwrap();
+        remote.fail_delete_once = true;
+
+        assert!(sync(&mut store, &mut remote, "device-a", 2_100).is_err());
+        assert!(remote.files.contains_key(&format!("{collection}/meta.json")));
+        assert!(remote.files.contains_key(&format!("vault/tombstones/{id}.json")));
+        sync(&mut store, &mut remote, "device-a", 2_200).unwrap();
+        assert!(!remote.files.contains_key(&format!("{collection}/meta.json")));
+        assert!(Index::decode(&remote.files[REMOTE_INDEX]).unwrap().sessions[&id].deleted);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

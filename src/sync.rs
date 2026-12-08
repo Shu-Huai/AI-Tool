@@ -120,7 +120,10 @@ impl Controller {
             match outcome {
                 Ok(status) | Err(status) => self.set_status(&status),
             }
-            self.due.set(self.device.borrow().config.enabled.then(|| Instant::now() + next_delay));
+            let next = Instant::now() + next_delay;
+            self.due.set(self.device.borrow().config.enabled.then(|| {
+                self.due.get().map_or(next, |queued| queued.min(next))
+            }));
             return true;
         }
         if !self.running.get() && self.due.get().is_some_and(|due| due <= Instant::now()) {

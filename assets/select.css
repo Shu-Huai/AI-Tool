@@ -60,9 +60,10 @@
     scrollbar-color: var(--scroll-thumb, var(--field)) transparent;
     border: 1px solid var(--field, var(--line));
     border-radius: 10px;
-    background: var(--surface);
+    background: var(--glass, var(--surface));
+    backdrop-filter: blur(16px);
     color: var(--ink);
-    box-shadow: 0 6px 22px color-mix(in srgb, var(--ink) 14%, transparent);
+    box-shadow: var(--elevation-popup, 0 6px 22px color-mix(in srgb, var(--ink) 14%, transparent));
   }
   .select-wrap option {
     display: flex;

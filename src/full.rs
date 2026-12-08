@@ -206,7 +206,7 @@ fn load_older(app: &App, message: &serde_json::Value) {
         let Some(session) = current.as_mut().filter(|session| session.id == id) else {
             return;
         };
-        let html = session_messages(session, &transcript.messages);
+        let html = messages_html(session, &transcript.messages);
         let mut merged = transcript.messages;
         let mut messages = std::mem::take(&mut session.messages);
         merged.append(&mut messages);
@@ -245,11 +245,23 @@ pub fn update_references(app: &App, run: u64, references: &[vault::Reference]) {
 pub fn new_session(app: &App) {
     app.full.current.replace(None);
     app.full.session.replace(None);
+    app.full.before.replace(None);
     app.audience.borrow_mut().release("full");
     set_running(app, false);
     show(app, "新建会话", &design::welcome());
     render_history(app);
     app.full.run_script("document.getElementById('draft').focus();");
+}
+
+pub fn current_id(app: &App) -> Option<String> {
+    app.full.current.borrow().clone()
+}
+
+pub fn forget_deleted(app: &App, id: &str) {
+    app.full.run_script(&format!("window.forgetDraft({});", serde_json::json!(id)));
+    if app.full.current.borrow().as_deref() == Some(id) {
+        new_session(app);
+    }
 }
 
 /// 流式增量到了：把当前会话连同这段还在长的正文一起重画。
@@ -309,6 +321,14 @@ pub fn handle(app: &App, message: &serde_json::Value) {
         }
         Some("older") => load_older(app, message),
         Some("new") => new_session(app),
+        Some("delete-session") => {
+            if let Some(id) = message["id"].as_str().filter(|id| current_id(app).as_deref() == Some(*id)) {
+                match app.delete_conversation(id) {
+                    Ok(()) => notice(app, "会话已删除。"),
+                    Err(error) => notice(app, &error),
+                }
+            }
+        }
         Some("pick-attachments") => app.pick_attachments("full", message),
         Some("stop") => unsafe { app.cancel_from("full"); },
         Some("settings") => open_settings(app),
@@ -631,7 +651,7 @@ pub fn translation_turn(original: &str, direction: Option<&vault::TranslationDir
 
 /// 右侧对话的流式内容、来源和终态接在消息列表后面。
 pub fn transcript_html(session: &Session, current_reply: Option<&str>) -> String {
-    let mut out = session_messages(session, &session.messages);
+    let mut out = messages_html(session, &session.messages);
     if let Some(reply_html) = current_reply {
         out.push_str(reply_html);
         return out;
@@ -657,11 +677,11 @@ pub fn transcript_html(session: &Session, current_reply: Option<&str>) -> String
 }
 
 fn transcript_for_live(session: &Session, reply_html: &str, live: &crate::live::Live) -> String {
-    if let Some((direction, round)) = &live.translation {
+    if let Some((_, round)) = &live.translation {
         if let Some((question, next)) = crate::session::translation_turn(session, round) {
-            let mut html = session_messages(session, &session.messages[..question]);
-            html.push_str(&translation_turn(&session.messages[question].text, Some(direction), reply_html, round));
-            html.push_str(&session_messages(session, &session.messages[next..]));
+            let mut html = messages_html(session, &session.messages[..=question]);
+            html.push_str(reply_html);
+            html.push_str(&messages_html(session, &session.messages[next..]));
             return html;
         }
     }
@@ -739,8 +759,9 @@ pub fn reply(text: &str, sources: &[&vault::Reference], run: &str, progress: Opt
         String::new()
     };
     format!(
-        "<div class=\"assistant-row\"><span class=\"mark\"></span>\
-         <div class=\"response{style}\">{lookup}<div class=\"answer-text\">{answer}</div>{note}{toolbar}</div></div>"
+        "<div class=\"assistant-row\">{}\
+         <div class=\"response{style}\">{lookup}<div class=\"answer-text\">{answer}</div>{note}{toolbar}</div></div>",
+        design::mark()
     )
 }
 
@@ -764,15 +785,8 @@ fn show(app: &App, title: &str, html: &str) {
     let title = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".to_owned());
     let html = serde_json::to_string(html).unwrap_or_else(|_| "\"\"".to_owned());
     let id = serde_json::to_string(&*app.full.current.borrow()).unwrap_or_else(|_| "null".to_owned());
-    let kind = app.full.session.borrow().as_ref().map_or("", |session| match session.entry {
-        Entry::Translate => "翻译",
-        Entry::Search => "搜索",
-        Entry::Explain => "解释",
-        Entry::Quick => "",
-    });
-    let kind = serde_json::Value::String(kind.to_owned());
     app.full
-        .run_script(&format!("window.setConversation({title},{html},{id},{kind});"));
+        .run_script(&format!("window.setConversation({title},{html},{id});"));
 }
 
 #[cfg(test)]
@@ -927,16 +941,17 @@ mod tests {
     }
 
     #[test]
-    fn full_transcript_keeps_translation_in_its_own_card() {
+    fn full_transcript_displays_translation_as_normal_messages() {
         let mut session = sample_session(Entry::Translate, RunPhase::Completed);
         session.messages[1].reply_kind = Some(vault::ReplyKind::Translation(vault::TranslationDirection {
             source: "中文".into(),
             target: "English".into(),
         }));
         let html = transcript_html(&session, None);
-        assert!(html.contains("class=\"translation-turn\""));
-        assert!(html.contains(&format!(r#"中文 <span class="sr-only">译为</span>{} 英语"#, design::icon("arrow"))));
-        assert!(!html.contains("class=\"user-bubble\""));
+        assert!(!html.contains("class=\"translation-turn\""));
+        assert!(html.contains("class=\"user-bubble\""));
+        assert!(html.contains(design::mark()));
+        assert!(session_messages(&session, &session.messages).contains("class=\"translation-turn\""));
     }
 
     #[test]
@@ -946,8 +961,8 @@ mod tests {
         let mut live = crate::live::Live::start(8, crate::chat::Ask::Translate, receiver, Default::default());
         live.translation = Some((vault::TranslationDirection { source: "中文".into(), target: "Deutsch".into() }, "7".into()));
         let html = transcript_for_live(&session, &reply("Neue Übersetzung", &[], "8", Some("正在翻译…"), None), &live);
-        assert_eq!(html.matches("class=\"translation-turn\"").count(), 1);
-        assert!(html.contains(&format!(r#"中文 <span class="sr-only">译为</span>{} 德语"#, design::icon("arrow"))));
+        assert_eq!(html.matches("class=\"user-bubble\"").count(), 1);
+        assert!(!html.contains("translation-turn"));
         assert!(html.contains("Neue Übersetzung"));
         assert!(!html.contains("<strong>这样</strong>"));
     }

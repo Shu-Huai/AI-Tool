@@ -752,6 +752,8 @@ impl App {
         self.receive_attachments();
         if self.sync.poll(|| self.settings(), |next| self.apply_synced_settings(next)) {
             self.preferences.webdav_state(&self.sync.view(false));
+            self.reconcile_deleted_conversations();
+            full::render_history(self);
         }
         while let Ok(report) = self.reports.try_recv() {
             let Some(active) = self.active.take() else {
@@ -1652,6 +1654,55 @@ impl App {
         }
     }
 
+    fn delete_conversation(&self, id: &str) -> Result<(), String> {
+        self.vault.borrow_mut().as_mut().ok_or("本地会话目录不可用。")?
+            .delete(id, vault::now_millis())
+            .map_err(|error| format!("删除会话失败：{error}"))?;
+        self.forget_deleted_conversation(id);
+        self.sync.local_changed();
+        full::render_history(self);
+        Ok(())
+    }
+
+    fn reconcile_deleted_conversations(&self) {
+        let mut open = std::collections::BTreeSet::new();
+        open.extend(full::current_id(self));
+        open.extend(self.binding.borrow().as_ref().map(|binding| binding.id.clone()));
+        for panel in [&self.result, &self.quick] {
+            open.extend(panel.session_id.borrow().clone());
+        }
+        for id in open {
+            let deleted = self.vault.borrow().as_ref().is_some_and(|store| store.is_deleted(&id));
+            if deleted {
+                self.forget_deleted_conversation(&id);
+            }
+        }
+    }
+
+    fn forget_deleted_conversation(&self, id: &str) {
+        if self.binding.borrow().as_ref().is_some_and(|binding| binding.id == id) {
+            if let Some(live) = self.live.borrow_mut().take() {
+                live.cancel();
+                self.release_run_views(live.id);
+                self.audience.borrow_mut().release_all(live.id);
+            }
+            self.binding.take();
+            self.replacing.set(None);
+        }
+        for (view, panel) in [("result", &self.result), ("quick", &self.quick)] {
+            if panel.session_id.borrow().as_deref() == Some(id) {
+                panel.session_id.take();
+                panel.translation_round.take();
+                panel.source.take();
+                panel.transcript.replace(PanelTranscript::default());
+                self.audience.borrow_mut().release(view);
+                panel.run_script(&format!("window.forgetDraft?.({});", serde_json::json!(id)));
+                unsafe { ShowWindow(panel.window, SW_HIDE); }
+            }
+        }
+        full::forget_deleted(self, id);
+    }
+
     unsafe fn escape_focused_panel(&self, panel: &Panel) -> bool {
         if panel.pinned.get() || GetForegroundWindow() != panel.window || IsWindowVisible(panel.window) == 0 {
             return false;
@@ -1789,9 +1840,8 @@ mod webview_tests {
             conversation: &design::welcome(),
             hint: "",
         });
-        let translation = full::translation_turn("需要翻译的原文", Some(&vault::TranslationDirection {
-            source: "中文".into(), target: "English".into(),
-        }), &full::reply("Text to translate.", &[], "translate", None, None), "translate");
+        let translation = full::user_message("需要翻译的原文")
+            + &full::reply("Text to translate.", &[], "translate", None, None);
         let web_source = vault::Reference {
             title: "公开文档".into(), url: "https://example.invalid/help".into(), run_id: "lookup".into(),
         };
@@ -1803,7 +1853,8 @@ mod webview_tests {
         let full_ready = format!(r#"(() => {{
           const composer=document.getElementById('composer');
           const heading=document.getElementById('title');
-          const kind=document.getElementById('conversation-kind');
+          const remove=document.querySelector('[data-action=confirm-delete]');
+          const dialog=document.getElementById('delete-dialog');
           const model=document.getElementById('model');
           if(!composer || typeof setConversation!=='function') return false;
           const opening=composer.getBoundingClientRect();
@@ -1811,20 +1862,33 @@ mod webview_tests {
           const startedCentered=opening.top/window.innerHeight>.25 &&
             opening.top/window.innerHeight<.72 && opening.top-prompt.bottom<42;
           const title='很长的会话标题'.repeat(9);
-          setConversation(title,{translation},'translate','翻译');
+          setConversation(title,{translation},'translate');
+          remove.click();
+          const confirmation=dialog.open;
+          dialog.close('cancel');
           const docked=composer.getBoundingClientRect().bottom>window.innerHeight-42;
-          const translationShown=kind.textContent==='翻译' &&
-            !!document.querySelector('.translation-turn') && heading.title===title &&
+          const translationShown=!!document.querySelector('.user-bubble') &&
+            !!document.querySelector('.assistant-row .mark svg') && heading.title===title &&
             heading.textContent.length<=29 && model.textContent==='test-model' &&
             model.title==='provider/test-model';
-          setConversation('有来源的回答',{searched},'lookup','搜索');
+          setConversation('有来源的回答',{searched},'lookup');
           const attribution=document.querySelectorAll('.lookup-label');
-          const searchShown=kind.textContent==='搜索' && attribution.length===1 &&
+          const lead=document.querySelector('.sourced-reply .answer-text > p');
+          const avatar=document.querySelector('.assistant-row > .mark');
+          const searchShown=!!lead && getComputedStyle(lead).borderInlineStartWidth==='0px' &&
+            getComputedStyle(avatar).display!=='none' && attribution.length===1 &&
             getComputedStyle(attribution[0]).display!=='none' &&
             !!document.querySelector('.sourced-reply a.citation') &&
             document.querySelectorAll('.assistant-row').length===2;
+          const post=window.post;
+          let deletion;
+          window.post=message=>deletion=message;
+          remove.click();
+          dialog.querySelector('form').requestSubmit(dialog.querySelector('[value=delete]'));
+          window.post=post;
           setConversation('新建会话',{welcome},null);
-          return startedCentered && docked && translationShown && searchShown && kind.hidden &&
+          return startedCentered && docked && translationShown && searchShown && confirmation && remove.hidden &&
+            deletion?.kind==='delete-session' && deletion.id==='lookup' &&
             composer===document.getElementById('composer');
         }})()"#);
         for size in [(760, 520), (520, 420)] {
@@ -2044,7 +2108,8 @@ mod webview_tests {
             const checks=[...document.querySelectorAll('input[type=checkbox]')];
             if(!buttons.every(button=>button.hasAttribute('aria-label') &&
               button.querySelector(':scope > svg[aria-hidden=true]'))) return 'icon button missing SVG';
-            if(!selects.every(select=>getComputedStyle(select).appearance==='none' &&
+            if(!selects.every(select=>getComputedStyle(select).appearance==='base-select' &&
+              getComputedStyle(select,'::picker(select)').borderTopLeftRadius==='10px' &&
               select.nextElementSibling?.matches('svg[aria-hidden=true]'))) return 'select missing SVG';
             if(!checks.every(check=>check.nextElementSibling?.matches('svg[aria-hidden=true]'))) return 'checkbox missing SVG';
             return ({ready});

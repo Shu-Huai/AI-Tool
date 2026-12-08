@@ -196,50 +196,25 @@ pub fn render(app: &App) {
     }
 }
 
-/// WebDAV 检测：填了密码就用表单里的，留空沿用已保存的密码。
-fn test_dav(app: &App, message: &serde_json::Value, probe: Probe) {
+fn dav_fields(message: &serde_json::Value) -> Result<(String, String, String), String> {
     let text = |key: &str| message[key].as_str().unwrap_or_default().trim().to_owned();
     let url = text("url");
     if url.is_empty() {
-        app.preferences.probe_status(probe, "error", "先填写 WebDAV 地址。");
-        return;
+        return Err("先填写 WebDAV 地址。".to_owned());
     }
-    let typed = message["password"].as_str().unwrap_or_default().to_owned();
-    let password = if typed.is_empty() {
-        match crate::webdav::Device::load().and_then(|device| device.credentials()) {
-            Ok((_, _, stored)) => stored,
-            Err(error) => {
-                app.preferences.probe_status(probe, "error", &error);
-                return;
-            }
-        }
+    let typed = message["password"].as_str().unwrap_or_default();
+    let password = if message["clear_password"] == true {
+        String::new()
+    } else if typed.is_empty() {
+        let (saved_url, _, stored) = crate::webdav::Device::load()?.credentials()?;
+        // A probe for another origin must not send credentials for the saved server.
+        let origin = |address: &str| reqwest::Url::parse(address).ok().map(|url| url.origin());
+        let saved = origin(&saved_url);
+        if saved.is_some() && saved == origin(&url) { stored } else { String::new() }
     } else {
-        typed
+        typed.to_owned()
     };
-    let username = text("username");
-    let testing = &app.preferences.testing[probe as usize];
-    testing.set(true);
-    app.preferences.probe_status(probe, "wait", probe.progress());
-    let control = app.control as isize;
-    std::thread::spawn(move || {
-        let result = run_dav_check(&url, &username, &password);
-        if let Ok(mut slot) = PROBES.lock() {
-            slot.push((probe, result));
-        }
-        unsafe { PostMessageW(control as HWND, PROBE_DONE, 0, 0) };
-    });
-}
-
-/// 在工作线程里跑一次 WebDAV 检测。
-///
-/// `webdav::check` 自带 tokio 运行时，外面再包一层会在 `block_on` 里直接
-/// panic；线程一崩，`PROBE_DONE` 就再也不会发出，界面上永远停在「正在检测」。
-/// 这里把它兜住：任何异常都换成一句人能看懂的失败。
-fn run_dav_check(url: &str, username: &str, password: &str) -> Result<String, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::webdav::check(url, username, password)
-    }))
-    .unwrap_or_else(|_| Err("连通性检测异常中止，请重试。".to_owned()))
+    Ok((url, text("username"), password))
 }
 
 /// 页面发来的消息：保存、测试、回到会话。
@@ -264,7 +239,6 @@ pub fn handle(app: &App, message: &serde_json::Value) {
                 Err(error) => app.preferences.webdav_error(&error),
             }
         }
-        Some("webdav-check") => test(app, message, Probe::Dav),
         Some("webdav-now" | "webdav-resolve") => {
             let choices = message["choices"].as_object().into_iter().flatten().filter_map(|(path, value)| {
                 let choice = match value.as_str()? {
@@ -359,25 +333,39 @@ fn save(app: &App, message: &serde_json::Value) {
     }
 }
 
-/// 检测使用当前表单值，允许模型、图片、搜索与 WebDAV 分别运行。
+type ProbeJob = Box<dyn FnOnce() -> Result<String, String> + Send>;
+
+fn probe_job(app: &App, message: &serde_json::Value, probe: Probe) -> Result<ProbeJob, String> {
+    if matches!(probe, Probe::Dav) {
+        let (url, username, password) = dav_fields(message)?;
+        return Ok(Box::new(move || crate::webdav::check(&url, &username, &password)));
+    }
+    let settings = if matches!(probe, Probe::Search) {
+        Settings {
+            tavily_api_key: message["tavily_api_key"].as_str().unwrap_or_default().trim().to_owned(),
+            ..Settings::default()
+        }
+    } else {
+        edited(app, message, "model")?
+    };
+    Ok(Box::new(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .map_err(|error| format!("无法启动连通性检测：{error}"))?;
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(45), probe.run(&settings)).await
+                .unwrap_or_else(|_| Err("检测超时，请检查服务地址或网络连接。".to_owned()))
+        })
+    }))
+}
+
+/// 所有卡片使用同一工作线程、状态队列和完成消息。WebDAV 沿用自己的网络运行时。
 fn test(app: &App, message: &serde_json::Value, probe: Probe) {
     let testing = &app.preferences.testing[probe as usize];
     if testing.get() {
         return;
     }
-    if matches!(probe, Probe::Dav) {
-        test_dav(app, message, probe);
-        return;
-    }
-    let settings = match if matches!(probe, Probe::Search) {
-        Ok(Settings {
-            tavily_api_key: message["tavily_api_key"].as_str().unwrap_or_default().trim().to_owned(),
-            ..Settings::default()
-        })
-    } else {
-        edited(app, message, "model")
-    } {
-        Ok(settings) => settings,
+    let work = match probe_job(app, message, probe) {
+        Ok(work) => work,
         Err(error) => {
             app.preferences.probe_status(probe, "error", &error);
             return;
@@ -387,12 +375,8 @@ fn test(app: &App, message: &serde_json::Value, probe: Probe) {
     app.preferences.probe_status(probe, "wait", probe.progress());
     let control = app.control as isize;
     std::thread::spawn(move || {
-        let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
-            .map_err(|error| format!("无法启动连通性检测：{error}"))
-            .and_then(|runtime| runtime.block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(45), probe.run(&settings)).await
-                    .unwrap_or_else(|_| Err("检测超时，请检查服务地址或网络连接。".to_owned()))
-            }));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+            .unwrap_or_else(|_| Err("连通性检测异常中止，请重试。".to_owned()));
         if let Ok(mut slot) = PROBES.lock() {
             slot.push((probe, result));
         }
