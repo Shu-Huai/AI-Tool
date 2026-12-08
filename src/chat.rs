@@ -93,6 +93,7 @@ impl Ask {
 pub enum Event {
     /// 正文增量。
     Delta(u64, String),
+    ReasoningDelta(u64, String),
     Sources(u64, Vec<Reference>),
     /// 结束，附完整正文；第二个值非空时是需要额外告知用户的情况。
     Done(u64, String, Option<String>),
@@ -222,7 +223,7 @@ fn once(
     on_delta: &mut dyn FnMut(&str),
     stop: &AtomicBool,
 ) -> Result<Report, String> {
-    execute(settings, Origin::Quick, ask, text, history, &[], on_delta, &mut |_| {}, stop)
+    execute(settings, Origin::Quick, ask, text, history, &[], on_delta, &mut |_| {}, &mut |_| {}, stop)
 }
 
 fn execute(
@@ -233,6 +234,7 @@ fn execute(
     history: &[(bool, String)],
     attachments: &[ChatAttachment],
     on_delta: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
     on_sources: &mut dyn FnMut(&[Reference]),
     stop: &AtomicBool,
 ) -> Result<Report, String> {
@@ -246,7 +248,7 @@ fn execute(
         .build()
         .map_err(|error| format!("建不了异步运行时：{error}"))?;
     runtime.block_on(cancellable(walk(
-        settings, origin, ask, text, history, attachments, on_delta, on_sources, stop,
+        settings, origin, ask, text, history, attachments, on_delta, on_reasoning, on_sources, stop,
         |query| async move { crate::tavily::search(&settings.tavily_api_key, &query).await },
     ), stop))
 }
@@ -275,6 +277,7 @@ async fn walk<S: Future<Output = Result<Vec<Source>, String>>>(
     history: &[(bool, String)],
     attachments: &[ChatAttachment],
     on_delta: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
     on_sources: &mut dyn FnMut(&[Reference]),
     stop: &AtomicBool,
     mut search: impl FnMut(String) -> S,
@@ -322,11 +325,11 @@ async fn walk<S: Future<Output = Result<Vec<Source>, String>>>(
         add_instruction(&mut first_request, "查询只包含相关的公开主题，避免发送附件正文、密钥和对话里的私密信息。");
         first_request = first_request.tool(search_definition()).tool_choice(ToolChoice::Auto);
     }
-    let (reply, lookup_offered) = match stream_round(&model, first_request, &mut report, on_delta, stop).await {
+    let (reply, lookup_offered) = match stream_round(&model, first_request, &mut report, on_delta, on_reasoning, stop).await {
         Ok(reply) => (reply, lookup_instruction.is_some()),
         Err(error) if lookup_instruction.is_some() && report.answer.is_empty() && rejects_tools(&error) => {
             report.notice = Some("当前模型接口不支持联网搜索工具，已直接回答。".to_owned());
-            let reply = stream_round(&model, request.clone(), &mut report, on_delta, stop)
+            let reply = stream_round(&model, request.clone(), &mut report, on_delta, on_reasoning, stop)
                 .await
                 .map_err(|error| model_error(settings, &error, attachments))?;
             (reply, false)
@@ -378,7 +381,7 @@ async fn walk<S: Future<Output = Result<Vec<Source>, String>>>(
             report.answer.push_str("\r\n\r\n");
             on_delta("\r\n\r\n");
         }
-        let final_reply = stream_round(&model, request, &mut report, on_delta, stop)
+        let final_reply = stream_round(&model, request, &mut report, on_delta, on_reasoning, stop)
             .await
             .map_err(|error| model_error(settings, &error, attachments))?;
         if final_reply.tool_calls().next().is_some() {
@@ -440,9 +443,12 @@ async fn stream_round(
     request: CompletionRequest,
     report: &mut Report,
     on_delta: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
     stop: &AtomicBool,
 ) -> Result<CompletionResponse, ProviderError> {
     let mut stream = model.stream(request)?;
+    let had_reasoning = report.reasoned > 0;
+    let mut reasoning_in_round = false;
     let timeout = Duration::from_secs(60);
     while let Some(item) = tokio::time::timeout(timeout, stream.next())
         .await
@@ -456,10 +462,15 @@ async fn stream_round(
                 report.answer.push_str(&text);
                 on_delta(&text);
             }
-            Item::Event(StreamEvent::Reasoning { .. }) => {
+            Item::Event(StreamEvent::Reasoning { text, .. }) if !text.is_empty() => {
+                if had_reasoning && !reasoning_in_round {
+                    on_reasoning("\n\n");
+                }
+                reasoning_in_round = true;
                 report.reasoned += 1;
+                on_reasoning(&text);
             }
-            // 不发送推理、工具参数和其他协议内容到正文。
+            // 工具参数和其他协议内容不进入界面。
             _ => {}
         }
     }
@@ -528,6 +539,9 @@ pub fn run(
     let mut send = |delta: &str| {
         let _ = sender.send(Event::Delta(id, delta.to_owned()));
     };
+    let mut reasoning = |delta: &str| {
+        let _ = sender.send(Event::ReasoningDelta(id, delta.to_owned()));
+    };
     let mut sources = |sources: &[Reference]| {
         let references = sources.iter().cloned().map(|mut source| {
             source.run_id = id.to_string();
@@ -535,7 +549,7 @@ pub fn run(
         }).collect();
         let _ = sender.send(Event::Sources(id, references));
     };
-    match execute(settings, origin, ask, text, history, attachments, &mut send, &mut sources, stop) {
+    match execute(settings, origin, ask, text, history, attachments, &mut send, &mut reasoning, &mut sources, stop) {
         Ok(report) => {
             let note = if report.truncated {
                 let truncation = "回复被 max_tokens 截断，可以在 settings.json 里调大。";
@@ -566,7 +580,7 @@ pub async fn probe_model(settings: &Settings, image: bool) -> Result<String, Str
         ("只回复两个字：可用", Vec::new())
     };
     let stop = AtomicBool::new(false);
-    let reply = walk(settings, Origin::Full, Ask::Chat, prompt, &[], &attachments, &mut |_| {}, &mut |_| {},
+    let reply = walk(settings, Origin::Full, Ask::Chat, prompt, &[], &attachments, &mut |_| {}, &mut |_| {}, &mut |_| {},
         &stop, |_| std::future::ready(Err("检测不需要搜索。".to_owned()))).await?;
     if !image {
         return Ok("连通性检测通过，模型已返回文本。".to_owned());
@@ -663,10 +677,16 @@ mod tests {
                     let colors = if turn == 4 { "G B R" } else { "RGB" };
                     write_chunks(&mut stream, &[json!({"role":"assistant","content":colors})], "stop");
                 } else {
-                    write_chunks(&mut stream, &[
+                    let mut deltas = Vec::new();
+                    if turn == 3 {
+                        deltas.push(json!({"role":"assistant", "reasoning_content":"先确认"}));
+                        deltas.push(json!({"reasoning_content":"附件范围。"}));
+                    }
+                    deltas.extend([
                         json!({"role":"assistant", "content":"第一段"}),
                         json!({"content":"第二段"}),
-                    ], "stop");
+                    ]);
+                    write_chunks(&mut stream, &deltas, "stop");
                 }
             }
         });
@@ -685,6 +705,7 @@ mod tests {
             let mut sources = Vec::new();
             let report = runtime.block_on(walk(
                 &settings, Origin::Quick, Ask::Explain, "需要说明的词", &[], &[], &mut |chunk| chunks.push(chunk.to_owned()),
+                &mut |_| {},
                 &mut |references| sources.extend_from_slice(references), &stop,
                 |query| {
                     queries.push(query);
@@ -713,16 +734,22 @@ mod tests {
             user_turn: usize::from(index > 0),
             content: file.to_user_content().unwrap(),
         }).collect();
-        let report = runtime.block_on(walk(
+        let (events, delivered) = mpsc::channel();
+        let (answer, _) = run(
             &settings, Origin::Full, Ask::Chat, "第二次发送", &history, &files,
-            &mut |_| {}, &mut |_| {}, &stop, |_| std::future::ready(Err("意外搜索".to_owned())),
-        )).unwrap();
-        assert_eq!(report.answer, "第一段第二段");
+            42, &events, &stop,
+        ).unwrap();
+        assert_eq!(answer, "第一段第二段");
+        let reasoning: String = delivered.try_iter().filter_map(|event| match event {
+            Event::ReasoningDelta(42, text) => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(reasoning, "先确认附件范围。");
         assert!(runtime.block_on(probe_model(&settings, true)).is_ok());
         assert!(runtime.block_on(probe_model(&settings, true)).unwrap_err().contains("未正确识别"));
         let report = runtime.block_on(walk(
             &settings, Origin::Quick, Ask::ChatSearch, "你是谁？", &[], &[],
-            &mut |_| {}, &mut |_| {}, &stop,
+            &mut |_| {}, &mut |_| {}, &mut |_| {}, &stop,
             |query| std::future::ready(Err(format!("日常对话不应发送到 Tavily：{query}"))),
         )).unwrap();
         assert_eq!(report.answer, "第一段第二段");
@@ -738,13 +765,13 @@ mod tests {
         };
         let report = runtime.block_on(walk(
             &settings, Origin::Full, Ask::ChatSearch, "什么时候发布的？", &history, &[],
-            &mut |_| {}, &mut |references| sources.extend_from_slice(references), &stop, &mut search,
+            &mut |_| {}, &mut |_| {}, &mut |references| sources.extend_from_slice(references), &stop, &mut search,
         )).unwrap();
         assert_eq!(report.answer, "第一段第二段");
         assert_eq!(sources[0].url, "https://example.invalid/rust");
         runtime.block_on(walk(
             &settings, Origin::Quick, Ask::Search, "Rust 版本公告", &[], &[],
-            &mut |_| {}, &mut |_| {}, &stop, &mut search,
+            &mut |_| {}, &mut |_| {}, &mut |_| {}, &stop, &mut search,
         )).unwrap();
         assert_eq!(queries, ["Rust 1.80 发布日期", "Rust 版本公告"]);
         worker.join().unwrap();

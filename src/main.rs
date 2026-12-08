@@ -1257,14 +1257,14 @@ impl App {
     }
 
     fn checkpoint(&self, live: &live::Live) {
-        if live.partial().is_empty() {
+        if live.partial().is_empty() && live.reasoning().is_empty() {
             return;
         }
         let binding = self.binding.borrow();
         let Some(binding) = binding.as_ref() else { return; };
         let mut slot = self.vault.borrow_mut();
         let Some(store) = slot.as_mut() else { return; };
-        if let Err(error) = store.checkpoint(&binding.id, &live.id.to_string(), live.partial()) {
+        if let Err(error) = store.checkpoint(&binding.id, &live.id.to_string(), live.partial(), live.reasoning()) {
             selection::diagnostic(&format!("保存未完成的回复失败：{error}"));
         }
     }
@@ -1273,7 +1273,11 @@ impl App {
     unsafe fn deliver(&self, run: u64, text: &str, progress: Option<&str>, note: Option<&str>) {
         let active = self.live.borrow();
         let sources: Vec<_> = active.as_ref().into_iter().flat_map(|live| live.references()).collect();
-        let html = full::reply(text, &sources, &run.to_string(), progress, note);
+        let reasoning = active.as_ref().map_or("", |live| live.reasoning());
+        let run_id = run.to_string();
+        let display_id = active.as_ref().and_then(|live| live.translation.as_ref())
+            .map_or(run_id.as_str(), |(_, round)| round.as_str());
+        let html = full::reply_with_reasoning(text, reasoning, &sources, display_id, progress, note);
         let plain = live::compose(text, progress.unwrap_or_default(), note);
         let views = self.audience.borrow().listening(run);
         for view in views {
@@ -1540,15 +1544,17 @@ impl App {
             return;
         };
         let at = vault::now_millis();
-        let direction = self.live.borrow().as_ref()
+        let active = self.live.borrow();
+        let reasoning = active.as_ref().map_or("", |live| live.reasoning());
+        let direction = active.as_ref()
             .and_then(|live| live.translation.as_ref()).map(|(direction, _)| direction.clone());
         let outcome = match replacing {
             // 换目标语言重译：上一版译文直接改写，历史里不会留下同一段的两种译文。
-            Some(round) => session::replace_translation(store, &binding.id, &round, answer, direction, at)
+            Some(round) => session::replace_translation(store, &binding.id, &round, answer, reasoning, direction, at)
                 .and_then(|()| store.finish_run(&binding.id, vault::RunPhase::Completed, note, at).map(|_| ())),
             None => {
                 let kind = direction.map_or(vault::ReplyKind::FollowUp, vault::ReplyKind::Translation);
-                session::complete_with_note(store, &binding.id, answer, note, Some(kind), at)
+                session::complete_with_note(store, &binding.id, answer, reasoning, note, Some(kind), at)
             }
         };
         if let Err(error) = outcome {
@@ -1849,6 +1855,12 @@ mod webview_tests {
             + &full::reply("普通追问的回答。", &[], "follow", None, None);
         let translation = serde_json::json!(translation);
         let searched = serde_json::json!(searched);
+        let thinking = serde_json::json!(full::reply_with_reasoning(
+            "", "先检查 <img src=x>\n再整理。", &[], "thought", Some("正在思考…"), None,
+        ));
+        let thought_answer = serde_json::json!(full::reply_with_reasoning(
+            "最后的结论", "先检查 <img src=x>\n再整理。", &[], "thought", None, None,
+        ));
         let welcome = serde_json::json!(design::welcome());
         let full_ready = format!(r#"(() => {{
           const composer=document.getElementById('composer');
@@ -1880,6 +1892,26 @@ mod webview_tests {
             getComputedStyle(attribution[0]).display!=='none' &&
             !!document.querySelector('.sourced-reply a.citation') &&
             document.querySelectorAll('.assistant-row').length===2;
+          setTranscript({thinking});
+          const disclosure=document.querySelector('.reasoning');
+          const startedOpen=disclosure?.open;
+          disclosure.open=false;
+          setTranscript({thinking});
+          const keptCollapsed=!document.querySelector('.reasoning').open;
+          const reopened=document.querySelector('.reasoning');
+          reopened.open=true;
+          reopened.querySelector('summary').focus();
+          setTranscript({thought_answer});
+          const updated=document.querySelector('.reasoning');
+          const thoughtShown=startedOpen&&keptCollapsed&&updated.open&&
+            document.activeElement===updated.querySelector('summary')&&
+            updated.querySelector('.reasoning-text').textContent.includes('<img src=x>')&&
+            !updated.querySelector('img')&&document.querySelector('.answer-text').textContent.trim()==='最后的结论';
+          if(!thoughtShown) return JSON.stringify({{
+            startedOpen,keptCollapsed,open:updated.open,focus:document.activeElement?.tagName,
+            reasoning:updated.querySelector('.reasoning-text').textContent,
+            answer:document.querySelector('.answer-text').textContent
+          }});
           const post=window.post;
           let deletion;
           window.post=message=>deletion=message;
@@ -1887,7 +1919,7 @@ mod webview_tests {
           dialog.querySelector('form').requestSubmit(dialog.querySelector('[value=delete]'));
           window.post=post;
           setConversation('新建会话',{welcome},null);
-          return startedCentered && docked && translationShown && searchShown && confirmation && remove.hidden &&
+          return startedCentered && docked && translationShown && searchShown && thoughtShown && confirmation && remove.hidden &&
             deletion?.kind==='delete-session' && deletion.id==='lookup' &&
             composer===document.getElementById('composer');
         }})()"#);

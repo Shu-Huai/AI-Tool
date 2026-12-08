@@ -150,6 +150,15 @@ h1, h2, h3, p, ul { margin: 0; }
 .reply-progress, .reply-note { color: var(--muted); font-size: 12px; }
 .reply-progress { min-height: 25px; display: flex; align-items: center; gap: 5px; }
 .reply-note { margin: 8px 0 0; }
+.reasoning { margin: 0 0 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--accent-surface); color: var(--muted); }
+.reasoning summary { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 9px; cursor: pointer; list-style: none; font-size: 12px; }
+.reasoning summary::-webkit-details-marker { display: none; }
+.reasoning summary:hover, .reasoning[open] summary { color: var(--primary-strong); }
+.reasoning summary .ico { width: 13px; height: 13px; }
+.reasoning[open] summary .ico { transform: rotate(180deg); }
+.reasoning-text { border-top: 1px solid var(--line); padding: 7px 9px; max-height: min(42vh, 240px); overflow: auto; overscroll-behavior: contain; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.reasoning-text:focus-visible { outline-offset: -2px; }
+.response .answer-text:empty { display: none; }
 .response .citation { display: inline-block; margin-inline: .12em; color: var(--primary-strong); font-size: .82em; font-weight: 550; white-space: nowrap; }
 .references { font-size: 12px; }
 .references summary {
@@ -298,6 +307,8 @@ h1, h2, h3, p, ul { margin: 0; }
 .translation-turn .response-toolbar {
   grid-column: 2; grid-row: 1; margin: -2px -3px 0 0;
 }
+.translation-turn .response:has(> .reasoning) > .reasoning { grid-column: 1 / -1; }
+.translation-turn .response:has(> .reasoning) > .response-toolbar { grid-row: 2; }
 .translation-turn .reply-note { grid-column: 1 / -1; }
 
 /* 设置。 */

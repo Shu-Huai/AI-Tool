@@ -320,22 +320,33 @@ function bindComposer(){
 }
 function followUpdate(scroller,content,html,force,resetSources){
   var follow=force||scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<30;
-  var opened=new Set(), focusedRun=null, focusedIndex=-1;
+  var expanded=new Map(), positions=new Map(), focusedRun=null, focusedIndex=-1;
+  var focusable='summary,a,[tabindex]';
   if(!resetSources){
     content.querySelectorAll('details[data-source-run]').forEach(function(details){
-      if(details.open){ opened.add(details.dataset.sourceRun); }
+      expanded.set(details.dataset.sourceRun,details.open);
+      if(details.open){
+        var text=details.querySelector('.reasoning-text');
+        if(text){
+          var atEnd=text.scrollTop>0&&text.scrollHeight-text.scrollTop-text.clientHeight<15;
+          positions.set(details.dataset.sourceRun,atEnd?Infinity:text.scrollTop);
+        }
+      }
       if(details.contains(document.activeElement)){
         focusedRun=details.dataset.sourceRun;
-        focusedIndex=Array.from(details.querySelectorAll('summary,a')).indexOf(document.activeElement);
+        focusedIndex=Array.from(details.querySelectorAll(focusable)).indexOf(document.activeElement);
       }
     });
   }
   content.innerHTML=html;
-  if(opened.size||focusedRun!==null){
+  if(expanded.size||focusedRun!==null){
     content.querySelectorAll('details[data-source-run]').forEach(function(details){
-      details.open=opened.has(details.dataset.sourceRun);
+      if(expanded.has(details.dataset.sourceRun)){ details.open=expanded.get(details.dataset.sourceRun); }
+      var position=positions.get(details.dataset.sourceRun);
+      var text=position===undefined?null:details.querySelector('.reasoning-text');
+      if(text){ text.scrollTop=isFinite(position)?position:text.scrollHeight; }
       if(details.dataset.sourceRun===focusedRun&&focusedIndex>=0){
-        details.querySelectorAll('summary,a')[focusedIndex]?.focus({preventScroll:true});
+        details.querySelectorAll(focusable)[focusedIndex]?.focus({preventScroll:true});
       }
     });
   }
