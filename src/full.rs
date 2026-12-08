@@ -580,10 +580,11 @@ pub fn messages_html(session: &Session, messages: &[vault::Message]) -> String {
                 let sources: Vec<_> = session.references.iter().filter(|source| {
                     message.run_id.as_deref() == Some(source.run_id.as_str())
                 }).collect();
-                reply(&message.text, &sources, message.run_id.as_deref().unwrap_or_default(), None, None)
+                reply_with_reasoning(&message.text, &message.reasoning, &sources, message.run_id.as_deref().unwrap_or_default(), None, None)
             }
             Role::Tool | Role::Notice => format!(
-                "<p class=\"notice\">{}</p>",
+                "{}<p class=\"notice\">{}</p>",
+                reasoning_details(&message.reasoning, message.run_id.as_deref().unwrap_or_default(), false),
                 crate::render::escape(&message.text)
             ),
         });
@@ -669,8 +670,10 @@ pub fn transcript_html(session: &Session, current_reply: Option<&str>) -> String
     } else {
         let sources: Vec<_> = session.references.iter()
             .filter(|source| source.run_id == session.run.run_id).collect();
-        if !session.run.partial.is_empty() || note.is_some() || !sources.is_empty() {
-            out.push_str(&reply(&session.run.partial, &sources, &session.run.run_id, None, note.as_deref()));
+        if !session.run.partial.is_empty() || !session.run.reasoning.is_empty() || note.is_some() || !sources.is_empty() {
+            out.push_str(&reply_with_reasoning(
+                &session.run.partial, &session.run.reasoning, &sources, &session.run.run_id, None, note.as_deref(),
+            ));
         }
     }
     out
@@ -717,17 +720,46 @@ fn user_with_attachments<'a>(
 
 pub fn live_reply(live: &crate::live::Live) -> String {
     let sources: Vec<_> = live.references().iter().collect();
-    reply(live.partial(), &sources, &live.id.to_string(), Some(live.progress()), None)
+    let run = live.id.to_string();
+    let display_id = live.translation.as_ref().map_or(run.as_str(), |(_, round)| round.as_str());
+    reply_with_reasoning(live.partial(), live.reasoning(), &sources, display_id, Some(live.progress()), None)
 }
 
 pub fn reply(text: &str, sources: &[&vault::Reference], run: &str, progress: Option<&str>, note: Option<&str>) -> String {
+    reply_with_reasoning(text, "", sources, run, progress, note)
+}
+
+fn reasoning_details(text: &str, run: &str, streaming: bool) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let label = if streaming { "思考中…" } else { "思考过程" };
+    let open = if streaming { " open" } else { "" };
+    format!(
+        "<details class=\"reasoning\" data-source-run=\"reasoning-{}\"{open}>\
+         <summary><span>{label}</span>{}</summary>\
+         <div class=\"reasoning-text\" tabindex=\"0\">{}</div></details>",
+        crate::render::escape(run), design::icon("chevron"), crate::render::escape(text)
+    )
+}
+
+pub fn reply_with_reasoning(
+    text: &str,
+    reasoning: &str,
+    sources: &[&vault::Reference],
+    run: &str,
+    progress: Option<&str>,
+    note: Option<&str>,
+) -> String {
     use crate::render::{cited_markdown, escape, markdown, references};
     let has_body = !text.trim().is_empty();
+    let reasoning = reasoning_details(reasoning, run, progress.is_some() && !has_body);
     let answer = if has_body && !sources.is_empty() {
         cited_markdown(text, sources)
     } else if has_body {
         markdown(text)
-    } else if let Some(progress) = progress {
+    } else if let Some(progress) = progress.filter(|_| reasoning.is_empty()) {
         format!("<p class=\"reply-progress\" role=\"status\">{}<span class=\"stream\" aria-hidden=\"true\"></span></p>", escape(progress))
     } else {
         String::new()
@@ -760,7 +792,7 @@ pub fn reply(text: &str, sources: &[&vault::Reference], run: &str, progress: Opt
     };
     format!(
         "<div class=\"assistant-row\">{}\
-         <div class=\"response{style}\">{lookup}<div class=\"answer-text\">{answer}</div>{note}{toolbar}</div></div>",
+         <div class=\"response{style}\">{lookup}{reasoning}<div class=\"answer-text\">{answer}</div>{note}{toolbar}</div></div>",
         design::mark()
     )
 }
@@ -901,6 +933,7 @@ mod tests {
                 run_id: "7".to_owned(),
                 reason: None,
                 partial: String::new(),
+                reasoning: String::new(),
             },
             messages: vec![
                 Message {
@@ -909,6 +942,7 @@ mod tests {
                     at: 1_500,
                     run_id: Some("7".to_owned()),
                     reply_kind: None,
+                    reasoning: String::new(),
                 },
                 Message {
                     role: Role::Assistant,
@@ -916,6 +950,7 @@ mod tests {
                     at: 1_600,
                     run_id: Some("7".to_owned()),
                     reply_kind: None,
+                    reasoning: String::new(),
                 },
             ],
             references: Vec::new(),

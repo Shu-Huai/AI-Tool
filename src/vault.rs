@@ -93,6 +93,8 @@ pub struct Message {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_kind: Option<ReplyKind>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +147,8 @@ pub struct Run {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub partial: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning: String,
 }
 
 impl Default for Run {
@@ -154,6 +158,7 @@ impl Default for Run {
             run_id: String::new(),
             reason: None,
             partial: String::new(),
+            reasoning: String::new(),
         }
     }
 }
@@ -251,6 +256,10 @@ struct Meta {
 
 impl Meta {
     fn of(session: &Session, bytes: u64, chunks: Vec<String>) -> Self {
+        let mut run = session.run.clone();
+        if run.is_running() {
+            run.reasoning.clear();
+        }
         Self {
             schema: SCHEMA,
             id: session.id.clone(),
@@ -259,7 +268,7 @@ impl Meta {
             revision: session.revision,
             created_at: session.created_at,
             updated_at: session.updated_at,
-            run: session.run.clone(),
+            run,
             messages: session.messages.len(),
             bytes,
             chunks,
@@ -306,6 +315,8 @@ struct Pending {
     run_id: String,
     #[serde(default)]
     partial: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    reasoning: String,
 }
 
 impl Session {
@@ -618,6 +629,7 @@ impl Vault {
         let pending = self.read_pending(id)?;
         if session.run.is_running() && pending.run_id == session.run.run_id {
             session.run.partial = pending.partial;
+            session.run.reasoning = pending.reasoning;
         }
         session.written = session.messages.len();
         Ok(Some(session))
@@ -791,6 +803,7 @@ impl Vault {
             let pending = self.read_pending(&session.id)?;
             if pending.run_id == session.run.run_id {
                 session.run.partial = pending.partial;
+                session.run.reasoning = pending.reasoning;
             }
         }
         session.written = 0;
@@ -927,6 +940,7 @@ impl Vault {
         let pending = Pending {
             run_id: session.run.run_id.clone(),
             partial: session.run.partial.clone(),
+            reasoning: session.run.reasoning.clone(),
         };
         let bytes = serde_json::to_vec(&pending)?;
         write_atomic(&self.pending_path(&session.id)?, &bytes).map_err(Error::Io)
@@ -1059,6 +1073,7 @@ impl Vault {
             at,
             run_id: Some(session.run.run_id.clone()).filter(|value| !value.is_empty()),
             reply_kind: None,
+            reasoning: String::new(),
         });
         self.save(&mut session, at)?;
         Ok(session)
@@ -1069,13 +1084,14 @@ impl Vault {
         let mut session = self
             .load(id)?
             .ok_or_else(|| Error::Io(io::Error::new(io::ErrorKind::NotFound, id.to_owned())))?;
-        if !session.run.partial.is_empty() {
+        if !session.run.partial.is_empty() || !session.run.reasoning.is_empty() {
             session.messages.push(Message {
                 role: Role::Notice,
                 text: format!("上一轮未完成的回复\n{}", session.run.partial),
                 at,
                 run_id: Some(session.run.run_id.clone()),
                 reply_kind: None,
+                reasoning: std::mem::take(&mut session.run.reasoning),
             });
         }
         session.run = Run {
@@ -1083,6 +1099,7 @@ impl Vault {
             run_id: run_id.to_owned(),
             reason: None,
             partial: String::new(),
+            reasoning: String::new(),
         };
         // 半成品换了新的 run_id，先把旧 pending 清掉再写。
         self.save(&mut session, at)?;
@@ -1090,7 +1107,7 @@ impl Vault {
     }
 
     /// 流式过程中的半成品只落 `pending.json`，不写消息段，也不刷 revision。
-    pub fn checkpoint(&mut self, id: &str, run_id: &str, partial: &str) -> Result<()> {
+    pub fn checkpoint(&mut self, id: &str, run_id: &str, partial: &str, reasoning: &str) -> Result<()> {
         let _write = lock_writes();
         let Some(meta) = self.read_meta(id)? else { return Ok(()); };
         if meta.run.phase != RunPhase::Streaming || meta.run.run_id != run_id {
@@ -1099,6 +1116,7 @@ impl Vault {
         let pending = Pending {
             run_id: run_id.to_owned(),
             partial: partial.to_owned(),
+            reasoning: reasoning.to_owned(),
         };
         let bytes = serde_json::to_vec(&pending)?;
         fs::create_dir_all(self.session_dir(id)?)?;
@@ -1261,6 +1279,7 @@ impl Vault {
         session.run.reason = reason.map(str::to_owned);
         if phase == RunPhase::Completed {
             session.run.partial.clear();
+            session.run.reasoning.clear();
         }
         self.save_meta(&mut session, at)?;
         Ok(session)
@@ -1973,8 +1992,8 @@ mod tests {
         let mut session = created.clone();
         for round in 0..8 {
             let at = 1_000 + round * 10;
-            session.messages.push(Message { role: Role::User, text: format!("问{round}"), at, run_id: None, reply_kind: None });
-            session.messages.push(Message { role: Role::Assistant, text: format!("答{round}"), at: at + 1, run_id: None, reply_kind: None });
+            session.messages.push(Message { role: Role::User, text: format!("问{round}"), at, run_id: None, reply_kind: None, reasoning: String::new() });
+            session.messages.push(Message { role: Role::Assistant, text: format!("答{round}"), at: at + 1, run_id: None, reply_kind: None, reasoning: String::new() });
             scratch.vault.save(&mut session, at + 2).unwrap();
         }
         assert_eq!(chunk_totals(&scratch.vault, &created.id).0, 1);
@@ -1989,8 +2008,8 @@ mod tests {
         let mut session = created.clone();
         for round in 0..20 {
             let at = 1_000 + round * 10;
-            session.messages.push(Message { role: Role::User, text: format!("问{round}"), at, run_id: None, reply_kind: None });
-            session.messages.push(Message { role: Role::Assistant, text: format!("答{round}"), at: at + 1, run_id: None, reply_kind: None });
+            session.messages.push(Message { role: Role::User, text: format!("问{round}"), at, run_id: None, reply_kind: None, reasoning: String::new() });
+            session.messages.push(Message { role: Role::Assistant, text: format!("答{round}"), at: at + 1, run_id: None, reply_kind: None, reasoning: String::new() });
             scratch.vault.save(&mut session, at + 2).unwrap();
         }
         let reopened = scratch.reopen();
@@ -2211,6 +2230,7 @@ mod tests {
                 at: 150,
                 run_id: None,
                 reply_kind: None,
+                reasoning: String::new(),
             }],
             references: Vec::new(),
             attachments: Vec::new(),
@@ -2244,7 +2264,7 @@ mod tests {
         let names = scratch.vault.chunk_names(&session.id).unwrap();
         let before: Vec<_> = names.iter().map(|name| chunk_modified(&scratch.vault, &session.id, name)).collect();
 
-        scratch.vault.checkpoint(&session.id, "run-1", "已经生成的半句话").unwrap();
+        scratch.vault.checkpoint(&session.id, "run-1", "已经生成的半句话", "先整理资料").unwrap();
         let after: Vec<_> = names.iter().map(|name| chunk_modified(&scratch.vault, &session.id, name)).collect();
         assert_eq!(before, after, "半成品不得改动任何消息段");
 
@@ -2254,6 +2274,7 @@ mod tests {
 
         let loaded = scratch.reopen().load(&session.id).unwrap().unwrap();
         assert_eq!(loaded.run.partial, "已经生成的半句话");
+        assert_eq!(loaded.run.reasoning, "先整理资料");
 
         scratch.vault.finish_run(&session.id, RunPhase::Completed, None, 1_200).unwrap();
         assert!(!scratch.vault.pending_path(&session.id).unwrap().exists(), "终态应清掉半成品");
@@ -2323,6 +2344,7 @@ mod tests {
                 at: 1_000,
                 run_id: None,
                 reply_kind: None,
+                reasoning: String::new(),
             }],
             references: Vec::new(),
             attachments: Vec::new(),

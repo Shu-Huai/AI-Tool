@@ -66,6 +66,7 @@ pub fn replace_translation(
     id: &str,
     run_id: &str,
     text: &str,
+    reasoning: &str,
     direction: Option<vault::TranslationDirection>,
     at: u64,
 ) -> vault::Result<()> {
@@ -82,6 +83,7 @@ pub fn replace_translation(
         at,
         run_id: Some(run_id.to_owned()),
         reply_kind: direction.map(vault::ReplyKind::Translation),
+        reasoning: reasoning.to_owned(),
     };
     if next > answer {
         session.messages[answer] = message;
@@ -124,7 +126,7 @@ pub fn continue_with(
 /// 测试中不需要附加提示的生成完成入口。
 #[cfg(test)]
 pub fn complete(vault: &mut Vault, id: &str, answer: &str, at: u64) -> vault::Result<()> {
-    complete_with_note(vault, id, answer, None, None, at)
+    complete_with_note(vault, id, answer, "", None, None, at)
 }
 
 /// 助手消息、提示和完成状态一次落盘。
@@ -132,6 +134,7 @@ pub fn complete_with_note(
     vault: &mut Vault,
     id: &str,
     answer: &str,
+    reasoning: &str,
     note: Option<&str>,
     reply_kind: Option<vault::ReplyKind>,
     at: u64,
@@ -140,16 +143,19 @@ pub fn complete_with_note(
     session.messages.push(vault::Message {
         role: Role::Assistant, text: answer.to_owned(), at, run_id: Some(session.run.run_id.clone()),
         reply_kind: reply_kind.filter(|_| session.entry == Entry::Translate),
+        reasoning: reasoning.to_owned(),
     });
     if let Some(note) = note {
         session.messages.push(vault::Message {
             role: Role::Notice, text: note.to_owned(), at, run_id: Some(session.run.run_id.clone()),
             reply_kind: None,
+            reasoning: String::new(),
         });
     }
     session.run.phase = RunPhase::Completed;
     session.run.reason = None;
     session.run.partial.clear();
+    session.run.reasoning.clear();
     vault.save(&mut session, at)
 }
 
@@ -225,7 +231,7 @@ mod tests {
         let session = begin(&mut vault, Entry::Translate, "As you know", "1", at, 180_000).expect("开一轮");
         complete(&mut vault, &session.id, "如你所知", at + 10).expect("完成");
         continue_with(&mut vault, &session.id, "2", "这句怎么用？", at + 12).unwrap();
-        complete_with_note(&mut vault, &session.id, "用来引出已知事实", None, Some(vault::ReplyKind::FollowUp), at + 14).unwrap();
+        complete_with_note(&mut vault, &session.id, "用来引出已知事实", "", None, Some(vault::ReplyKind::FollowUp), at + 14).unwrap();
         let before = vault.load(&session.id).unwrap().unwrap();
         let direction = vault::TranslationDirection { source: "auto".to_owned(), target: "日本語".to_owned() };
         let live = crate::PanelTranscript::translating(Some(&before), "1", "As you know", direction.clone())
@@ -235,7 +241,7 @@ mod tests {
         assert!(live.find("正在重译").unwrap() < live.find("这句怎么用？").unwrap());
         assert!(live.find("这句怎么用？").unwrap() < live.find("用来引出已知事实").unwrap());
         // 换目标语言重译：同一个提问只留一条答复。
-        replace_translation(&mut vault, &session.id, "1", "ご存知のとおり", Some(direction.clone()), at + 20)
+        replace_translation(&mut vault, &session.id, "1", "ご存知のとおり", "", Some(direction.clone()), at + 20)
             .expect("重译回写");
         let reloaded = vault.load(&session.id).expect("读回").expect("会话还在");
         let replies = reloaded
@@ -261,7 +267,7 @@ mod tests {
         let at = crate::vault::now_millis();
         let session = begin(&mut vault, Entry::Translate, "As you know", "1", at, 180_000).expect("开一轮");
         // 上一轮失败没有答复，重译得起一条新的。
-        replace_translation(&mut vault, &session.id, "1", "如你所知", None, at + 20).expect("补一条");
+        replace_translation(&mut vault, &session.id, "1", "如你所知", "", None, at + 20).expect("补一条");
         let reloaded = vault.load(&session.id).expect("读回").expect("会话还在");
         assert_eq!(reloaded.messages.iter().filter(|m| m.role == Role::Assistant).count(), 1);
     }
@@ -453,8 +459,8 @@ mod tests {
         let scratch = Scratch::new();
         let mut store = scratch.reopen();
         let session = begin(&mut store, Entry::Search, "查询", "1", 1_000, 180_000).unwrap();
-        store.checkpoint(&session.id, "1", "已收到的前半段").unwrap();
-        store.checkpoint(&session.id, "older", "过时数据").unwrap();
+        store.checkpoint(&session.id, "1", "已收到的前半段", "先检查材料").unwrap();
+        store.checkpoint(&session.id, "older", "过时数据", "过期思考").unwrap();
         store.add_references(&session.id, "1", &[vault::Reference {
             title: "来源".to_owned(), url: "https://example.com".to_owned(), run_id: "1".to_owned(),
         }]).unwrap();
@@ -462,11 +468,13 @@ mod tests {
         let mut store = scratch.reopen();
         let saved = store.load(&session.id).unwrap().unwrap();
         assert_eq!(saved.run.partial, "已收到的前半段");
+        assert_eq!(saved.run.reasoning, "先检查材料");
         assert_eq!(saved.references.len(), 1);
         let next = continue_with(&mut store, &session.id, "2", "继续", 1_200).unwrap().unwrap();
         assert!(next.run.partial.is_empty());
         assert_eq!(next.references, saved.references);
-        assert!(next.messages.iter().any(|message| message.role == Role::Notice && message.text.contains("已收到的前半段")));
+        assert!(next.messages.iter().any(|message| message.role == Role::Notice
+            && message.text.contains("已收到的前半段") && message.reasoning == "先检查材料"));
     }
 
     #[test]
@@ -476,13 +484,14 @@ mod tests {
         let session = begin(&mut vault, Entry::Translate, "Hello", "3", 1_000, 180_000).expect("开始");
         vault.begin_run(&session.id, "3", 1_100).expect("开跑");
 
-        complete(&mut vault, &session.id, "你好", 2_000).expect("完成");
+        complete_with_note(&mut vault, &session.id, "你好", "先理解语境", None, None, 2_000).expect("完成");
 
         let read = vault.load(&session.id).expect("读").expect("存在");
         assert_eq!(read.run.phase, RunPhase::Completed);
         assert_eq!(read.messages.len(), 2);
         assert_eq!(read.messages[1].role, Role::Assistant);
         assert_eq!(read.messages[1].text, "你好");
+        assert_eq!(read.messages[1].reasoning, "先理解语境");
     }
 
     #[test]

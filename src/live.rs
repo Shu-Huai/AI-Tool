@@ -46,6 +46,7 @@ pub struct Live {
     receiver: Receiver<Event>,
     stop: Arc<AtomicBool>,
     answer: String,
+    reasoning: String,
     finished: bool,
     last_checkpoint: Option<Instant>,
     references: Vec<Reference>,
@@ -61,6 +62,7 @@ impl Live {
             receiver,
             stop,
             answer: String::new(),
+            reasoning: String::new(),
             finished: false,
             last_checkpoint: None,
             references: Vec::new(),
@@ -89,6 +91,10 @@ impl Live {
         &self.answer
     }
 
+    pub fn reasoning(&self) -> &str {
+        &self.reasoning
+    }
+
     pub fn changed_references(&mut self) -> Option<&[Reference]> {
         std::mem::take(&mut self.references_changed).then_some(self.references.as_slice())
     }
@@ -98,7 +104,8 @@ impl Live {
     }
 
     pub fn checkpoint_due(&mut self) -> bool {
-        if self.answer.is_empty() || self.last_checkpoint.is_some_and(|at| at.elapsed() < Duration::from_millis(700)) {
+        if (self.answer.is_empty() && self.reasoning.is_empty()) ||
+            self.last_checkpoint.is_some_and(|at| at.elapsed() < Duration::from_millis(700)) {
             return false;
         }
         self.last_checkpoint = Some(Instant::now());
@@ -127,6 +134,15 @@ impl Live {
                     step = Some(Step::Repaint);
                 }
                 Event::Sources(_, _) => {},
+                Event::ReasoningDelta(id, text) => {
+                    if id != self.id || self.finished {
+                        continue;
+                    }
+                    self.reasoning.push_str(&text);
+                    if step.is_none() {
+                        step = Some(Step::Repaint);
+                    }
+                }
                 Event::Delta(id, text) => {
                     if id != self.id || self.finished {
                         continue;
@@ -178,6 +194,19 @@ mod tests {
         assert_eq!(live.partial(), "敏捷的棕色狐狸");
         // 通道已经空了，再吸一次没有新东西。
         assert_eq!(live.absorb(), None);
+    }
+
+    #[test]
+    fn reasoning_repaints_before_the_answer_and_survives_completion() {
+        let (mut live, sender) = live(8);
+        sender.send(Event::ReasoningDelta(7, "过期".to_owned())).unwrap();
+        sender.send(Event::ReasoningDelta(8, "先检查材料".to_owned())).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert_eq!(live.reasoning(), "先检查材料");
+        assert!(live.partial().is_empty() && live.checkpoint_due());
+        sender.send(Event::Done(8, "结论".to_owned(), None)).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Done("结论".to_owned(), None)));
+        assert_eq!(live.reasoning(), "先检查材料");
     }
 
     #[test]
