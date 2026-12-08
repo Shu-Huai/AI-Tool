@@ -47,8 +47,8 @@ use std::io::Read;
 use std::path::Path;
 
 pub const MAX_COUNT: usize = 4;
-pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_TEXT_BYTES: usize = 128 * 1024;
 
 #[derive(Clone)]

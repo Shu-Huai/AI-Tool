@@ -9,9 +9,6 @@ use std::collections::HashSet;
 use reqwest::{Client, Method, StatusCode, Url};
 use tokio::runtime::Runtime;
 
-/// 会话数据在远端挂载在用户 WebDAV 目录下的这个子目录里。
-pub const ROOT: &str = "vault/";
-
 /// 一次同步用的远端文件客户端。
 pub struct Dav {
     client: Client,
@@ -205,6 +202,81 @@ mod tests {
             folder("https://example.invalid/dav").unwrap().as_str(),
             "https://example.invalid/dav/"
         );
+    }
+
+    /// 一个只认四种方法的假 WebDAV，用来验证客户端真的按协议在搬文件。
+    fn stub_server() -> (String, std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("监听");
+        let address = format!("http://{}/dav/", listener.local_addr().unwrap());
+        let files = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+        let store = files.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Ok(read) = stream.read(&mut chunk) else { return };
+                    if read == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buffer[..end]).to_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buffer.len() >= end + 4 + length {
+                            let request_line = head.lines().next().unwrap_or("").to_owned();
+                            let path = request_line.split(' ').nth(1).unwrap_or("/").to_owned();
+                            let body = buffer[end + 4..end + 4 + length].to_vec();
+                            let (status, payload) = {
+                                let mut files = store.lock().unwrap();
+                                if request_line.starts_with("put ") {
+                                    files.insert(path.clone(), body);
+                                    (201, Vec::new())
+                                } else if request_line.starts_with("mkcol ") {
+                                    (201, Vec::new())
+                                } else if request_line.starts_with("get ") {
+                                    match files.get(&path) {
+                                        Some(bytes) => (200, bytes.clone()),
+                                        None => (404, Vec::new()),
+                                    }
+                                } else if request_line.starts_with("delete ") {
+                                    if files.remove(&path).is_some() { (204, Vec::new()) } else { (404, Vec::new()) }
+                                } else {
+                                    (405, Vec::new())
+                                }
+                            };
+                            let reply = format!(
+                                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = stream.write_all(reply.as_bytes());
+                            let _ = stream.write_all(&payload);
+                            let _ = stream.flush();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (address, files)
+    }
+
+    #[test]
+    fn files_round_trip_against_a_stub_server() {
+        let (address, files) = stub_server();
+        let mut dav = Dav::new(&address, "", "").expect("创建客户端");
+        dav.put("vault/sessions/a/meta.json", b"{\"schema\":2}").expect("上传");
+        assert!(files.lock().unwrap().contains_key("/dav/vault/sessions/a/meta.json"));
+        let bytes = dav.get("vault/sessions/a/meta.json").expect("下载").expect("应存在");
+        assert_eq!(bytes, b"{\"schema\":2}");
+        dav.delete("vault/sessions/a/meta.json").expect("删除");
+        assert!(dav.get("vault/sessions/a/meta.json").expect("再读").is_none());
     }
 
     #[test]

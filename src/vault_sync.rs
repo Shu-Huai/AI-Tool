@@ -91,6 +91,7 @@ pub struct Plan {
 }
 
 impl Plan {
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.pull.is_empty()
             && self.push.is_empty()

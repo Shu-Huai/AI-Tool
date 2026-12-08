@@ -177,6 +177,17 @@ impl Device {
         !self.protected_password.is_empty()
     }
 
+    /// 解密后的连接信息，供会话同步另开一个客户端用。
+    pub fn credentials(&self) -> Result<(String, String, String), String> {
+        let password = if self.protected_password.is_empty() {
+            String::new()
+        } else {
+            String::from_utf8(dpapi(&self.protected_password, false)?)
+                .map_err(|_| "无法读取此设备的 WebDAV 密码。".to_owned())?
+        };
+        Ok((self.config.url.clone(), self.config.username.clone(), password))
+    }
+
     pub fn conflicts(&self) -> &[Conflict] {
         &self.conflicts
     }
