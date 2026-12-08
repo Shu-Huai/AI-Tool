@@ -16,6 +16,7 @@ pub struct Dav {
     username: String,
     password: String,
     runtime: Runtime,
+    request_timeout: Option<std::time::Duration>,
     /// 已经确认存在的目录，避免每次上传都重复 MKCOL。
     ready: HashSet<String>,
 }
@@ -36,8 +37,14 @@ impl Dav {
             username: username.to_owned(),
             password: password.to_owned(),
             runtime,
+            request_timeout: None,
             ready: HashSet::new(),
         })
+    }
+
+    pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.request_timeout = Some(timeout);
+        self
     }
 
     /// 只把 `base` 这个目录本身建出来：设置页的连通性检测要用它，
@@ -46,7 +53,7 @@ impl Dav {
         let url = self.base.clone();
         let status = self
             .runtime
-            .block_on(self.request(Method::from_bytes(b"MKCOL").unwrap(), url).send())
+            .block_on(async { self.request(Method::from_bytes(b"MKCOL").unwrap(), url).send().await })
             .map_err(network_error)?
             .status();
         match status {
@@ -70,6 +77,7 @@ impl Dav {
 
     fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
         let request = self.client.request(method, url).header("Cache-Control", "no-cache");
+        let request = if let Some(timeout) = self.request_timeout { request.timeout(timeout) } else { request };
         if self.username.is_empty() && self.password.is_empty() {
             request
         } else {
@@ -95,7 +103,7 @@ impl Dav {
             }
             let status = self
                 .runtime
-                .block_on(self.request(Method::from_bytes(b"MKCOL").unwrap(), url).send())
+                .block_on(async { self.request(Method::from_bytes(b"MKCOL").unwrap(), url).send().await })
                 .map_err(network_error)?
                 .status();
             if status.is_success()
@@ -115,7 +123,7 @@ impl Dav {
         let url = self.url(path)?;
         let response = self
             .runtime
-            .block_on(self.request(Method::GET, url).send())
+            .block_on(async { self.request(Method::GET, url).send().await })
             .map_err(network_error)?;
         match response.status() {
             StatusCode::NOT_FOUND => Ok(None),
@@ -135,12 +143,12 @@ impl Dav {
         let url = self.url(path)?;
         let response = self
             .runtime
-            .block_on(
+            .block_on(async {
                 self.request(Method::PUT, url)
                     .header("Content-Type", "application/octet-stream")
                     .body(bytes.to_vec())
-                    .send(),
-            )
+                    .send().await
+            })
             .map_err(network_error)?;
         match response.status() {
             status if status.is_success() => Ok(()),
@@ -152,10 +160,11 @@ impl Dav {
         let url = self.url(path)?;
         let response = self
             .runtime
-            .block_on(self.request(Method::DELETE, url).send())
+            .block_on(async { self.request(Method::DELETE, url).send().await })
             .map_err(network_error)?;
         match response.status() {
             StatusCode::NOT_FOUND => Ok(()),
+            StatusCode::MULTI_STATUS => Err("远端目录仅部分删除（HTTP 207），将重试。".to_owned()),
             status if status.is_success() => Ok(()),
             status => Err(format!("删除远端文件失败（HTTP {}）。", status.as_u16())),
         }
@@ -266,7 +275,10 @@ mod tests {
                                         None => (404, Vec::new()),
                                     }
                                 } else if request_line.starts_with("delete ") {
-                                    if files.remove(&path).is_some() { (204, Vec::new()) } else { (404, Vec::new()) }
+                                    let prefix = format!("{}/", path.trim_end_matches('/'));
+                                    let before = files.len();
+                                    files.retain(|key, _| key != &path && !key.starts_with(&prefix));
+                                    if before != files.len() { (204, Vec::new()) } else { (404, Vec::new()) }
                                 } else {
                                     (405, Vec::new())
                                 }
@@ -297,7 +309,7 @@ mod tests {
             crate::webdav::check(&format!("{base}settings.json"), "", "")
         });
         let message = handle.join().expect("工作线程不该崩").expect("检测应通过");
-        assert!(message.contains("可读可写"), "{message}");
+        assert!(message.contains("已写入、读回并删除"), "{message}");
     }
 
     /// 一个「写进去要过几次 GET 才看得见」的假服务器：用来钉住读回重试。
@@ -362,7 +374,7 @@ mod tests {
         let base = soft_read_stub(2);
         let message = crate::webdav::check(&format!("{base}settings.json"), "", "")
             .expect("重试后应当成功");
-        assert!(message.contains("可读可写"), "{message}");
+        assert!(message.contains("已写入、读回并删除"), "{message}");
         assert!(message.contains("重试"), "{message}");
     }
 
@@ -370,15 +382,14 @@ mod tests {
     fn the_settings_probe_names_the_file_when_reads_never_succeed() {
         let base = soft_read_stub(usize::MAX);
         let error = crate::webdav::check(&format!("{base}settings.json"), "", "").unwrap_err();
-        assert!(error.contains("写进去了但读不回来"), "{error}");
-        assert!(error.contains("可能不是标准 WebDAV"), "{error}");
+        assert!(error.contains("写入后无法读回探测文件"), "{error}");
     }
 
     #[test]
     fn the_settings_probe_builds_writes_reads_and_cleans_up() {
         let (base, files) = stub_server();
         let message = crate::webdav::check(&format!("{base}settings.json"), "tester", "fake").expect("检测应通过");
-        assert!(message.contains("可读可写"), "{message}");
+        assert!(message.contains("已写入、读回并删除"), "{message}");
         // 探测文件删干净了，别留在用户的 WebDAV 上。
         assert!(files.lock().unwrap().is_empty(), "{:?}", files.lock().unwrap().keys());
     }

@@ -117,7 +117,6 @@ h1, h2, h3, p, ul { margin: 0; }
 .source-box summary::-webkit-details-marker { display: none; }
 .source-box[open] summary .ico { transform: rotate(180deg); }
 .languages { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; color: var(--muted); font-size: 12px; }
-.languages select { border: 1px solid var(--line); background: white; border-radius: 6px; padding: 4px 6px; }
 .float .response { line-height: 1.65; }.float .response h2 { font-size: 14px; }
 .float .user-row { margin-bottom: 13px; }.float .user-bubble { font-size: 12px; }
 .source-link { display: flex; align-items: center; gap: 8px; padding: 6px 8px; margin-top: 6px; border: 1px solid #e7deef; border-radius: 7px; font-size: 11px; min-height: 35px; }
@@ -133,13 +132,8 @@ h1, h2, h3, p, ul { margin: 0; }
 .settings-section h2 { padding: 12px 14px; background: #fbf8ff; border-bottom: 1px solid var(--line); font-size: 13px; }
 .field { display: grid; grid-template-columns: minmax(112px, 1fr) minmax(148px, 1.6fr); gap: 12px; align-items: center; padding: 10px 14px; font-size: 12px; }
 .field + .field { border-top: 1px solid #f0ebf4; }.field > div { min-width: 0; }.field small { display: block; color: var(--muted); line-height: 1.5; margin-top: 3px; }
-.field input:not([type="checkbox"]), .field select { width: 100%; min-width: 0; height: 32px; border: 1px solid #dcd3e7; border-radius: 6px; padding: 4px 8px; background: #fff; color: #2d233a; }
-.select-wrap { display: inline-grid; align-items: center; position: relative; }
-.field .select-wrap { display: grid; }
-.select-wrap > select { appearance: none; padding-inline-end: 28px; }
-:is(.field, .languages) .select-wrap > select { padding-inline-end: 28px; }
-.select-wrap > .ico, .check-wrap > .ico { position: absolute; pointer-events: none; }
-.select-wrap > .ico { width: 14px; height: 14px; inset-inline-end: 8px; }
+.field input:not([type="checkbox"]) { width: 100%; min-width: 0; height: 32px; border: 1px solid #dcd3e7; border-radius: 6px; padding: 4px 8px; background: #fff; color: #2d233a; }
+.check-wrap > .ico { position: absolute; pointer-events: none; }
 .check-wrap { display: inline-grid; place-items: center; position: relative; vertical-align: middle; }
 .check-wrap > input { appearance: none; width: 17px; height: 17px; margin: 0; border: 1px solid var(--line); border-radius: 4px; }
 .check-wrap > input:checked { background: var(--primary); border-color: var(--primary); }

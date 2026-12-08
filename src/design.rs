@@ -26,6 +26,7 @@ const ICONS: &[(&str, &str)] = &[
     ("copy", r#"<rect x="8" y="8" width="11" height="11" rx="2"/><path d="M15 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>"#),
     ("pin", r#"<path d="m15 3 6 6-2 2-2-1-4 4v3l-2 2-7-7 2-2h3l4-4-1-2zm-7 13-5 5"/>"#),
     ("close", r#"<path d="m6 6 12 12M18 6 6 18"/>"#),
+    ("trash", r#"<path d="M4 7h16m-11 0V4h6v3m3 0-.8 12a1 1 0 0 1-1 1H7.8a1 1 0 0 1-1-1L6 7m4 4v5m4-5v5"/>"#),
     ("chevron", r#"<path d="m6 9 6 6 6-6"/>"#),
     ("min", r#"<path d="M6 12h12"/>"#),
     ("max", r#"<rect x="6" y="6" width="12" height="12" rx="1"/>"#),
@@ -116,21 +117,36 @@ pub fn chat_page(page: &ChatPage<'_>) -> String {
   </aside>
   <section class="conversation">
     <div class="topline">
-      <div class="conversation-name"><span id="conversation-kind" class="conversation-kind" hidden></span><h1 id="title">{title}</h1></div>
-      <span class="model" id="model" title="{model}">{model}</span></div>
+      <div class="conversation-name"><h1 id="title">{title}</h1></div>
+      <div class="conversation-actions"><span class="model" id="model" title="{model}">{model}</span>
+        <button type="button" class="icon-btn delete-action" data-action="confirm-delete" aria-label="删除会话" title="删除会话" hidden>{trash}</button>
+      </div>
+    </div>
     <div class="feed" id="feed"><div class="transcript" id="content">{conversation}</div></div>
     <div class="compose-shell">
       {composer}
       <div class="compose-meta"><span>Enter 发送 · Shift + Enter 换行</span>{hint}</div>
     </div>
   </section>
-</div></article>"#,
+</div>
+<dialog class="confirm-dialog" id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-detail">
+  <form method="dialog">
+    <h2 id="delete-title">删除会话？</h2>
+    <p id="delete-detail">会话内容将从本机移除。已同步的会话会在 WebDAV 同步时从远端和其他设备移除。</p>
+    <div class="confirm-actions">
+      <button class="btn line-btn" type="submit" value="cancel" autofocus>取消</button>
+      <button class="btn destructive" type="submit" value="delete">删除会话</button>
+    </div>
+  </form>
+</dialog>
+</article>"#,
         new = button("新建会话", "new", Some("plus"), "soft"),
         find = format!(
             r#"<label class="find">{icon}<input id="find-history" placeholder="搜索会话" aria-label="搜索会话"></label>"#,
             icon = icon("find")
         ),
         gear = icon("gear"),
+        trash = icon("trash"),
         composer = composer("消息输入", ""),
         title = escape(page.title),
         model = escape(page.model),
@@ -281,6 +297,16 @@ function bindComposer(){
     search.setAttribute('aria-pressed','false');
     renderFiles();
   };
+  window.forgetDraft=function(key){
+    drafts.delete(key);
+    if(key===draftKey){
+      draft.value='';
+      files=[];
+      if(pending?.key===key){ pending=null; }
+      if(picking?.key===key){ picking=null; }
+      renderFiles();
+    }
+  };
   window.setSearchAvailable=function(available){
     search.disabled=!available;
     search.title=available?'联网搜索':'请在设置中填写 Tavily API Key';
@@ -350,7 +376,15 @@ const CHAT_SCRIPT: &str = r#"(function(){
   var history=document.getElementById('history');
   var filter=document.getElementById('find-history');
   var currentConversation=null;
+  var deleteId=null;
+  var deleteButton=document.querySelector('[data-action=confirm-delete]');
+  var deleteDialog=document.getElementById('delete-dialog');
   bindComposer();
+  deleteDialog.querySelector('form').addEventListener('submit',function(event){
+    if(event.submitter?.value==='delete'&&deleteId===currentConversation&&deleteId){
+      post({kind:'delete-session',id:deleteId});
+    }
+  });
   document.addEventListener('click',function(event){
     var item=event.target.closest('[data-history]');
     if(item){ post({kind:'open',id:item.getAttribute('data-history')}); return; }
@@ -358,6 +392,13 @@ const CHAT_SCRIPT: &str = r#"(function(){
     if(!action){ return; }
     var name=action.getAttribute('data-action');
     if(name==='copy'){ copyReply(action,window.setNotice); return; }
+    if(name==='confirm-delete'){
+      if(currentConversation){
+        deleteId=currentConversation;
+        deleteDialog.showModal();
+      }
+      return;
+    }
     post({kind:name});
   });
   function filterHistory(){
@@ -437,15 +478,14 @@ const CHAT_SCRIPT: &str = r#"(function(){
     settleMore(more);
     if(hasMore){ observeMore(); }
   };
-  window.setConversation=function(title,html,id,kind){
+  window.setConversation=function(title,html,id){
+    if(id!==currentConversation&&deleteDialog.open){ deleteDialog.close('cancel'); }
     window.switchDraft(id);
     var heading=document.getElementById('title');
     var characters=Array.from(title);
     heading.textContent=characters.length>28?characters.slice(0,28).join('').trimEnd()+'…':title;
     heading.title=title;
-    var category=document.getElementById('conversation-kind');
-    category.textContent=kind||'';
-    category.hidden=!kind;
+    deleteButton.hidden=!id;
     window.setNotice('');
     followUpdate(feed,content,html,true,id!==currentConversation);
     currentConversation=id;
@@ -870,7 +910,8 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
   <label class="field"><div>密码<small id="dav-password-status"></small></div><div><input id="dav-password" type="password" autocomplete="new-password"></div></label>
   <label class="field"><div>清除已保存密码</div><div>{clear}</div></label>
   <label class="field"><div>自动同步</div><div>{enabled}</div></label>
-  <p class="settings-info">模型与 Tavily 的 API Key 随设置以明文写入远端 JSON。WebDAV 密码和会话附件保存在本机。</p>
+  <div class="settings-info">{connection_probe}</div>
+  <p class="settings-info">同步包含会话与附件。模型和 Tavily API Key 随设置以明文写入远端 JSON。WebDAV 密码保存在本机。</p>
 </section>
 <section class="settings-section" id="dav-conflict-section" hidden><h2>待处理冲突</h2>
   <div id="dav-conflicts"></div>
@@ -878,8 +919,6 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
 </section>
 <div class="sync-actions">
   <span class="status" id="dav-status" role="status">尚未同步。</span>
-  <button class="btn line-btn" type="button" data-action="webdav-check" data-probe="dav">检测连接</button>
-  <span class="status" data-probe-status="dav" role="status"></span>
   <button class="btn line-btn" type="button" data-action="webdav-now" disabled>立即同步</button>
   <button class="btn solid" type="button" data-action="webdav-save">保存连接</button>
 </div>
@@ -887,6 +926,7 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
         page.webdav_state.replace('<', "\\u003c").replace('>', "\\u003e"),
         clear = checkbox("dav-clear"),
         enabled = checkbox("dav-enabled"),
+        connection_probe = probe("dav", "检测 WebDAV 连通性"),
     );
 
     let inner = format!(
@@ -1044,8 +1084,9 @@ const SETTINGS_SCRIPT: &str = r#"(function(){
     var action=event.target.closest('[data-action]');
     if(!action){ return; }
     var name=action.getAttribute('data-action');
-    if(name==='webdav-check'){
-      post({kind:'webdav-check',url:dav('url').value,username:dav('user').value,password:dav('password').value});
+    if(name==='probe'&&action.dataset.probe==='dav'){
+      post({kind:'probe',probe:'dav',url:dav('url').value,username:dav('user').value,
+        password:dav('password').value,clear_password:dav('clear').checked});
       return;
     }
     if(name==='webdav-save'){
@@ -1274,9 +1315,9 @@ mod tests {
         assert!(page.contains("data-field=\"tavily_api_key\""));
         assert!(page.contains("id=\"dav-url\""));
         assert!(page.contains("data-action=\"webdav-save\""));
-        assert!(page.contains("data-action=\"webdav-check\""));
+        assert!(page.contains("data-action=\"probe\" data-probe=\"dav\""));
         assert!(page.contains("data-probe-status=\"dav\""));
-        assert!(page.contains("kind:'webdav-check'"));
+        assert!(page.contains("kind:'probe',probe:'dav'"));
         assert!(page.contains("填写目录地址"));
         // 填进来的是目录地址，不然用户会以为自己漏填了文件名。
         assert!(page.contains("replace(/settings\\.json$/,'')"));

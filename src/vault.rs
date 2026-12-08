@@ -443,11 +443,20 @@ pub struct Vault {
     reads: std::cell::Cell<(usize, u64)>,
 }
 
+// The UI and sync worker open separate handles on the same vault. Serialize disk
+// writes so a download or an active response cannot recreate a deleted session.
+static VAULT_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_writes() -> std::sync::MutexGuard<'static, ()> {
+    VAULT_WRITES.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 impl Vault {
     /// 打开（必要时创建）数据目录。目录结构：
     /// `sessions/<id>/` 放会话目录，`slots.json` 放四个入口的恢复槽位，
     /// `tombstones/` 放删除墓碑，`device.json` 记本机设备前缀。
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
+        let _write = lock_writes();
         let root = root.into();
         fs::create_dir_all(root.join("sessions"))?;
         let device = read_device(&root)?;
@@ -497,6 +506,27 @@ impl Vault {
         self.root.join("tombstones")
     }
 
+    fn tombstone_path(&self, id: &str) -> Result<PathBuf> {
+        self.session_dir(id)?;
+        Ok(self.tombstones_dir().join(format!("{id}.json")))
+    }
+
+    pub fn is_deleted(&self, id: &str) -> bool {
+        self.tombstone_path(id).is_ok_and(|path| path.is_file())
+    }
+
+    pub fn has_session_files(&self, id: &str) -> Result<bool> {
+        let flat = self.flat_path(id)?;
+        Ok(self.session_dir(id)?.exists() || flat.exists() || flat.with_extension("json.migrated").exists())
+    }
+
+    fn require_live(&self, id: &str) -> Result<()> {
+        if self.tombstone_path(id)?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "会话已删除").into());
+        }
+        Ok(())
+    }
+
     fn session_dir(&self, id: &str) -> Result<PathBuf> {
         if id.is_empty()
             || !id
@@ -527,6 +557,7 @@ impl Vault {
 
     /// 新建一个空会话并立刻落盘，返回可直接编辑的结构。
     pub fn create(&mut self, entry: Entry, title: &str, at: u64) -> Result<Session> {
+        let _write = lock_writes();
         let id = self.free_id(at)?;
         let session = Session {
             schema: SCHEMA,
@@ -551,7 +582,7 @@ impl Vault {
     fn free_id(&self, at: u64) -> Result<String> {
         for attempt in 0..=u32::from(u8::MAX) {
             let id = format!("{at:012x}-{attempt:02x}");
-            if !self.session_dir(&id)?.exists() && !self.flat_path(&id)?.exists() {
+            if !self.session_dir(&id)?.exists() && !self.flat_path(&id)?.exists() && !self.is_deleted(&id) {
                 return Ok(id);
             }
         }
@@ -564,6 +595,9 @@ impl Vault {
     /// 读一个会话的头部。找不到返回 `None`。
     pub fn meta(&self, id: &str) -> Result<Option<SessionSummary>> {
         let path = self.meta_path(id)?;
+        if self.is_deleted(id) {
+            return Ok(None);
+        }
         match fs::read(&path) {
             Ok(bytes) => Ok(Some(serde_json::from_slice::<Meta>(&bytes)?.summary())),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -592,6 +626,9 @@ impl Vault {
     /// 旧版扁平文件的兜底读取：迁移失败或用户直接放回旧文件时仍能打开。
     fn load_flat(&self, id: &str) -> Result<Option<Session>> {
         let path = self.flat_path(id)?;
+        if self.is_deleted(id) {
+            return Ok(None);
+        }
         match fs::read(&path) {
             Ok(bytes) => {
                 let mut session: Session = serde_json::from_slice(&bytes)?;
@@ -657,6 +694,9 @@ impl Vault {
     /// 按相对路径读取数据目录里的一个文件；路径越界返回 `InvalidId`。
     pub fn read_relative(&self, relative: &str) -> Result<Option<Vec<u8>>> {
         let path = self.resolve_relative(relative)?;
+        if self.deleted_session_path(relative) {
+            return Ok(None);
+        }
         match fs::read(&path) {
             Ok(bytes) => {
                 self.note_read(bytes.len());
@@ -669,11 +709,21 @@ impl Vault {
 
     /// 按相对路径原子写入数据目录里的一个文件。
     pub fn write_relative(&self, relative: &str, bytes: &[u8]) -> Result<()> {
+        let _write = lock_writes();
         let path = self.resolve_relative(relative)?;
+        if self.deleted_session_path(relative) {
+            return Ok(());
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         write_atomic(&path, bytes).map_err(Error::Io)
+    }
+
+    fn deleted_session_path(&self, relative: &str) -> bool {
+        relative.strip_prefix("sessions/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(id, _)| self.is_deleted(id))
     }
 
     fn resolve_relative(&self, relative: &str) -> Result<PathBuf> {
@@ -749,6 +799,9 @@ impl Vault {
 
     fn read_meta(&self, id: &str) -> Result<Option<Meta>> {
         let path = self.meta_path(id)?;
+        if self.is_deleted(id) {
+            return Ok(None);
+        }
         match fs::read(&path) {
             Ok(bytes) => {
                 self.note_read(bytes.len());
@@ -803,6 +856,8 @@ impl Vault {
     /// 保存会话。只追加 `written` 之后的新消息，不再整份重写。
     /// `revision` 自增、`updated_at` 刷新，`created_at` 保持不变。
     pub fn save(&mut self, session: &mut Session, at: u64) -> Result<()> {
+        let _write = lock_writes();
+        self.require_live(&session.id)?;
         session.schema = SCHEMA;
         session.revision += 1;
         session.updated_at = at;
@@ -823,6 +878,8 @@ impl Vault {
     /// 就地改写已有消息（换目标语言重译）。整段重写但只重写消息段，
     /// 不改动的历史仍然留在原处。
     pub fn rewrite(&mut self, session: &mut Session, at: u64) -> Result<()> {
+        let _write = lock_writes();
+        self.require_live(&session.id)?;
         session.schema = SCHEMA;
         session.revision += 1;
         session.updated_at = at;
@@ -833,6 +890,12 @@ impl Vault {
 
     /// 只写头部，不碰消息段。状态变化（生成阶段、引用、附件）走这里。
     pub fn save_meta(&mut self, session: &mut Session, at: u64) -> Result<()> {
+        let _write = lock_writes();
+        self.save_meta_locked(session, at)
+    }
+
+    fn save_meta_locked(&self, session: &mut Session, at: u64) -> Result<()> {
+        self.require_live(&session.id)?;
         session.schema = SCHEMA;
         session.revision += 1;
         session.updated_at = at;
@@ -951,6 +1014,9 @@ impl Vault {
             let entry = entry?;
             let path = entry.path();
             if path.is_dir() {
+                if entry.file_name().to_str().is_some_and(|id| self.is_deleted(id)) {
+                    continue;
+                }
                 // 扫描式列表要把读过的字节记进统计，否则「懒加载只读一个文件」
                 // 的验收会被这条兜底路径悄悄绕过。
                 let read = fs::read(path.join("meta.json")).inspect(|bytes| self.note_read(bytes.len()));
@@ -961,6 +1027,9 @@ impl Vault {
                 continue;
             }
             if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            if path.file_stem().and_then(|value| value.to_str()).is_some_and(|id| self.is_deleted(id)) {
                 continue;
             }
             // 旧版扁平文件：还能读就照常列出，交给后续迁移。
@@ -1022,6 +1091,7 @@ impl Vault {
 
     /// 流式过程中的半成品只落 `pending.json`，不写消息段，也不刷 revision。
     pub fn checkpoint(&mut self, id: &str, run_id: &str, partial: &str) -> Result<()> {
+        let _write = lock_writes();
         let Some(meta) = self.read_meta(id)? else { return Ok(()); };
         if meta.run.phase != RunPhase::Streaming || meta.run.run_id != run_id {
             return Ok(());
@@ -1054,6 +1124,7 @@ impl Vault {
         uploads: &[Upload],
         at: u64,
     ) -> Result<Session> {
+        let _write = lock_writes();
         let mut session = self
             .load(id)?
             .ok_or_else(|| Error::Io(io::Error::new(io::ErrorKind::NotFound, id.to_owned())))?;
@@ -1093,7 +1164,7 @@ impl Vault {
                     size: upload.bytes().len() as u64,
                 });
             }
-            self.save_meta(&mut session, at)
+            self.save_meta_locked(&mut session, at)
         })();
         if let Err(error) = result {
             for path in created {
@@ -1206,31 +1277,33 @@ impl Vault {
 
     /// 删除会话：先写墓碑（同步用），再删目录。已删除的会话不会再被推回来。
     pub fn delete(&mut self, id: &str, at: u64) -> Result<()> {
-        let directory = self.session_dir(id)?;
-        if !directory.exists() && !self.flat_path(id)?.exists() {
-            return Ok(());
+        let _write = lock_writes();
+        let path = self.tombstone_path(id)?;
+        if !path.is_file() {
+            self.remove_migration_copies(id)?;
+            fs::create_dir_all(self.tombstones_dir())?;
+            let tombstone = serde_json::json!({ "id": id, "deleted_at": at, "device": self.device });
+            write_atomic(&path, &serde_json::to_vec_pretty(&tombstone)?)?;
         }
-        fs::create_dir_all(self.tombstones_dir())?;
-        let tombstone = serde_json::json!({ "id": id, "deleted_at": at, "device": self.device });
-        write_atomic(
-            &self.tombstones_dir().join(format!("{id}.json")),
-            &serde_json::to_vec_pretty(&tombstone)?,
-        )
-        .map_err(Error::Io)?;
-        if directory.exists() {
-            fs::remove_dir_all(&directory)?;
-        }
-        let _ = fs::remove_file(self.flat_path(id)?);
-        if let Some(mut doc) = self.read_index() {
-            doc.entries.retain(|entry| entry.id != id);
-            doc.updated_at = now_millis();
-            let _ = self.write_index(&doc);
+        let files = self.remove_session_files(id);
+        let slots = self.remove_slots(id);
+        let index = self.remove_index_entry(id);
+        files.and(slots).and(index)
+    }
+
+    fn remove_slots(&self, id: &str) -> Result<()> {
+        let mut slots = self.read_slots()?;
+        let count = slots.len();
+        slots.retain(|_, slot| slot.session_id != id);
+        if count != slots.len() {
+            self.write_slots(&slots)?;
         }
         Ok(())
     }
 
     /// 复制一份会话到新的标识下（同步分叉时保留本地那份）。
     pub fn copy_session(&mut self, id: &str, at: u64) -> Result<Option<String>> {
+        let _write = lock_writes();
         let Some(source) = self.read_meta(id)? else {
             return Ok(None);
         };
@@ -1246,16 +1319,73 @@ impl Vault {
         Ok(Some(new_id))
     }
 
-    /// 删掉本地会话文件，不写墓碑：只有一个方向（远端已删）时才这么干。
+    /// 分叉同步用。原标识随远端走，保留恢复槽位以便拉回后继续会话。
     pub fn drop_session(&self, id: &str) -> Result<()> {
-        let directory = self.session_dir(id)?;
-        if directory.exists() {
-            fs::remove_dir_all(&directory)?;
+        let _write = lock_writes();
+        self.remove_session_files(id)?;
+        self.remove_index_entry(id)
+    }
+
+    fn remove_session_files(&self, id: &str) -> Result<()> {
+        Self::remove_session_paths(self.session_dir(id)?, self.flat_path(id)?)
+    }
+
+    fn remove_session_paths(directory: PathBuf, flat: PathBuf) -> Result<()> {
+        ignore_missing(fs::remove_dir_all(directory))?;
+        for path in [&flat, &flat.with_extension("json.migrated")] {
+            ignore_missing(fs::remove_file(path))?;
         }
-        let _ = fs::remove_file(self.flat_path(id)?);
+        Ok(())
+    }
+
+    fn remove_migration_copies(&self, id: &str) -> Result<()> {
+        let Some(name) = self.root.file_name().and_then(|name| name.to_str()) else { return Ok(()); };
+        let parent = self.root.parent().filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")).canonicalize()?;
+        let prefix = format!("{name}.backup-");
+        for entry in fs::read_dir(&parent)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else { continue };
+            if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let backup = entry.path().canonicalize()?;
+            let sessions = match backup.join("sessions").canonicalize() {
+                Ok(path) => path,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if backup.parent() != Some(parent.as_path())
+                || backup.file_name() != Some(name.as_os_str())
+                || sessions.parent() != Some(backup.as_path())
+                || sessions.file_name() != Some(std::ffi::OsStr::new("sessions"))
+            {
+                continue;
+            }
+            Self::remove_session_paths(sessions.join(id), sessions.join(format!("{id}.json")))?;
+            let index_path = backup.join("index.json");
+            if let Ok(bytes) = fs::read(&index_path) {
+                if let Ok(mut index) = serde_json::from_slice::<IndexDoc>(&bytes) {
+                    let count = index.entries.len();
+                    index.entries.retain(|entry| entry.id != id);
+                    if index.entries.len() != count {
+                        write_atomic(&index_path, &serde_json::to_vec(&index)?)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_index_entry(&self, id: &str) -> Result<()> {
         if let Some(mut doc) = self.read_index() {
+            let count = doc.entries.len();
             doc.entries.retain(|entry| entry.id != id);
-            let _ = self.write_index(&doc);
+            if count != doc.entries.len() {
+                doc.updated_at = now_millis();
+                self.write_index(&doc)?;
+            }
         }
         Ok(())
     }
@@ -1270,7 +1400,7 @@ impl Vault {
         let mut ids = Vec::new();
         for entry in entries {
             let name = entry?.file_name().to_string_lossy().into_owned();
-            if let Some(id) = name.strip_suffix(".json") {
+            if let Some(id) = name.strip_suffix(".json").filter(|id| self.is_deleted(id)) {
                 ids.push(id.to_owned());
             }
         }
@@ -1278,7 +1408,7 @@ impl Vault {
         Ok(ids)
     }
 
-    /// 墓碑与删除时间，供同步判断谁更晚。
+    /// 墓碑与删除时间，供同步传播删除记录。
     pub fn tombstone_times(&self) -> Result<Vec<(String, u64)>> {
         let mut out = Vec::new();
         for id in self.tombstones()? {
@@ -1295,6 +1425,8 @@ impl Vault {
 
     /// 小窗关闭时登记槽位，供 3 分钟内恢复。
     pub fn close_slot(&mut self, entry: Entry, session_id: &str, at: u64) -> Result<()> {
+        let _write = lock_writes();
+        self.require_live(session_id)?;
         // 先校验会话存在，避免槽位指向已删除的会话。
         if self.meta(session_id)?.is_none() && !self.flat_path(session_id)?.exists() {
             return Err(Error::InvalidId(session_id.to_owned()));
@@ -1311,7 +1443,7 @@ impl Vault {
     }
 
     pub fn slot(&self, entry: Entry) -> Result<Option<Slot>> {
-        Ok(self.read_slots()?.remove(entry.slot()))
+        Ok(self.read_slots()?.remove(entry.slot()).filter(|slot| !self.is_deleted(&slot.session_id)))
     }
 
     /// 判断某入口是否应续用上次会话；超出时间窗就返回 `None` 让调用方新建。
@@ -1371,6 +1503,7 @@ impl Vault {
 
     /// 扫所有 meta 重建列表缓存，返回重建出来的摘要。
     pub fn rebuild_index(&self) -> Result<Vec<SessionSummary>> {
+        let _write = lock_writes();
         let sessions = self.list()?.sessions;
         let doc = IndexDoc {
             schema: SCHEMA,
@@ -1384,9 +1517,10 @@ impl Vault {
     /// 分页读取会话列表。只读 `index.json` 一个小文件；
     /// 索引缺失或 schema 不符时先重建一次。
     pub fn page(&self, offset: usize, limit: usize) -> Result<SessionPage> {
-        let doc = match self.read_index() {
+        let mut doc = match self.read_index() {
             Some(doc) => doc,
             None => {
+                let _write = lock_writes();
                 // 只扫一遍目录：list() 已经拿到全部摘要，顺手写回索引。
                 let listing = self.list()?;
                 let doc = IndexDoc {
@@ -1398,6 +1532,8 @@ impl Vault {
                 return Ok(Self::slice(doc.entries, offset, limit, listing.skipped));
             }
         };
+        let deleted: std::collections::BTreeSet<_> = self.tombstones()?.into_iter().collect();
+        doc.entries.retain(|entry| !deleted.contains(&entry.id));
         Ok(Self::slice(doc.entries, offset, limit, 0))
     }
 
@@ -1464,6 +1600,9 @@ impl Vault {
             let Ok(bytes) = fs::read(&path) else { continue; };
             let Ok(mut session) = serde_json::from_slice::<Session>(&bytes) else { continue; };
             let Ok(directory) = self.session_dir(&session.id) else { continue; };
+            if self.is_deleted(&session.id) {
+                continue;
+            }
             if directory.join("meta.json").exists() {
                 let _ = fs::rename(&path, path.with_extension("json.migrated"));
                 continue;
@@ -1598,6 +1737,13 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 
 fn attachment_error(message: impl Into<String>) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidData, message.into()))
+}
+
+fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 /// 临时文件写完并同步后再原子替换目标，避免进程中途退出留下半个文件。
@@ -2188,7 +2334,7 @@ mod tests {
         )
         .unwrap();
 
-        let vault = Vault::open(&scratch.path).expect("升级数据目录");
+        let mut vault = Vault::open(&scratch.path).expect("升级数据目录");
 
         let loaded = vault.load("0123456789ab-00").unwrap().expect("迁移后的会话");
         assert_eq!(loaded.messages.len(), 1);
@@ -2209,6 +2355,11 @@ mod tests {
             .expect("迁移前应留下备份");
         let saved = backup.path().join("sessions/0123456789ab-00.json");
         assert!(saved.exists(), "备份里应保留旧的扁平会话文件");
+        let unrelated = backup.path().join("sessions/another.json");
+        fs::write(&unrelated, b"another session").unwrap();
+        vault.delete("0123456789ab-00", 3_000).unwrap();
+        assert!(!saved.exists());
+        assert!(unrelated.exists());
     }
 
     #[test]
@@ -2235,15 +2386,32 @@ mod tests {
     #[test]
     fn deleting_writes_a_tombstone_and_hides_the_session() {
         let mut scratch = Scratch::new();
-        let session = scratch.vault.create(Entry::Search, "待删", 1_000).unwrap();
+        let mut session = scratch.vault.create(Entry::Search, "待删", 1_000).unwrap();
         scratch.vault.append(&session.id, Role::User, "问", 1_100).unwrap();
+        scratch.vault.close_slot(Entry::Search, &session.id, 1_200).unwrap();
+        let directory = scratch.vault.session_dir(&session.id).unwrap();
+        let attachments = directory.join("attachments/run-1");
+        fs::create_dir_all(&attachments).unwrap();
+        fs::write(attachments.join("0.bin"), b"attachment").unwrap();
+        fs::write(directory.join("pending.json"), b"pending").unwrap();
+        let migrated = scratch.vault.flat_path(&session.id).unwrap().with_extension("json.migrated");
+        fs::write(&migrated, b"old conversation").unwrap();
 
-        scratch.vault.delete(&session.id, 2_000).unwrap();
+        scratch.reopen().delete(&session.id, 2_000).unwrap();
 
         assert!(scratch.vault.load(&session.id).unwrap().is_none());
-        assert!(!scratch.vault.session_dir(&session.id).unwrap().exists());
+        assert!(!directory.exists());
+        assert!(!migrated.exists());
         assert_eq!(scratch.vault.tombstones().unwrap(), vec![session.id.clone()]);
         assert!(scratch.vault.list().unwrap().sessions.is_empty());
+        assert!(scratch.vault.page(0, 10).unwrap().sessions.is_empty());
+        assert!(!scratch.vault.read_slots().unwrap().contains_key(Entry::Search.slot()));
+        assert!(scratch.vault.resume(Entry::Search, 2_100, 180_000).unwrap().is_none());
+        assert!(scratch.vault.save_meta(&mut session, 2_200).is_err());
+        scratch.vault.write_relative(&format!("sessions/{}/meta.json", session.id), b"stale download").unwrap();
+        assert!(!directory.exists());
+        let new = scratch.vault.create(Entry::Search, "新会话", 1_000).unwrap();
+        assert_ne!(new.id, session.id);
     }
 
     #[test]

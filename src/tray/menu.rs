@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::theme::{Theme, Token};
 use crate::ui::{font_height, metric, scale};
 
-use super::{command_from, icon, wide, Command, OPEN_ID, QUICK_ID, QUIT_ID, SETTINGS_ID};
+use super::{command_from, frame, icon, wide, Command, OPEN_ID, QUICK_ID, QUIT_ID, SETTINGS_ID};
 
 const HEADER_ID: usize = 1005;
 const DIVIDER_ID: usize = 1006;
@@ -103,9 +103,13 @@ unsafe fn track(window: HWND, shortcut: Option<&str>) -> Option<Command> {
         }
     }
 
-    if installed {
+    let frame = if installed {
+        let frame = style.as_ref().and_then(|style| frame::track(style.theme, style.dpi));
         MENU_STYLE.with(|slot| slot.replace(style));
-    }
+        frame
+    } else {
+        None
+    };
     // Foreground ownership lets Windows dismiss the menu on an outside click.
     SetForegroundWindow(window);
     let picked = TrackPopupMenu(
@@ -117,6 +121,7 @@ unsafe fn track(window: HWND, shortcut: Option<&str>) -> Option<Command> {
         window,
         null(),
     );
+    drop(frame);
     DestroyMenu(menu);
     MENU_STYLE.with(|slot| slot.replace(None));
     PostMessageW(window, WM_NULL, 0, 0);

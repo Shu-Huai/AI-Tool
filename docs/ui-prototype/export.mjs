@@ -74,16 +74,27 @@ try {
       return [...document.querySelectorAll('.icon-btn,button.send')].every(button=>
         button.getAttribute('aria-label') && button.querySelector('svg[aria-hidden=true]')) &&
         [...document.querySelectorAll('select')].every(select=>
-          getComputedStyle(select).appearance==='none' && select.nextElementSibling?.matches('svg')) &&
+          getComputedStyle(select).appearance==='base-select' &&
+          getComputedStyle(select,'::picker(select)').borderTopLeftRadius==='10px' &&
+          select.nextElementSibling?.matches('svg')) &&
         [...document.querySelectorAll('input[type=checkbox]')].every(check=>
           check.nextElementSibling?.matches('svg[aria-hidden=true]')) &&
         [...document.querySelectorAll('.mark')].every(mark=>mark.querySelector('svg'));
     })()`);
     if (!svgControls) throw new Error(`A control is missing its SVG icon: ${query}`);
   }
+  async function openSelect(selector) {
+    const expression = `document.querySelector(${JSON.stringify(selector)})`;
+    await send('Runtime.evaluate', {expression:`${expression}.showPicker()`,userGesture:true});
+    await retry(() => evaluate(`${expression}.matches(':open')`));
+  }
   await navigate('screen=selection&export=1');
   await evaluate(`document.querySelector('[data-action=translate]').click()`);
   if (!await evaluate(`document.querySelector('.float .response').textContent.includes('先恢复原来的剪贴板')`)) throw new Error('Selection action did not open translation');
+  await openSelect('.languages .select-wrap:last-child select');
+  await send('Input.dispatchKeyEvent', {type:'rawKeyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+  await send('Input.dispatchKeyEvent', {type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+  await retry(() => evaluate(`!!document.querySelector('.float') && !document.querySelector('select:open')`));
   await evaluate(`document.querySelector('[data-action=pin]').click()`);
   if (!await evaluate(`document.querySelector('[data-action=pin]').getAttribute('aria-pressed')==='true'`)) throw new Error('Pin did not change state');
   await evaluate(`document.querySelector('.doc-body').click()`);
@@ -105,6 +116,7 @@ try {
     await navigate(`screen=${screen}&export=1${tab ? '&tab='+tab : ''}`);
     const window = await evaluate(`(() => {const r=document.querySelector('.window,.mock-desktop').getBoundingClientRect(); return [r.width,r.height,r.bottom,document.documentElement.scrollWidth];})()`);
     if (window[0] < 700 || window[1] < 450 || window[2] > 810 || window[3] > 1280) throw new Error(`Layout exceeds export bounds: ${screen}/${tab} ${window}`);
+    if (tab==='language') await openSelect('.preferences .field:last-child select');
     const image = await send('Page.captureScreenshot', {format:'png',fromSurface:true});
     const name = tab || screen;
     await writeFile(join(home, 'screens', `${name}.png`), Buffer.from(image.data, 'base64'));

@@ -13,6 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, HICON, LoadIconW, IDI_APPLICATION, WM_APP,
 };
 
+mod frame;
 mod menu;
 pub use menu::{menu_message, popup};
 
