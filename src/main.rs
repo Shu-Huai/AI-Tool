@@ -24,6 +24,7 @@ mod sync;
 mod tavily;
 mod theme;
 mod ui;
+mod update;
 mod render;
 mod vault;
 mod vault_sync;
@@ -219,6 +220,7 @@ struct App {
     /// 设置窗口：首次打开才建，关闭只隐藏。
     preferences: preferences::Preferences,
     sync: sync::Controller,
+    updates: update::Controller,
     attachment_sender: mpsc::Sender<AttachmentReply>,
     attachment_replies: Receiver<AttachmentReply>,
     attachment_jobs: RefCell<std::collections::BTreeMap<&'static str, u64>>,
@@ -260,12 +262,27 @@ struct Binding {
 }
 
 fn main() {
-    let mut arguments = std::env::args().skip(1);
-    if arguments.next().as_deref() == Some(java_worker::COMMAND) {
-        java_worker::run(arguments);
-        return;
+    let mut arguments = std::env::args_os().skip(1);
+    let command = arguments.next();
+    let mut update_result = None;
+    match command.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some(java_worker::COMMAND) => {
+            java_worker::run(arguments.map(|argument| argument.to_string_lossy().into_owned()));
+            return;
+        }
+        Some(update::HELPER_COMMAND) => {
+            update::run_helper(arguments);
+            return;
+        }
+        Some(update::RESULT_COMMAND) => {
+            update_result = arguments.next().and_then(|value| value.into_string().ok());
+            if let Some(folder) = arguments.next() {
+                update::cleanup_after_restart(folder.into());
+            }
+        }
+        _ => {}
     }
-    if let Err(error) = run() {
+    if let Err(error) = run(update_result.as_deref()) {
         let message = wide(&error.to_string());
         unsafe {
             MessageBoxW(
@@ -286,7 +303,7 @@ impl Drop for InstanceLock {
     }
 }
 
-fn run() -> std::io::Result<()> {
+fn run(update_result: Option<&str>) -> std::io::Result<()> {
     unsafe {
         let instance_lock = CreateMutexW(std::ptr::null(), 0, w!("Local\\AiTool.Selection.Instance"));
         if instance_lock.is_null() {
@@ -455,6 +472,7 @@ fn run() -> std::io::Result<()> {
                 full: full::Full::new(),
                 preferences: preferences::Preferences::new(),
                 sync: sync::Controller::new(),
+                updates: update::Controller::new(update_result),
                 attachment_sender,
                 attachment_replies,
                 attachment_jobs: RefCell::new(std::collections::BTreeMap::new()),
@@ -524,6 +542,9 @@ fn run() -> std::io::Result<()> {
         APP.with(|slot| {
             if let Some(app) = slot.get() {
                 app.open_full();
+                if let Some(error) = update_result.filter(|result| *result != "ok") {
+                    MessageBoxW(app.full.window(), wide(error).as_ptr(), w!("AI Tool 更新"), MB_ICONERROR);
+                }
             }
         });
         let mut message: MSG = zeroed();
@@ -749,6 +770,18 @@ impl App {
     }
 
     unsafe fn tick(&self) {
+        let update = self.updates.poll();
+        if update.prompt {
+            preferences::open(self);
+        }
+        if update.changed {
+            self.preferences.update_state(&self.updates.view());
+        }
+        if update.exit {
+            self.stop_run();
+            self.command(tray::Command::Quit);
+            return;
+        }
         self.receive_attachments();
         if self.sync.poll(|| self.settings(), |next| self.apply_synced_settings(next)) {
             self.preferences.webdav_state(&self.sync.view(false));
@@ -1762,7 +1795,12 @@ unsafe fn build_view(
     let html = html.replacen("<html ", &format!("<html data-theme=\"{color_scheme}\" "), 1);
     let search = App::with(|app| app.settings().is_some_and(|settings| settings.search_configured())).unwrap_or(false);
     let initial_document = Cell::new(true);
-    wry::WebViewBuilder::new()
+    // WebView2's default cache is next to the executable, where a standard user
+    // cannot write after installing into Program Files.
+    let profile = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir).join("AI Tool").join("WebView2");
+    let mut context = wry::WebContext::new(Some(profile));
+    wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_browser_accelerator_keys(view != "settings")
         .with_html(html)
         .with_initialization_script(format!("window.aiToolSearch={search};"))
@@ -1938,6 +1976,7 @@ mod webview_tests {
             active_hotkey: None,
             tavily_api_key: "",
             webdav_state: "{}",
+            update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
             status: "",
         });
         let panel = |kind| design::panel_page(&design::PanelPage {
@@ -1972,13 +2011,27 @@ mod webview_tests {
                     const seconds=document.querySelector('[data-field=restore_seconds]');
                     seconds.value='90';
                     document.querySelector('[data-action=save]').click();
+                    const update={automatic:true,version:'0.2.0',phase:'available',latest:'0.3.0',prompt:true};
+                    setUpdateState({...update,phase:'idle',prompt:false});
+                    setUpdateState(update);
+                    const dialog=document.getElementById('update-dialog');
+                    const prompted=dialog.open&&document.querySelector('[data-setting=update]').getAttribute('aria-current')==='true';
+                    dialog.dispatchEvent(new Event('cancel',{cancelable:true}));
+                    const dismissed=!dialog.open;
+                    setUpdateState({...update,prompt:false});
+                    document.querySelector('[data-action=update-review]').click();
+                    const reviewed=dialog.open;
+                    dialog.querySelector('[value=install]').click();
                     window.post=post;
                     const passed=independent&&shortcut.readOnly&&shortcut.value==='Ctrl+F2'&&
                       sent.some(message=>message.kind==='probe'&&message.probe==='vision'&&message.quick_disable_thinking===false)&&
                       sent.some(message=>message.kind==='set-shortcut'&&message.quick_hotkey==='Ctrl+F2')&&
-                      sent.some(message=>message.kind==='save'&&message.page==='keys'&&message.restore_seconds==='90');
+                      sent.some(message=>message.kind==='save'&&message.page==='keys'&&message.restore_seconds==='90')&&
+                      prompted&&dismissed&&
+                      sent.filter(message=>message.kind==='update-dismiss').length===1&&
+                      sent.filter(message=>message.kind==='update-install').length===1;
                     document.querySelector('[data-setting=model]').click();
-                    return passed||JSON.stringify({independent,sent,active:document.activeElement?.tagName});
+                    return passed||JSON.stringify({independent,prompted,dismissed,reviewed,sent,active:document.activeElement?.tagName});
                 })()"#),
             ("result", panel(design::PanelKind::Translate),
                 "!!document.querySelector('#target') && typeof window.setAnswer === 'function'"),

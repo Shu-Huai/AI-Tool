@@ -1,0 +1,80 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check release version
+        id: version
+        shell: pwsh
+        run: |
+          $package = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = $package.packages[0].version
+          if ($version -notmatch '^\d+\.\d+\.\d+$' -or $env:GITHUB_REF_NAME -cne "v$version") {
+            throw 'A stable release tag must match the Cargo package version.'
+          }
+          "number=$version" >> $env:GITHUB_OUTPUT
+      - name: Test and build Windows x64
+        shell: pwsh
+        run: |
+          cargo test --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Package and smoke test installer
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.number }}
+        shell: pwsh
+        run: |
+          $binary = '.\target\x86_64-pc-windows-msvc\release\selection-spike.exe'
+          .\installer\Build-Installer.ps1 -AppExecutable $binary -Version $env:RELEASE_VERSION
+          .\installer\Test-Installer.ps1 -SetupExecutable '.\target\distribution\AI-Tool-Setup-x64.exe' -AppExecutable $binary
+      - name: Upload verified assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: |
+            target/distribution/AI-Tool-Setup-x64.exe
+            target/distribution/AI-Tool-Setup-x64.exe.sha256
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+      - name: Publish GitHub Release
+        shell: bash
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if is_draft="$(gh release view "$tag" --json isDraft --jq '.isDraft')"; then
+            if [[ "$is_draft" == 'false' ]]; then
+              echo 'Release already published.'
+              exit 0
+            fi
+            gh release upload "$tag" AI-Tool-Setup-x64.exe AI-Tool-Setup-x64.exe.sha256 --clobber
+          else
+            gh release create "$tag" AI-Tool-Setup-x64.exe AI-Tool-Setup-x64.exe.sha256 \
+              --draft --verify-tag --title "AI Tool $tag" --generate-notes
+          fi
+          gh release edit "$tag" --draft=false --latest

@@ -4,7 +4,7 @@
 
 ## 使用
 
-在装有 WebView2 Runtime 的 Windows x64 上直接启动便携版 AI Tool。已运行旧版时，先从系统托盘退出旧版。关闭窗口会隐藏应用，托盘菜单提供完整窗口、设置、快捷聊天和退出入口。
+在装有 WebView2 Runtime 的 Windows x64 上运行 `AI-Tool-Setup-x64.exe`。默认安装到 `C:\Program Files\AI Tool`，首次安装可选择其他目录。升级沿用当前安装目录，设置和会话保存在用户目录。关闭窗口会隐藏应用，托盘菜单提供完整窗口、设置、快捷聊天和退出入口。
 
 - 在「模型与搜索」中填写 OpenAI 兼容端点、模型标识和 API Key。模型卡片可以分别检测文本连通性和图片识别，联网搜索卡片单独检测 Tavily。
 - 点击「快捷键与窗口」中的快捷键框，按下新组合键，注册成功后即生效。小窗默认在关闭后的 180 秒内恢复最近会话，可修改时长，或设为 0 关闭自动恢复。点「在完整窗口继续」可打开同一会话。
@@ -12,6 +12,7 @@
 - 输入框支持 PNG、JPEG、WebP、PDF 以及 UTF-8 TXT、Markdown、CSV、JSON，每次最多 4 个，每个最多 4 MiB，合计最多 8 MiB。每个文本附件最多 128 KiB。图片和 PDF 需要模型网关支持相应的消息类型。
 - 在「WebDAV 同步」填写 HTTPS 目录或 `settings.json` 地址，可在连接卡片检测读写和删除权限。保存后支持手动或自动同步设置、会话和附件。远端设置文件包含明文 API Key，WebDAV 密码由当前 Windows 用户的 DPAPI 保护。 [会话存储与同步设计](docs/会话存储与同步设计.md)
 - 打开会话后，从标题栏点「删除会话」并确认。应用清理本机文件，随后通过 WebDAV 删除远端目录并通知其他设备。
+- 「设置 → 更新」支持手动检测。开启自动检测后，每次打开完整窗口和后台每隔 24 小时都会检测。发现新版会先询问，确认后下载安装包并校验，退出应用，按 Windows 授权提示完成安装并重新打开。应用内安装适用于通过安装包安装的版本。
 
 ## 交接文档
 
@@ -36,5 +37,11 @@ cargo build --release --locked
 ```
 
 主要入口和验收方法见 [开发交接](docs/开发交接.md)。
+
+### 安装包发布
+
+在 Windows 上构建后，可运行 `.\installer\Build-Installer.ps1 -AppExecutable .\target\release\selection-spike.exe -Version 0.2.0`，版本号使用 `Cargo.toml` 中的当前版本，产物在 `target\distribution`。
+
+向 GitHub 推送与 Cargo 版本一致的稳定标签（例如 `v0.2.0`）时，发布工作流会运行测试，构建并验证安装包，然后上传到 GitHub Releases。应用内检测使用公开发布的 `AI-Tool-Setup-x64.exe`。
 
 应用内图标统一使用本地 SVG。按钮、折叠箭头、状态勾选和品牌标记禁止用字符或 Emoji 充当图标。WebView 按钮复用 `design::icon` 并提供可访问名称，托盘动作使用 [共享 SVG](assets/tray-icons.svg)。Windows 标题栏的系统按钮由操作系统绘制。

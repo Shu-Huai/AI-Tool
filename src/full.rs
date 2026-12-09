@@ -81,6 +81,9 @@ pub fn open_at(app: &App, session_id: Option<&str>) -> bool {
         ShowWindow(window, if IsIconic(window) != 0 { SW_RESTORE } else { SW_SHOW });
         let _ = SetForegroundWindow(window);
     }
+    if app.updates.full_opened() {
+        app.preferences.update_state(&app.updates.view());
+    }
     true
 }
 

@@ -37,6 +37,7 @@ const ICONS: &[(&str, &str)] = &[
     ("terminal", r#"<rect x="4" y="5" width="16" height="14" rx="2"/><path d="m8 9 3 3-3 3m4 0h4"/>"#),
     ("keyboard", r#"<rect x="3.5" y="6" width="17" height="12" rx="2"/><path d="M7 10h1m3 0h1m3 0h1m-8 4h8"/>"#),
     ("sync", r#"<path d="M19 10a7 7 0 0 0-12-4L4 9m0-4v4h4m-3 5a7 7 0 0 0 12 4l3-3m0 4v-4h-4"/>"#),
+    ("download", r#"<path d="M12 4v11m-4-4 4 4 4-4M5 16v3a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3"/>"#),
     ("check", r#"<path d="m5 12 4 4L19 6"/>"#),
     ("eye", r#"<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.5"/>"#),
     ("folder", r#"<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>"#),
@@ -840,17 +841,19 @@ pub struct SettingsPage<'a> {
     pub active_hotkey: Option<&'a str>,
     pub tavily_api_key: &'a str,
     pub webdav_state: &'a str,
+    pub update_state: &'a str,
     /// 页面打开时显示的状态提示（例如保存成功）。
     pub status: &'a str,
 }
 
-/// 设置页：四个分类，模型与语言可保存，其余按当前实现如实标注。
+/// 设置页。常规选项共用保存栏，同步和更新各自提供操作入口。
 pub fn settings_page(page: &SettingsPage<'_>) -> String {
     let nav = [
         ("model", "模型与搜索", "gear"),
         ("language", "翻译", "language"),
         ("keys", "快捷键与窗口", "keyboard"),
         ("sync", "WebDAV 同步", "sync"),
+        ("update", "更新", "download"),
     ]
     .iter()
     .enumerate()
@@ -940,6 +943,27 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
         connection_probe = probe("dav", "检测 WebDAV 连通性"),
     );
 
+    let update_section = format!(r#"<section class="settings-section"><h2>软件更新</h2>
+  <div class="field"><div>当前版本</div><div class="update-version" id="update-version"></div></div>
+  <div class="field" id="update-latest-row" hidden><div>最新版本</div><div class="update-version" id="update-latest"></div></div>
+  <label class="field" for="update-auto"><div>自动检测更新<small id="update-auto-help">发现新版本时提示你确认安装。</small></div>
+    <div><span class="check-wrap switch-wrap"><input id="update-auto" type="checkbox" role="switch" aria-describedby="update-auto-help">{check}</span></div></label>
+</section>
+<div class="sync-actions update-actions">
+  <p class="status" id="update-status" role="status"></p>
+  <button class="btn line-btn" type="button" data-action="update-check">{sync}检测更新</button>
+  <button class="btn solid" type="button" data-action="update-review" hidden>{download}安装更新</button>
+</div>
+<div class="update-progress" id="update-progress" hidden>
+  <progress id="update-meter" max="100" aria-label="更新下载进度"></progress><span id="update-percent" aria-hidden="true"></span>
+</div>
+<script type="application/json" id="update-initial">{state}</script>"#,
+        check = icon("check"),
+        sync = icon("sync"),
+        download = icon("download"),
+        state = page.update_state.replace('<', "\\u003c").replace('>', "\\u003e"),
+    );
+
     let inner = format!(
         r#"<article class="settings-page">
   <div class="settings-grid">
@@ -955,6 +979,7 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
           <div data-page="language" hidden>{language_section}</div>
           <div data-page="keys" hidden>{keys_section}</div>
           <div data-page="sync" hidden>{sync_section}</div>
+          <div data-page="update" hidden>{update_section}</div>
         </div>
       </div>
       <footer class="settings-footer">
@@ -965,6 +990,16 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
       </footer>
     </section>
   </div>
+  <dialog class="confirm-dialog" id="update-dialog" aria-labelledby="update-title" aria-describedby="update-detail">
+    <form method="dialog">
+      <h2 id="update-title">安装更新？</h2>
+      <p id="update-detail"></p>
+      <div class="confirm-actions">
+        <button class="btn line-btn" type="submit" value="dismiss" autofocus>稍后</button>
+        <button class="btn solid" type="submit" value="install">下载并安装</button>
+      </div>
+    </form>
+  </dialog>
 </article>"#,
         back = icon("back"),
         nav = nav,
@@ -972,13 +1007,14 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
         language_section = language_section,
         keys_section = keys_section,
         sync_section = sync_section,
+        update_section = update_section,
         status = escape(page.status),
     );
     shell(&inner, SETTINGS_SCRIPT)
 }
 
 const SETTINGS_SCRIPT: &str = r#"(function(){
-  var titles={model:'模型与搜索',language:'翻译',keys:'快捷键与窗口',sync:'WebDAV 同步'};
+  var titles={model:'模型与搜索',language:'翻译',keys:'快捷键与窗口',sync:'WebDAV 同步',update:'更新'};
   var current='model', statuses=Object.create(null);
   var footer=document.querySelector('.settings-footer');
   var status=document.getElementById('settings-status');
@@ -1083,18 +1119,92 @@ const SETTINGS_SCRIPT: &str = r#"(function(){
     document.querySelectorAll('[data-page]').forEach(function(page){page.hidden=page.dataset.page!==key;});
     document.getElementById('settings-title').textContent=titles[key];
     document.querySelector('.preferences-scroll').scrollTop=0;
-    footer.hidden=key==='sync';
+    footer.hidden=key==='sync'||key==='update';
     var keyInput=document.querySelector('[data-field=api_key]');
     keyInput.type='password';
     document.querySelector('[data-action=reveal]').textContent='显示';
     showStatus();
   }
+  function updateNode(id){ return document.getElementById('update-'+id); }
+  var updateAuto=updateNode('auto');
+  var updateCheck=document.querySelector('[data-action=update-check]');
+  var updateReview=document.querySelector('[data-action=update-review]');
+  var updateDialog=updateNode('dialog');
+  var updateMeter=updateNode('meter');
+  var updateLatest='', handledPrompt=null, installRequested=false;
+  var updateMessages={idle:'可手动检测新版本。',checking:'正在检测更新…',current:'当前已是最新版本。',
+    available:'有新版本可安装。',downloading:'正在下载更新…',installing:'正在安装更新…',error:'更新未完成。'};
+  window.openUpdatePage=function(){
+    if(current!=='update'){ activate('update'); }
+  };
+  function showUpdateDialog(){
+    if(updateReview.hidden||updateReview.disabled||updateDialog.open){ return; }
+    updateReview.focus();
+    updateDialog.showModal();
+  }
+  window.setUpdateState=function(state){
+    var phase=state.phase||'idle', version=state.version||'—';
+    updateLatest=state.latest||'';
+    updateNode('version').textContent=version;
+    updateNode('latest').textContent=updateLatest;
+    updateNode('latest-row').hidden=!updateLatest||updateLatest===version;
+    updateAuto.checked=!!state.automatic;
+    var available=phase==='available';
+    if(!available){ installRequested=false; }
+    updateCheck.disabled=installRequested||['checking','downloading','installing'].includes(phase);
+    updateReview.hidden=!available;
+    updateReview.disabled=installRequested;
+    var feedback=updateNode('status');
+    feedback.className='status'+(phase==='error'?' error':phase==='current'?' ok':'');
+    var message=state.message||updateMessages[phase]||updateMessages.idle;
+    if(feedback.textContent!==message){ feedback.textContent=message; }
+    var downloading=phase==='downloading';
+    updateNode('progress').hidden=!downloading;
+    var percent=Number.isInteger(state.progress)?Math.max(0,Math.min(100,state.progress)):null;
+    if(percent===null){ updateMeter.removeAttribute('value'); } else { updateMeter.value=percent; }
+    updateNode('percent').textContent=percent===null?'':percent+'%';
+    updateNode('detail').textContent=(updateLatest?'将下载并安装 '+updateLatest+'。':'将下载并安装新版本。')+'安装时应用将退出并重新启动。';
+    if(!state.prompt){ handledPrompt=null; }
+    if(updateReview.hidden){
+      if(updateDialog.open){ updateDialog.close(); }
+    }else if(state.prompt&&handledPrompt!==updateLatest){
+      window.openUpdatePage();
+      showUpdateDialog();
+    }
+  };
+  updateAuto.addEventListener('change',function(){ post({kind:'update-auto',enabled:updateAuto.checked}); });
+  function finishUpdateDialog(install){
+    if(!updateDialog.open){ return; }
+    handledPrompt=updateLatest;
+    if(install){
+      installRequested=true;
+      updateReview.disabled=true;
+      updateCheck.disabled=true;
+    }
+    updateDialog.close();
+    post({kind:install?'update-install':'update-dismiss'});
+  }
+  updateDialog.querySelector('form').addEventListener('submit',function(event){
+    event.preventDefault();
+    finishUpdateDialog(event.submitter?.value==='install');
+  });
+  updateDialog.addEventListener('cancel',function(event){
+    event.preventDefault();
+    finishUpdateDialog(false);
+  });
+  window.setUpdateState(JSON.parse(updateNode('initial').textContent||'{}'));
   document.addEventListener('click',function(event){
     var nav=event.target.closest('[data-setting]');
     if(nav){ activate(nav.getAttribute('data-setting')); return; }
     var action=event.target.closest('[data-action]');
     if(!action){ return; }
     var name=action.getAttribute('data-action');
+    if(name==='update-check'){
+      updateCheck.disabled=true;
+      post({kind:'update-check'});
+      return;
+    }
+    if(name==='update-review'){ showUpdateDialog(); return; }
     if(name==='probe'&&action.dataset.probe==='dav'){
       post({kind:'probe',probe:'dav',url:dav('url').value,username:dav('user').value,
         password:dav('password').value,clear_password:dav('clear').checked});
@@ -1298,7 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_page_has_the_four_sections_and_a_save_button() {
+    fn settings_page_has_separate_sync_and_update_actions() {
         let page = settings_page(&SettingsPage {
             endpoint: "https://api.example.com/v1",
             api_key: "k",
@@ -1311,9 +1421,10 @@ mod tests {
             active_hotkey: Some("Ctrl+F1"),
             tavily_api_key: "",
             webdav_state: "{}",
+            update_state: r#"{"message":"</script><script>alert(1)</script>"}"#,
             status: "",
         });
-        for id in ["model", "language", "keys", "sync"] {
+        for id in ["model", "language", "keys", "sync", "update"] {
             assert!(page.contains(&format!("data-page=\"{id}\"")), "缺少 {id}");
         }
         assert!(page.contains("data-action=\"save\""));
@@ -1332,6 +1443,12 @@ mod tests {
         assert!(page.contains("填写目录地址"));
         // 填进来的是目录地址，不然用户会以为自己漏填了文件名。
         assert!(page.contains("replace(/settings\\.json$/,'')"));
+        assert!(page.contains(r#"id="update-auto" type="checkbox" role="switch""#));
+        assert!(page.contains(r#"id="update-dialog" aria-labelledby="update-title" aria-describedby="update-detail""#));
+        assert!(page.contains(r#"value="dismiss" autofocus"#));
+        assert!(page.contains(r#"data-action="update-check""#));
+        assert!(page.contains(r"\u003c/script\u003e\u003cscript\u003ealert(1)\u003c/script\u003e"));
+        assert!(!page.contains("<script>alert(1)</script>"));
     }
 
     #[test]

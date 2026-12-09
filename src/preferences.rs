@@ -1,4 +1,4 @@
-//! 设置窗口：模型、翻译、快捷键与同步四个分类。
+//! 设置窗口：模型、翻译、快捷键、同步与更新。
 //!
 //! 和完整窗口一样，首次打开才建；关掉只是隐藏。保存写回
 //! `%APPDATA%\AI Tool\settings.json`，界面里显示的都是这份文件的真值。
@@ -125,6 +125,10 @@ impl Preferences {
         self.run_script(&format!("window.setWebDavState?.({state});"));
     }
 
+    pub fn update_state(&self, state: &serde_json::Value) {
+        self.run_script(&format!("window.setUpdateState?.({state});"));
+    }
+
     pub fn apply_settings(&self, settings: &Settings, active_shortcut: Option<&str>) {
         let active = serde_json::json!(active_shortcut);
         let fields = serde_json::to_value(settings).unwrap_or_default();
@@ -174,6 +178,7 @@ pub fn render(app: &App) {
     let settings = app.settings().unwrap_or_default();
     let active_hotkey = app.shortcut_label();
     let webdav_state = app.sync.view(true).to_string();
+    let update_state = app.updates.view().to_string();
     let html = design::settings_page(&SettingsPage {
         endpoint: &settings.endpoint,
         api_key: &settings.api_key,
@@ -186,6 +191,7 @@ pub fn render(app: &App) {
         active_hotkey: active_hotkey.as_deref(),
         tavily_api_key: &settings.tavily_api_key,
         webdav_state: &webdav_state,
+        update_state: &update_state,
         status: "",
     });
     app.preferences.reload(&html);
@@ -228,6 +234,20 @@ pub fn handle(app: &App, message: &serde_json::Value) {
         }
         Some("capture-shortcut") => app.preferences.capturing_shortcut.set(message["active"] == true),
         Some("set-shortcut") => set_shortcut(app, message),
+        Some("update-check" | "update-install" | "update-auto" | "update-dismiss") => {
+            match message["kind"].as_str() {
+                Some("update-check") => { app.updates.check(true); }
+                Some("update-install") => app.updates.install(),
+                Some("update-auto") => {
+                    if let Some(enabled) = message["enabled"].as_bool() {
+                        app.updates.automatic(enabled);
+                    }
+                }
+                Some("update-dismiss") => app.updates.dismiss(),
+                _ => {}
+            }
+            app.preferences.update_state(&app.updates.view());
+        }
         Some("webdav-save") => {
             let config = crate::webdav::Config {
                 url: message["url"].as_str().unwrap_or_default().to_owned(),
