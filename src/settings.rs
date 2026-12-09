@@ -193,7 +193,7 @@ fn translation_direction_uses_local_text_and_respects_overrides() {
     assert_eq!(settings.translation_target("你好"), "日本語");
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temporary = path.to_path_buf();
     let name = path
         .file_name()

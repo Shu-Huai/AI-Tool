@@ -331,6 +331,11 @@ h1, h2, h3, p, ul { margin: 0; }
 .probe-row .status:empty { display: none; }
 .sync-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .sync-actions .status { flex: 1; }
+.update-version { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.update-actions .status { flex-basis: 160px; max-height: none; overflow: visible; }
+.update-progress { display: flex; align-items: center; gap: 9px; margin-top: 10px; color: var(--muted); font-size: 12px; }
+.update-progress progress { flex: 1; min-width: 0; height: 8px; accent-color: var(--primary); }
+.update-progress span { font-variant-numeric: tabular-nums; }
 .sync-conflict { display: grid; gap: 6px; margin: 10px 14px 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
 .sync-conflict legend { color: var(--ink); font-size: 12px; overflow-wrap: anywhere; }
 .sync-conflict label { display: flex; gap: 6px; align-items: baseline; font-size: 12px; overflow-wrap: anywhere; cursor: pointer; }
