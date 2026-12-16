@@ -34,7 +34,11 @@ try {
     if (!(Test-Path -LiteralPath $NsisArchive -PathType Leaf)) {
         $NsisArchive = Join-Path $compilerWork 'nsis-3.12.zip'
         $nsisUrl = 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.12/nsis-3.12.zip'
-        Invoke-WebRequest -Uri $nsisUrl -OutFile $NsisArchive -TimeoutSec 120
+        # SourceForge serves an HTML download page to PowerShell's default user agent.
+        & curl.exe --fail --location --silent --show-error --retry 3 --retry-delay 2 --max-time 300 --output $NsisArchive $nsisUrl
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $NsisArchive -PathType Leaf)) {
+            throw "Could not download the NSIS 3.12 archive. curl exit code: $LASTEXITCODE"
+        }
     }
     $nsisSha256 = '56581f90db321581c5381193d796fffcf2d24b2f8fed2160a6c6a3baa67f2c4f'
     if ((Get-FileHash -LiteralPath $NsisArchive -Algorithm SHA256).Hash -ne $nsisSha256) {
