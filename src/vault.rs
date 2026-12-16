@@ -1465,6 +1465,16 @@ impl Vault {
         Ok(self.read_slots()?.remove(entry.slot()).filter(|slot| !self.is_deleted(&slot.session_id)))
     }
 
+    /// 手动新建对话时清除该入口的恢复槽位；会话本身不删除。重复清除为无操作。
+    pub fn clear_slot(&mut self, entry: Entry) -> Result<()> {
+        let _write = lock_writes();
+        let mut slots = self.read_slots()?;
+        if slots.remove(entry.slot()).is_some() {
+            self.write_slots(&slots)?;
+        }
+        Ok(())
+    }
+
     /// 判断某入口是否应续用上次会话；超出时间窗就返回 `None` 让调用方新建。
     pub fn resume(&self, entry: Entry, at: u64, window_millis: u64) -> Result<Option<Session>> {
         if window_millis == 0 {
@@ -2112,6 +2122,41 @@ mod tests {
             .expect("有槽位");
         assert_eq!(slot.session_id, second.id);
         assert_eq!(slot.closed_at, 20);
+    }
+
+    #[test]
+    fn clearing_a_slot_forgets_only_that_entry() {
+        let scratch = Scratch::new();
+        let mut vault = Vault::open(&scratch.path).expect("打开");
+        vault.clear_slot(Entry::Quick).expect("清空库里的槽位");
+        let quick = vault.create(Entry::Quick, "快捷", 1_000).expect("新建");
+        let translated = vault.create(Entry::Translate, "翻译", 1_000).expect("新建");
+        vault
+            .close_slot(Entry::Quick, &quick.id, 10_000)
+            .expect("登记快捷");
+        vault
+            .close_slot(Entry::Translate, &translated.id, 10_000)
+            .expect("登记翻译");
+
+        vault.clear_slot(Entry::Quick).expect("清除快捷槽位");
+        assert!(vault.slot(Entry::Quick).expect("读取").is_none());
+        assert!(vault
+            .resume(Entry::Quick, 10_100, 180_000)
+            .expect("恢复")
+            .is_none());
+        assert_eq!(
+            vault
+                .resume(Entry::Translate, 10_100, 180_000)
+                .expect("恢复")
+                .map(|session| session.id),
+            Some(translated.id.clone())
+        );
+        vault.clear_slot(Entry::Quick).expect("重复清除");
+        assert!(scratch
+            .reopen()
+            .load(&quick.id)
+            .expect("读取")
+            .is_some());
     }
 
     #[test]

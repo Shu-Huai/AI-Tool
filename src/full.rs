@@ -47,6 +47,10 @@ impl Full {
         self.window.get()
     }
 
+    pub(super) fn release_view(&self) {
+        drop(self.view.take());
+    }
+
     fn run_script(&self, script: &str) {
         if let Some(view) = self.view.borrow().as_ref() {
             let _ = view.evaluate_script(script);
@@ -428,17 +432,19 @@ unsafe fn create(app: &App) -> bool {
         hint: &hint,
     });
     match build_view(window, &html, client.right, client.bottom, "full") {
-        Some(view) => {
+        Ok(view) => {
             *app.full.view.borrow_mut() = Some(view);
             app.full.window.set(window);
             true
         }
-        None => {
-            selection::diagnostic("完整窗口的 WebView 起不来");
-            let text = super::wide(
-                "完整窗口的渲染层起不来：这台机器可能缺少 Microsoft Edge WebView2 运行时。\n\
-                 装上 WebView2 Runtime 后再打开完整窗口。",
-            );
+        Err(error) => {
+            let runtime = match wry::webview_version() {
+                Ok(version) => format!("已检测到 WebView2 {version}。"),
+                Err(error) => format!("无法检测到 WebView2 运行时。检测错误：{error}"),
+            };
+            let text = super::wide(&format!(
+                "完整窗口初始化失败。{runtime}\n\n初始化错误：{error}"
+            ));
             MessageBoxW(
                 null_mut(),
                 text.as_ptr(),

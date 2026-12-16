@@ -1,4 +1,5 @@
 use crate::selection::{Request, Selection};
+use crate::app_compat::CopyProfile;
 use std::collections::HashSet;
 use std::mem::size_of;
 use std::ptr::null_mut;
@@ -82,18 +83,30 @@ pub(crate) fn capture(
     owner: usize,
     request: Request,
 ) -> Result<Option<CapturedSelection>, &'static str> {
+    let trace = |stage: String| {
+        crate::selection::trace(&format!(
+            "复制 {stage} | 源={:#x} 点=({},{}) 手势={:?}",
+            request.source, request.x, request.y, request.gesture
+        ))
+    };
+    trace("进入".into());
     unsafe {
         let source = request.source as HWND;
-        if IsHungAppWindow(source) != 0
-            || GetAncestor(
-                WindowFromPoint(POINT {
-                    x: request.x,
-                    y: request.y,
-                }),
-                GA_ROOT,
-            ) != source
-            || !idle(source)
-        {
+        let under = WindowFromPoint(POINT {
+            x: request.x,
+            y: request.y,
+        });
+        let root = GetAncestor(under, GA_ROOT);
+        let hung = IsHungAppWindow(source) != 0;
+        let resting = idle(source);
+        trace(format!(
+            "预检 | 前台={:#x} 源={:#x} 点下={:#x} 根={:#x} 挂起={hung} 空闲={resting}",
+            GetForegroundWindow() as usize,
+            source as usize,
+            under as usize,
+            root as usize,
+        ));
+        if hung || root != source || !resting {
             return Ok(None);
         }
     }
@@ -105,7 +118,7 @@ pub(crate) fn capture(
             CoInitializeEx(None, COINIT_APARTMENTTHREADED)
                 .ok()
                 .map_err(|_| "无法启动剪贴板取词线程")?;
-            let result = capture_on_sta(owner as HWND, request.source as HWND);
+            let result = capture_on_sta(owner as HWND, request);
             CoUninitialize();
             result
         })
@@ -116,38 +129,130 @@ pub(crate) fn capture(
 
 unsafe fn capture_on_sta(
     owner: HWND,
-    source: HWND,
+    request: Request,
 ) -> Result<Option<CapturedSelection>, &'static str> {
-    if !idle(source) {
+    let trace = |stage: &str| crate::selection::trace(&format!("复制 {stage}"));
+    if !copy_target_is_idle(request) {
+        trace(&format!(
+            "目标不空闲 | 点下={:#x} 根={:#x} 前台={:#x}",
+            WindowFromPoint(POINT { x: request.x, y: request.y }) as usize,
+            GetAncestor(WindowFromPoint(POINT { x: request.x, y: request.y }), GA_ROOT) as usize,
+            GetForegroundWindow() as usize,
+        ));
         return Ok(None);
     }
+    trace("目标空闲");
+    let process = crate::process::name(request.source as HWND);
+    let profile = CopyProfile::for_process(&process);
+    trace(&format!(
+        "目标档位 | 进程={process} 自绘光标={} 匿名所有者={} 直接复制={} 按需渲染={} 上限={}ms",
+        profile.custom_cursor,
+        profile.anonymous_owner,
+        profile.direct_copy,
+        profile.delayed_text,
+        profile.deadline.as_millis(),
+    ));
     let history = History::snapshot()?;
+    trace("历史已备份");
+    let ids: Vec<u32> = unsafe {
+        let mut found = Vec::new();
+        let mut id = 0;
+        loop {
+            id = EnumClipboardFormats(id);
+            if id == 0 { break; }
+            found.push(id);
+        }
+        found
+    };
     let mut original = Snapshot::read(owner)?;
-    if !idle(source) || GetClipboardSequenceNumber() != original.sequence {
+    trace(&format!(
+        "原剪贴板已备份 | 序号={} 格式={ids:?}",
+        original.sequence
+    ));
+    if !copy_target_is_idle(request) || GetClipboardSequenceNumber() != original.sequence {
+        trace(&format!(
+            "备份后变化 | 空闲={} 序号={} 期望={}",
+            copy_target_is_idle(request),
+            GetClipboardSequenceNumber(),
+            original.sequence
+        ));
         return Ok(None);
     }
-    let target_pid = window_pid(source);
+    let target_pid = window_pid(request.source as HWND);
     if target_pid == 0 {
+        trace("目标进程号为空");
         return Ok(None);
     }
+    trace(&format!("目标进程={target_pid}"));
     let copy_started = history_time();
     // Try the classic Copy shortcut first. Ctrl+C can interrupt a terminal
     // process, so reserve it for gestures ending over the standard text cursor.
-    let first = copy_shortcut(VK_INSERT, KEYEVENTF_EXTENDEDKEY);
-    let mut copied = if first {
-        wait_for_copy(owner, &mut original, target_pid, Duration::from_millis(220))?
-    } else {
+    // Acrobat 这类只认 Ctrl+C 的应用直接跳过它，免得把 Insert 当成插入操作。
+    let mut copied = if profile.direct_copy {
+        trace("跳过 Ctrl+Insert | 该应用只认 Ctrl+C");
         CopyResult::Unchanged
+    } else {
+        let first = copy_shortcut(VK_INSERT, KEYEVENTF_EXTENDEDKEY);
+        trace(&format!("Ctrl+Insert 已发送={first}"));
+        if first {
+            wait_for_copy(
+                owner,
+                &mut original,
+                target_pid,
+                &profile,
+                Duration::from_millis(220),
+            )?
+        } else {
+            CopyResult::Unchanged
+        }
     };
+    trace(&format!(
+        "首次结果={}",
+        match &copied {
+            CopyResult::Unchanged => "无变化".to_owned(),
+            CopyResult::ReplacedByAnotherApp => "被其他进程写入".to_owned(),
+            CopyResult::Restored(Some(text)) => format!("已恢复，得 {} 字符", text.chars().count()),
+            CopyResult::Restored(None) => "已恢复，但无文本".to_owned(),
+        }
+    ));
     if matches!(copied, CopyResult::Unchanged)
-        && idle(source)
-        && text_cursor()
+        && copy_target_is_idle(request)
+        && (profile.direct_copy || text_cursor())
         && GetClipboardSequenceNumber() == original.sequence
         && copy_shortcut(KEY_C, 0)
     {
-        copied = wait_for_copy(owner, &mut original, target_pid, Duration::from_millis(350))?;
+        trace("Ctrl+C 已发送");
+        copied = wait_for_copy(
+            owner,
+            &mut original,
+            target_pid,
+            &profile,
+            if profile.direct_copy {
+                profile.deadline
+            } else {
+                Duration::from_millis(350)
+            },
+        )?;
+        trace(&format!(
+            "二次结果={}",
+            match &copied {
+                CopyResult::Unchanged => "无变化".to_owned(),
+                CopyResult::ReplacedByAnotherApp => "被其他进程写入".to_owned(),
+                CopyResult::Restored(Some(text)) => format!("已恢复，得 {} 字符", text.chars().count()),
+                CopyResult::Restored(None) => "已恢复，但无文本".to_owned(),
+            }
+        ));
+    } else {
+        trace(&format!(
+            "未试 Ctrl+C | 空闲={} 文本光标={} 序号={} 期望={}",
+            copy_target_is_idle(request),
+            text_cursor(),
+            GetClipboardSequenceNumber(),
+            original.sequence
+        ));
     }
     let CopyResult::Restored(Some(copied)) = copied else {
+        trace("放弃：目标未写入可读文本");
         return Ok(None);
     };
     let text: String = copied.chars().take(MAX_SELECTION_UNITS).collect();
@@ -178,35 +283,95 @@ unsafe fn wait_for_copy(
     owner: HWND,
     original: &mut Snapshot,
     target_pid: u32,
+    profile: &CopyProfile,
     timeout: Duration,
 ) -> Result<CopyResult, &'static str> {
     let deadline = Instant::now() + timeout;
+    let mut changed = false;
     loop {
         if let Some(lock) = Lock::open(owner) {
             let sequence = GetClipboardSequenceNumber();
             if sequence != original.sequence {
-                if !target_copy_is_current(
-                    original.sequence,
-                    sequence,
-                    window_pid(GetClipboardOwner()),
-                    target_pid,
-                ) {
-                    return Ok(CopyResult::ReplacedByAnotherApp);
+                let clipboard_owner = window_pid(GetClipboardOwner());
+                if !changed {
+                    changed = true;
+                    crate::selection::trace(&format!(
+                        "复制等待 | 序号 {}→{} 剪贴板所有者进程={clipboard_owner} 目标进程={target_pid}",
+                        original.sequence, sequence,
+                    ));
+                    if !target_copy_is_current(
+                        original.sequence,
+                        sequence,
+                        clipboard_owner,
+                        target_pid,
+                        profile,
+                    ) {
+                        return Ok(CopyResult::ReplacedByAnotherApp);
+                    }
                 }
-                let text = read_current_text();
+                let text = read_current_text().filter(|text| !text.is_empty() || !profile.delayed_text);
+                if text.is_none() && profile.delayed_text {
+                    // 按需渲染：格式挂上了但正文还没渲染；等读者请求、目标交出
+                    // 文本之前一直重试，剪贴板可能整段时间被目标占着打不开。
+                    crate::selection::trace("复制等待 | 序号已变，正文尚未渲染，继续等待");
+                }
+                let Some(text) = text else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    if Instant::now() >= deadline {
+                        let _ = original.restore(&lock);
+                        return Ok(CopyResult::Restored(None));
+                    }
+                    continue;
+                };
                 original.restore(&lock)?;
-                return Ok(CopyResult::Restored(text));
+                crate::selection::trace(&format!(
+                    "复制等待 | 已恢复原剪贴板，文本长度={}",
+                    text.chars().count()
+                ));
+                return Ok(CopyResult::Restored(Some(text)));
             }
         }
         if Instant::now() >= deadline {
+            if changed {
+                // 目标占过剪贴板但最终没给出正文：把备份放回去，别把一次
+                // 没结果的复制留在用户的剪贴板里。
+                if let Some(lock) = Lock::open(owner) {
+                    let _ = original.restore(&lock);
+                }
+                return Ok(CopyResult::Restored(None));
+            }
             return Ok(CopyResult::Unchanged);
         }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-fn target_copy_is_current(before: u32, current: u32, clipboard_owner: u32, target: u32) -> bool {
-    before != current && target != 0 && clipboard_owner == target
+fn target_copy_is_current(
+    before: u32,
+    current: u32,
+    clipboard_owner: u32,
+    target: u32,
+    profile: &CopyProfile,
+) -> bool {
+    // 多数应用用某个窗口打开剪贴板，所有者进程就是目标进程；Acrobat 这类用
+    // OpenClipboard(NULL)，所有者是空的，此时只认「刚刚被写入过」。
+    before != current
+        && target != 0
+        && (clipboard_owner == target || (profile.anonymous_owner && clipboard_owner == 0))
+}
+
+unsafe fn copy_target_is_idle(request: Request) -> bool {
+    let source = request.source as HWND;
+    let target = WindowFromPoint(POINT {
+        x: request.x,
+        y: request.y,
+    });
+    !target.is_null()
+        && GetAncestor(target, GA_ROOT) == source
+        && !crate::remote_window::contains(target)
+        && !crate::native_edit::focused_control(source)
+            .is_some_and(|focus| focus != target && crate::remote_window::contains(focus))
+        && idle(source)
 }
 
 unsafe fn idle(source: HWND) -> bool {
@@ -225,7 +390,7 @@ unsafe fn window_pid(window: HWND) -> u32 {
     pid
 }
 
-unsafe fn text_cursor() -> bool {
+pub(crate) unsafe fn text_cursor() -> bool {
     let mut info = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
         ..Default::default()
@@ -550,10 +715,15 @@ mod tests {
 
     #[test]
     fn restores_only_after_a_clipboard_write_from_the_target_app() {
-        assert!(!target_copy_is_current(10, 10, 51, 51));
-        assert!(!target_copy_is_current(10, 11, 70, 51));
-        assert!(!target_copy_is_current(10, 11, 0, 51));
-        assert!(target_copy_is_current(10, 11, 51, 51));
+        let strict = CopyProfile::STANDARD;
+        assert!(!target_copy_is_current(10, 10, 51, 51, &strict));
+        assert!(!target_copy_is_current(10, 11, 70, 51, &strict));
+        assert!(!target_copy_is_current(10, 11, 0, 51, &strict));
+        assert!(target_copy_is_current(10, 11, 51, 51, &strict));
+        // Acrobat 用 OpenClipboard(NULL) 写剪贴板：所有者为空也要认。
+        let anonymous = CopyProfile::for_process("Acrobat.exe");
+        assert!(target_copy_is_current(10, 11, 0, 51, &anonymous));
+        assert!(!target_copy_is_current(10, 11, 70, 51, &anonymous));
     }
 
     #[test]

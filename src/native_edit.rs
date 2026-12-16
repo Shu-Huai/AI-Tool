@@ -92,11 +92,10 @@ pub(crate) unsafe fn read_edit(window: HWND) -> Result<Outcome, &'static str> {
     if start >= end {
         return Err("选区为空");
     }
-    let limit = end.min(start + 16_384);
     let text = if unicode {
-        read_utf16(window, start, limit, kind)?
+        read_utf16(window, start, end, kind)?
     } else {
-        read_ansi(window, start, limit)?
+        read_ansi(window, start, end)?
     };
     if query(window, EM_GETSEL, 0, 0, unicode).ok_or("复查 EM_GETSEL 失败")? as u32 != packed_range
     {
@@ -245,6 +244,25 @@ mod tests {
             DestroyWindow(window);
             assert!(matches!(selected, Ok(Outcome::Found(value)) if value.text == "😀中"));
             assert!(matches!(caret, Err("选区为空")));
+        }
+    }
+
+    #[test]
+    fn reads_to_the_actual_end_of_a_long_edit_selection() {
+        unsafe {
+            let text = "文".repeat(20_000) + "末尾";
+            let window = crate::create_window(
+                0,
+                w!("EDIT"),
+                &text,
+                WS_POPUP | ES_MULTILINE as u32,
+                [0, 0, 100, 30],
+                null_mut(),
+            ).unwrap();
+            SendMessageW(window, EM_SETSEL, 0, 20_002);
+            let selected = read_edit(window);
+            DestroyWindow(window);
+            assert!(matches!(selected, Ok(Outcome::Found(value)) if value.text == text));
         }
     }
 

@@ -223,7 +223,10 @@ fn field_label(path: &str) -> &str {
         "/model" => "模型",
         "/reasoning" => "推理强度",
         "/quick_hotkey" => "快捷聊天热键",
-        "/restore_seconds" => "恢复最近会话时长（秒）",
+        "/restore_minutes" => "恢复最近会话时长（分钟）",
+        // 旧配置里的秒数在读取时已折算成分钟，同步对比时仍认这个键。
+        "/restore_seconds" => "恢复最近会话时长（分钟）",
+        "/launch_at_login" => "开机自启",
         "/quick_disable_thinking" => "快捷功能禁用思考",
         "/language" => "译文语言",
         "/source_language" => "源语言",

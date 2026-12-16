@@ -633,15 +633,16 @@ pub fn panel_page(page: &PanelPage<'_>) -> String {
         String::new()
     };
     let footer_state = if page.pinned {
-        "已置顶 · 点击关闭按钮"
+        "已置顶 · Esc 或关闭按钮收起"
     } else {
-        "Esc 关闭"
+        "未置顶 · 切走焦点即收起"
     };
     let inner = format!(
         r#"<article class="float panel-page" data-kind="{kind}">
   <div class="titlebar" id="titlebar">
     <div class="windowname">{mark}<span>{title}</span></div>
     <div class="controls">
+      <button class="icon-btn" type="button" title="新对话" aria-label="新对话" data-action="new">{new}</button>
       <button class="icon-btn" type="button" title="固定窗口" aria-label="固定窗口" data-action="pin" aria-pressed="{pinned}">{pin}</button>
       <button class="icon-btn" type="button" title="关闭窗口" aria-label="关闭窗口" data-action="close">{close}</button>
     </div>
@@ -667,6 +668,7 @@ pub fn panel_page(page: &PanelPage<'_>) -> String {
             _ => mark().to_owned(),
         },
         title = page.kind.title(),
+        new = icon("plus"),
         pin = icon("pin"),
         open = icon("open"),
         close = icon("close"),
@@ -687,7 +689,6 @@ const PANEL_SCRIPT: &str = r#"(function(){
   document.addEventListener('keydown',function(event){
     if(event.key!=='Escape'||event.isComposing||event.defaultPrevented||event.repeat){ return; }
     if(document.querySelector('.select-wrap > select:is(:open)')){ return; }
-    if(pin.getAttribute('aria-pressed')==='true'){ return; }
     event.preventDefault();
     post({kind:'escape'});
   });
@@ -785,7 +786,7 @@ const PANEL_SCRIPT: &str = r#"(function(){
   };
   window.setPinned=function(pinned){
     pin.setAttribute('aria-pressed',pinned?'true':'false');
-    document.getElementById('pin-state').textContent=pinned?'已置顶 · 点击关闭按钮':'Esc 关闭';
+    document.getElementById('pin-state').textContent=pinned?'已置顶 · Esc 或关闭按钮收起':'未置顶 · 切走焦点即收起';
   };
   body.scrollTop=body.scrollHeight;
   if(document.querySelector('.panel-page').dataset.kind==='quick'){ draft.focus({preventScroll:true}); }
@@ -837,7 +838,9 @@ pub struct SettingsPage<'a> {
     pub language: &'a str,
     pub source_language: &'a str,
     pub quick_hotkey: &'a str,
-    pub restore_seconds: u32,
+    /// 关闭小窗后还能续上同一入口的时长，单位分钟。
+    pub restore_minutes: u32,
+    pub launch_at_login: bool,
     pub active_hotkey: Option<&'a str>,
     pub tavily_api_key: &'a str,
     pub webdav_state: &'a str,
@@ -912,11 +915,17 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
     <div><input data-field="quick_hotkey" value="{configured}" readonly aria-describedby="shortcut-help"></div></label>
 </section>
 <section class="settings-section"><h2>浮窗</h2>
-  <label class="field"><div>恢复最近会话<small>关闭小窗后可恢复的时长，单位为秒。0 表示关闭自动恢复。</small></div>
-    <div><input type="number" data-field="restore_seconds" min="0" max="{max_seconds}" step="1" value="{seconds}"></div></label>
-  <p class="settings-info">切出后浮窗保持打开。随时可点击关闭按钮。未固定时，也可切回浮窗按 Esc 关闭。</p>
+  <label class="field"><div>恢复最近会话<small>关闭小窗后，同类小窗在这段时间内再打开会续上原会话；0 表示每次都开新会话，换一种小窗也总是开新会话。单位：分钟。</small></div>
+    <div><input type="number" data-field="restore_minutes" min="0" max="{max_minutes}" step="1" value="{minutes}"></div></label>
+  <p class="settings-info">小窗打开时默认置顶，任何状态都保持在最前。置顶时用 Esc 或关闭按钮收起；取消置顶后，切走焦点也会收起。</p>
+</section>
+<section class="settings-section"><h2>启动</h2>
+  <label class="field"><div>开机自启<small>登录 Windows 后自动启动，只驻留托盘，不弹出窗口。</small></div>
+    <div><span class="check-wrap switch-wrap"><input type="checkbox" role="switch" data-field="launch_at_login"{login_checked}>{check}</span></div></label>
 </section>"#, active = escape(active), configured = escape(page.quick_hotkey),
-        seconds = page.restore_seconds, max_seconds = u32::MAX);
+        minutes = page.restore_minutes, max_minutes = u32::MAX,
+        login_checked = if page.launch_at_login { " checked" } else { "" },
+        check = icon("check"));
 
     let sync_section = format!(r#"<section class="settings-section"><h2>WebDAV 连接</h2>
   <label class="field"><div>地址<small>填写目录地址：设置存在其中的 settings.json，会话存在同目录的 vault 下。</small></div><div><input id="dav-url" type="url" placeholder="https://dav.example.com/AI-Tool/"></div></label>
@@ -1286,6 +1295,39 @@ mod tests {
     }
 
     #[test]
+    fn every_panel_has_a_new_conversation_button() {
+        for kind in [
+            PanelKind::Translate,
+            PanelKind::Search,
+            PanelKind::Explain,
+            PanelKind::Quick,
+        ] {
+            let page = panel_page(&PanelPage {
+                kind,
+                target: "",
+                pinned: false,
+                conversation: "",
+            });
+            let new = page
+                .find(r#"data-action="new""#)
+                .unwrap_or_else(|| panic!("{kind:?} 缺少新对话按钮：{page}"));
+            let pin = page
+                .find(r#"data-action="pin""#)
+                .unwrap_or_else(|| panic!("{kind:?} 缺少置顶按钮：{page}"));
+            let close = page
+                .find(r#"data-action="close""#)
+                .unwrap_or_else(|| panic!("{kind:?} 缺少关闭按钮：{page}"));
+            assert!(new < pin, "{kind:?} 的新对话按钮应排在置顶按钮之前");
+            assert!(pin < close, "{kind:?} 的置顶按钮应排在关闭按钮之前");
+            assert!(page.contains(r#"title="新对话""#), "{kind:?} 缺少按钮标题");
+            assert!(
+                page.contains(r#"aria-label="新对话""#),
+                "{kind:?} 缺少无障碍名称"
+            );
+        }
+    }
+
+    #[test]
     fn chat_page_has_every_hook_the_script_uses() {
         let page = chat_page(&ChatPage {
             model: "deepseek-chat",
@@ -1372,7 +1414,7 @@ mod tests {
         assert!(page.contains(r#"<option value="English" selected>英语</option>"#), "{page}");
         assert!(page.contains("id=\"content\""), "{page}");
         assert!(page.contains("data-action=\"continue\""), "{page}");
-        assert!(page.contains("Esc 关闭"));
+        assert!(page.contains("切走焦点即收起"), "{page}");
     }
 
     #[test]
@@ -1391,6 +1433,22 @@ mod tests {
         assert!(page.contains("aria-pressed=\"true\""), "{page}");
         assert!(page.contains("已置顶"), "{page}");
         assert!(page.contains(r#"data-action="close">"#), "固定小窗应显示关闭按钮");
+    }
+
+    #[test]
+    fn pinned_panel_still_answers_escape_and_says_so() {
+        let page = panel_page(&PanelPage {
+            kind: PanelKind::Translate,
+            target: "English",
+            pinned: true,
+            conversation: "<p>正文</p>",
+        });
+        assert!(page.contains("已置顶 · Esc 或关闭按钮收起"), "{page}");
+        assert!(
+            !page.contains("if(pin.getAttribute('aria-pressed')==='true')"),
+            "置顶时页面不该自己挡掉 Esc：{page}"
+        );
+        assert!(page.contains("kind:'escape'"), "{page}");
     }
 
     #[test]
@@ -1417,7 +1475,8 @@ mod tests {
             language: "简体中文",
             source_language: "auto",
             quick_hotkey: "Ctrl+F1",
-            restore_seconds: 180,
+            restore_minutes: 3,
+            launch_at_login: false,
             active_hotkey: Some("Ctrl+F1"),
             tavily_api_key: "",
             webdav_state: "{}",
@@ -1431,7 +1490,9 @@ mod tests {
         assert!(page.contains("data-field=\"endpoint\""));
         assert!(page.contains(r#"role="switch" data-field="quick_disable_thinking" checked"#));
         assert!(page.contains(r#"data-probe="vision""#));
-        assert!(page.contains(r#"data-field="restore_seconds""#));
+        assert!(page.contains(r#"data-field="restore_minutes""#));
+        assert!(page.contains(r#"data-field="launch_at_login""#));
+        assert!(!page.contains(r#"data-field="launch_at_login" checked"#));
         assert!(!page.contains(r#"data-field="reasoning""#));
         assert!(!page.contains(r#"data-field="provider_params""#));
         assert!(page.contains("data-field=\"tavily_api_key\""));
@@ -1449,6 +1510,28 @@ mod tests {
         assert!(page.contains(r#"data-action="update-check""#));
         assert!(page.contains(r"\u003c/script\u003e\u003cscript\u003ealert(1)\u003c/script\u003e"));
         assert!(!page.contains("<script>alert(1)</script>"));
+    }
+
+    #[test]
+    fn settings_page_marks_the_login_launch_switch_when_it_is_on() {
+        let page = settings_page(&SettingsPage {
+            endpoint: "https://api.example.com/v1",
+            api_key: "",
+            model: "deepseek-chat",
+            quick_disable_thinking: false,
+            language: "简体中文",
+            source_language: "auto",
+            quick_hotkey: "Ctrl+F1",
+            restore_minutes: 0,
+            launch_at_login: true,
+            active_hotkey: None,
+            tavily_api_key: "",
+            webdav_state: "{}",
+            update_state: "{}",
+            status: "",
+        });
+        assert!(page.contains("<h2>启动</h2>"));
+        assert!(page.contains(r#"role="switch" data-field="launch_at_login" checked"#));
     }
 
     #[test]

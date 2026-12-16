@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 /// 配置文件的结构版本，与 WebDAV 同步的兼容性判断相关。
 pub const SCHEMA: u32 = 1;
-pub const DEFAULT_RESTORE_SECONDS: u32 = 180;
+pub const DEFAULT_RESTORE_MINUTES: u32 = 3;
 
 /// 写进配置里的默认端点。用户可以在 JSON 里改。
 const DEFAULT_ENDPOINT: &str = "https://api.commandcode.ai/provider/v1";
@@ -34,7 +34,10 @@ pub struct Settings {
     pub language: String,
     pub source_language: String,
     pub quick_hotkey: String,
-    pub restore_seconds: u32,
+    /// 关闭小窗后还能续上同一入口的时长，单位分钟；0 表示关闭自动恢复。
+    pub restore_minutes: u32,
+    /// 登录 Windows 后自动启动，只驻留托盘，不弹主窗口。
+    pub launch_at_login: bool,
     pub quick_disable_thinking: bool,
     pub tavily_api_key: String,
     /// 随旧版配置保留，当前版本的请求由发起窗口及快捷功能开关决定。
@@ -55,7 +58,8 @@ impl Default for Settings {
             language: "auto".to_owned(),
             source_language: "auto".to_owned(),
             quick_hotkey: crate::hotkey::DEFAULT.to_owned(),
-            restore_seconds: DEFAULT_RESTORE_SECONDS,
+            restore_minutes: DEFAULT_RESTORE_MINUTES,
+            launch_at_login: false,
             quick_disable_thinking: true,
             tavily_api_key: String::new(),
             reasoning: String::new(),
@@ -139,12 +143,17 @@ impl Settings {
 
     pub fn load_from(path: &Path) -> io::Result<Settings> {
         match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice::<Settings>(&bytes).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} 格式不对：{error}", path.display()),
-                )
-            }),
+            Ok(bytes) => {
+                let invalid = |error: serde_json::Error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{} 格式不对：{error}", path.display()),
+                    )
+                };
+                let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+                upgrade_restore_units(&mut value);
+                serde_json::from_value(value).map_err(invalid)
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let settings = Settings::default();
                 settings.save_to(path)?;
@@ -176,8 +185,24 @@ impl Settings {
     }
 
     pub fn restore_millis(&self) -> u64 {
-        u64::from(self.restore_seconds) * 1_000
+        u64::from(self.restore_minutes) * 60_000
     }
+}
+
+/// 旧版把「恢复最近会话」记成秒；换成分钟后按向上取整折算一次，
+/// 免得 180 秒被当成 180 分钟。
+fn upgrade_restore_units(value: &mut serde_json::Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    if object.contains_key("restore_minutes") {
+        return;
+    }
+    let Some(seconds) = object.remove("restore_seconds").and_then(|value| value.as_u64()) else {
+        return;
+    };
+    let minutes = serde_json::Value::from(seconds.div_ceil(60));
+    object.insert("restore_minutes".to_owned(), minutes);
 }
 
 #[cfg(test)]
@@ -191,6 +216,22 @@ fn translation_direction_uses_local_text_and_respects_overrides() {
     assert_eq!(settings.translation_target("你好"), "简体中文");
     settings.language = "日本語".to_owned();
     assert_eq!(settings.translation_target("你好"), "日本語");
+}
+
+#[cfg(test)]
+#[test]
+fn launch_at_login_defaults_off_and_survives_a_restart() {
+    assert!(!Settings::default().launch_at_login);
+    // 旧版本写下的 settings.json 还没有这个键，读到默认关闭。
+    let legacy: Settings = serde_json::from_str(r#"{"schema":1}"#).unwrap();
+    assert!(!legacy.launch_at_login);
+    let enabled = Settings {
+        launch_at_login: true,
+        ..Settings::default()
+    };
+    let text = serde_json::to_string(&enabled).unwrap();
+    let restored: Settings = serde_json::from_str(&text).unwrap();
+    assert!(restored.launch_at_login);
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -265,13 +306,37 @@ mod tests {
             api_key: "user-abc".to_owned(),
             language: "English".to_owned(),
             max_tokens: 512,
-            restore_seconds: 90,
+            restore_minutes: 90,
             quick_disable_thinking: false,
             ..Settings::default()
         };
         original.save_to(&path).expect("应能写入");
         let loaded = Settings::load_from(&path).expect("应能读回");
         assert_eq!(loaded, original);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_restore_window_in_seconds_becomes_minutes() {
+        let dir = scratch("restore-units");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, br#"{"schema":1,"restore_seconds":180}"#).unwrap();
+        let loaded = Settings::load_from(&path).expect("旧键应被折算，不该报错");
+        assert_eq!(loaded.restore_minutes, 3);
+        assert_eq!(loaded.restore_millis(), 180_000);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_restore_window_rounds_up_and_never_down_to_nothing() {
+        let dir = scratch("restore-round");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, br#"{"schema":1,"restore_seconds":90}"#).unwrap();
+        // 90 秒 = 1.5 分钟：向上取整成 2 分钟，不能折成 0（0 是不恢复）。
+        let loaded = Settings::load_from(&path).expect("旧键应被折算");
+        assert_eq!(loaded.restore_minutes, 2);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -369,7 +434,7 @@ mod tests {
         let settings: Settings = serde_json::from_value(serde_json::json!({
             "reasoning": "high", "provider_params": {"reasoning_effort": "high"}
         })).unwrap();
-        assert_eq!(settings.restore_seconds, DEFAULT_RESTORE_SECONDS);
+        assert_eq!(settings.restore_minutes, DEFAULT_RESTORE_MINUTES);
         assert!(settings.quick_disable_thinking);
     }
 }

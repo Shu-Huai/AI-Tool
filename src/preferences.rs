@@ -88,6 +88,10 @@ impl Preferences {
         self.window.get()
     }
 
+    pub(super) fn release_view(&self) {
+        drop(self.view.take());
+    }
+
     pub fn capturing_shortcut(&self) -> bool {
         self.capturing_shortcut.get()
     }
@@ -108,7 +112,7 @@ impl Preferences {
         unsafe {
             let mut client = RECT::default();
             GetClientRect(window, &mut client);
-            if let Some(view) = build_view(window, html, client.right, client.bottom, "settings") {
+            if let Ok(view) = build_view(window, html, client.right, client.bottom, "settings") {
                 *self.view.borrow_mut() = Some(view);
             } else {
                 selection::diagnostic("设置窗口的 WebView 起不来");
@@ -187,7 +191,8 @@ pub fn render(app: &App) {
         language: &settings.language,
         source_language: &settings.source_language,
         quick_hotkey: &settings.quick_hotkey,
-        restore_seconds: settings.restore_seconds,
+        restore_minutes: settings.restore_minutes,
+        launch_at_login: settings.launch_at_login,
         active_hotkey: active_hotkey.as_deref(),
         tavily_api_key: &settings.tavily_api_key,
         webdav_state: &webdav_state,
@@ -298,8 +303,11 @@ fn edited(app: &App, message: &serde_json::Value, page: &str) -> Result<Settings
         return Ok(settings);
     }
     if page == "keys" {
-        settings.restore_seconds = text("restore_seconds").parse::<u32>()
-            .map_err(|_| "请输入有效的非负整数秒数，0 表示关闭自动恢复。".to_owned())?;
+        settings.restore_minutes = text("restore_minutes").parse::<u32>()
+            .map_err(|_| "请输入有效的非负整数分钟数，0 表示关闭自动恢复。".to_owned())?;
+        if let Some(enabled) = message["launch_at_login"].as_bool() {
+            settings.launch_at_login = enabled;
+        }
         return Ok(settings);
     }
     let endpoint = text("endpoint");
@@ -343,6 +351,13 @@ fn save(app: &App, message: &serde_json::Value) {
         _ => return,
     };
     let result = edited(app, message, page).and_then(|settings| {
+        // 开关变了才动注册表：只改恢复时长时不该被系统启动项挡住。
+        let switched = page == "keys"
+            && app.settings().is_some_and(|local| local.launch_at_login != settings.launch_at_login);
+        if switched {
+            crate::autostart::reconcile(settings.launch_at_login)
+                .map_err(|error| format!("设置未保存：{error}"))?;
+        }
         settings.save_to(&Settings::path()).map_err(|error| format!("保存失败：{error}"))?;
         app.set_settings(settings);
         Ok(())

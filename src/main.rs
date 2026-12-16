@@ -1,7 +1,9 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod audience;
+mod app_compat;
 mod attachments;
+mod autostart;
 mod chat;
 mod clipboard;
 mod dav;
@@ -16,6 +18,7 @@ mod native_edit;
 mod picker;
 mod preferences;
 mod process;
+mod remote_window;
 mod selection;
 mod session;
 mod tray;
@@ -73,6 +76,8 @@ const EXIT: u16 = 106;
 const HOTKEY: i32 = 1;
 /// 界面层搬运流式事件的定时器。和划词轮的 30 毫秒节拍分开，各管各的。
 const STREAM_STEP: usize = 2;
+/// 刚打开的小窗，前台还没切过来的这段时间不算失去焦点。
+const FOCUS_SETTLE: Duration = Duration::from_millis(250);
 const FLOAT_WINDOW_STYLE: u32 = if cfg!(feature = "inspectable-windows") {
     WS_EX_APPWINDOW
 } else {
@@ -94,6 +99,7 @@ enum Deferred {
     Full,
     FullSession(String),
     Settings,
+    NewConversation(&'static str),
     Attachments { view: &'static str, token: u64, remaining: usize, byte_budget: usize },
 }
 
@@ -116,6 +122,32 @@ struct MousePress {
     point: POINT,
     target: HWND,
     time: u32,
+    /// 按下时鼠标是 I 型光标：点位下面是可选中文本。
+    text_cursor: bool,
+    /// 这一串连击里的第几下：第 2 下取词，第 3 下取整行/整段。
+    clicks: u8,
+}
+
+/// 这次抬手算哪种取词手势：拖选永远算；连击按第几下分——第二下取词，
+/// 第三下取整行/整段，和 Windows 上的习惯一致。
+fn gesture(press: MousePress, end: POINT) -> Option<selection::Gesture> {
+    if is_drag(press.point, end) {
+        return Some(selection::Gesture::Drag);
+    }
+    match press.clicks {
+        0 | 1 => None,
+        2 => Some(selection::Gesture::DoubleClick),
+        _ => Some(selection::Gesture::TripleClick),
+    }
+}
+
+/// 这一下是同一串连击里的第几下；不接着数就从头算一回。
+fn clicks_in_chain(previous: Option<MousePress>, chained: bool) -> u8 {
+    if chained {
+        previous.map_or(1, |first| first.clicks.saturating_add(1))
+    } else {
+        1
+    }
 }
 
 fn selects_text(
@@ -147,6 +179,8 @@ mod gesture_tests {
             point: POINT { x, y: -3 },
             target: target as HWND,
             time,
+            text_cursor: true,
+            clicks: 1,
         }
     }
 
@@ -159,6 +193,44 @@ mod gesture_tests {
             Some(press(1000, -10, 1)),
             (500, 6, 6)
         ));
+    }
+
+    #[test]
+    fn gesture_tells_drag_from_click_chains() {
+        let drag = MousePress {
+            text_cursor: false,
+            ..press(1180, -9, 1)
+        };
+        assert_eq!(
+            gesture(drag, POINT { x: 40, y: -3 }),
+            Some(selection::Gesture::Drag)
+        );
+        let mut second = press(1180, -9, 1);
+        second.clicks = 2;
+        assert_eq!(
+            gesture(second, second.point),
+            Some(selection::Gesture::DoubleClick)
+        );
+        assert_eq!(gesture(press(1180, -9, 1), press(1180, -9, 1).point), None);
+    }
+
+    #[test]
+    fn the_third_click_in_a_chain_asks_for_the_whole_line() {
+        let mut third = press(1300, -9, 1);
+        third.clicks = clicks_in_chain(Some(MousePress { clicks: 2, ..press(1180, -9, 1) }), true);
+        assert_eq!(third.clicks, 3);
+        assert_eq!(
+            gesture(third, third.point),
+            Some(selection::Gesture::TripleClick)
+        );
+    }
+
+    #[test]
+    fn a_new_chain_restarts_at_one_click() {
+        assert_eq!(clicks_in_chain(None, true), 1);
+        assert_eq!(clicks_in_chain(Some(press(1000, -10, 1)), false), 1);
+        assert_eq!(clicks_in_chain(Some(press(1000, -10, 1)), true), 2);
+        assert_eq!(clicks_in_chain(Some(MousePress { clicks: 3, ..press(1000, -10, 1) }), true), 4);
     }
 
     #[test]
@@ -191,7 +263,10 @@ struct Panel {
     body: HWND,
     /// 渲染层。起不来时为 None，正文退回 `body` 里的原生 `EDIT`。
     view: RefCell<Option<wry::WebView>>,
+    /// 置顶时只认 Esc 与关闭按钮；未置顶时失去焦点也收起。
     pinned: Cell<bool>,
+    /// 打开时刻：刚出现的一小段时间前台还没切过来，不能算「失去焦点」。
+    opened: Cell<Option<Instant>>,
     size: Cell<(i32, i32)>,
     /// 这个小窗显示的是哪种内容（翻译/搜索/解释/快捷聊天）。
     kind: Cell<design::PanelKind>,
@@ -265,6 +340,8 @@ fn main() {
     let mut arguments = std::env::args_os().skip(1);
     let command = arguments.next();
     let mut update_result = None;
+    // 系统按启动项拉起时不弹主界面，只留在托盘。
+    let login_launch = autostart::is_login_launch(command.as_deref());
     match command.as_deref().and_then(std::ffi::OsStr::to_str) {
         Some(java_worker::COMMAND) => {
             java_worker::run(arguments.map(|argument| argument.to_string_lossy().into_owned()));
@@ -282,7 +359,7 @@ fn main() {
         }
         _ => {}
     }
-    if let Err(error) = run(update_result.as_deref()) {
+    if let Err(error) = run(update_result.as_deref(), login_launch) {
         let message = wide(&error.to_string());
         unsafe {
             MessageBoxW(
@@ -303,7 +380,7 @@ impl Drop for InstanceLock {
     }
 }
 
-fn run(update_result: Option<&str>) -> std::io::Result<()> {
+fn run(update_result: Option<&str>, login_launch: bool) -> std::io::Result<()> {
     unsafe {
         let instance_lock = CreateMutexW(std::ptr::null(), 0, w!("Local\\AiTool.Selection.Instance"));
         if instance_lock.is_null() {
@@ -312,6 +389,10 @@ fn run(update_result: Option<&str>) -> std::io::Result<()> {
         let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
         let _instance_lock = InstanceLock(instance_lock);
         if already_running {
+            // 自启时已经有实例在跑：什么都不做，别把主界面顶到用户眼前。
+            if login_launch {
+                return Ok(());
+            }
             let existing = FindWindowW(CLASS, CONTROL_TITLE);
             if !existing.is_null() {
                 let mut pid = 0;
@@ -345,6 +426,12 @@ fn run(update_result: Option<&str>) -> std::io::Result<()> {
                 None
             }
         };
+        // 启动项跟着配置走：程序升过级或换了位置，旧登记也要改成当前这份。
+        if let Some(settings) = settings.as_ref() {
+            if let Err(error) = autostart::reconcile(settings.launch_at_login) {
+                selection::diagnostic(&format!("开机自启没能对齐系统启动项：{error}"));
+            }
+        }
         // 会话目录打不开不挡翻译：窗口照常，只是这轮没有记录。
         let sessions = {
             let path = session::root(&settings::Settings::path());
@@ -455,7 +542,7 @@ fn run(update_result: Option<&str>) -> std::io::Result<()> {
             bar_size.0,
             bar_size.1,
             "bar",
-        );
+        ).ok();
         let result = Panel::create("result", "AI Tool", "", ES_READONLY as u32)?;
         let quick = Panel::create("quick", "快捷聊天", "", 0)?;
 
@@ -538,10 +625,12 @@ fn run(update_result: Option<&str>) -> std::io::Result<()> {
             let _ = UnhookWindowsHookEx(hook);
             return Err(std::io::Error::last_os_error());
         }
-        // 打开主界面：控制窗只当消息泵，不显示。
+        // 打开主界面：控制窗只当消息泵，不显示。自启时留在托盘。
         APP.with(|slot| {
             if let Some(app) = slot.get() {
-                app.open_full();
+                if !login_launch {
+                    app.open_full();
+                }
                 if let Some(error) = update_result.filter(|result| *result != "ok") {
                     MessageBoxW(app.full.window(), wide(error).as_ptr(), w!("AI Tool 更新"), MB_ICONERROR);
                 }
@@ -560,13 +649,11 @@ fn run(update_result: Option<&str>) -> std::io::Result<()> {
             }
             result = GetMessageW(&mut message, null_mut(), 0, 0);
         }
+        let message_error = (result < 0).then(std::io::Error::last_os_error);
         let _ = UnhookWindowsHookEx(keyboard);
         let _ = UnhookWindowsHookEx(hook);
-        if result < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        App::with(|app| app.close_renderers());
+        message_error.map_or(Ok(()), Err)
     }
 }
 
@@ -697,11 +784,19 @@ impl App {
         self.pending.set(None);
         self.selected.replace(None);
         ShowWindow(self.bar, SW_HIDE);
+        if remote_window::contains(target) {
+            self.previous_click.set(None);
+            return;
+        }
         self.press.set(Some((
             MousePress {
                 point,
                 target,
                 time: EVENT_TIME.with(std::cell::Cell::get),
+                // 按下的瞬间记下点位是不是文本：双击只在这种情况下才允许读。
+                text_cursor: clipboard::text_cursor(),
+                // 连击计数在抬起时才知道，先按单下记。
+                clicks: 1,
             },
             window,
         )));
@@ -732,30 +827,41 @@ impl App {
             (GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi).max(1) as u32) / 2,
         );
         let stayed_on_control = press.target == end_target;
+        let armed = previous.filter(|_| stayed_on_control);
+        let chained = selects_text(press, point, armed, double_click);
+        // 连击计数：第 2 下取词，第 3 下取整行/整段，和 Windows 上的习惯一致。
+        let mut press = press;
+        press.clicks = clicks_in_chain(armed, chained);
         selection::diagnostic(&format!(
-            "手势 | drag={} previous={} stayed={} 间隔={}ms 位移=({},{})",
+            "手势 | drag={} previous={} stayed={} 连击={} 间隔={}ms 位移=({},{})",
             is_drag(press.point, point),
             previous.is_some(),
             stayed_on_control,
+            press.clicks,
             press.time.wrapping_sub(previous.map_or(press.time, |first| first.time)),
             point.x - press.point.x,
             point.y - press.point.y
         ));
-        if !selects_text(
-            press,
-            point,
-            previous.filter(|_| stayed_on_control),
-            double_click,
-        ) {
+        if !chained {
             if stayed_on_control {
                 self.previous_click.set(Some(press));
             }
             return;
         }
-        // 双击取词之后马上三击取段：把这次按下也留作「上一次点击」，
+        if remote_window::contains(end_target) {
+            return;
+        }
+        let gesture = gesture(press, point);
+        let Some(gesture) = gesture else {
+            return;
+        };
+        // 双击取词之后马上三击取整行：把这次按下也留作「上一次点击」，
         // 第三次才会被认成同一串连击，而不是从头开始。
         self.previous_click.set(Some(press));
-        set_text(self.status, "已检测到选区手势，正在读取…");
+        // 双击在没选中文本的地方不该有任何可见反应，状态行只对拖选说话。
+        if gesture == selection::Gesture::Drag {
+            set_text(self.status, "已检测到选区手势，正在读取…");
+        }
         self.pending.set(Some(Probe {
             request: Request {
                 sequence: self.sequence.get(),
@@ -763,6 +869,8 @@ impl App {
                 y: point.y,
                 source: source as usize,
                 target: end_target as usize,
+                gesture,
+                text_cursor: press.text_cursor,
             },
             source,
             ready: Instant::now() + Duration::from_millis(70),
@@ -770,6 +878,10 @@ impl App {
     }
 
     unsafe fn tick(&self) {
+        self.close_defocused_panels();
+        if IsWindowVisible(self.bar) != 0 && self.dismiss_target().is_none() {
+            self.dismiss(self.bar);
+        }
         let update = self.updates.poll();
         if update.prompt {
             preferences::open(self);
@@ -792,6 +904,14 @@ impl App {
             let Some(active) = self.active.take() else {
                 continue;
             };
+            // 连击没取到文本就等于没发生：不写状态、不弹浮条、不报错。
+            if matches!(
+                report.request.gesture,
+                selection::Gesture::DoubleClick | selection::Gesture::TripleClick
+            ) && !matches!(report.outcome, Outcome::Found(_))
+            {
+                continue;
+            }
             if report.request.sequence == self.sequence.get()
                 && GetForegroundWindow() == active.source
             {
@@ -817,6 +937,11 @@ impl App {
     }
 
     fn apply_synced_settings(&self, next: settings::Settings) -> Result<Option<String>, String> {
+        // 别的设备改过开机自启：本机的系统启动项也跟着对齐。放在热键分支之前，
+        // 免得同步里同时带了两项时，热键那条路提前返回、启动项没对上。
+        if let Err(error) = autostart::reconcile(next.launch_at_login) {
+            selection::diagnostic(&format!("同步的开机自启没能写进系统启动项：{error}"));
+        }
         let warning = if self.settings().is_some_and(|local| local.quick_hotkey != next.quick_hotkey) {
             match self.save_shortcut(next.clone()) {
                 Ok(()) => return Ok(None),
@@ -832,6 +957,9 @@ impl App {
         let elapsed = report.elapsed.as_millis();
         let status = match report.outcome {
             Outcome::Found(selection) => {
+                if remote_window::contains(report.request.target as HWND) {
+                    return;
+                }
                 let has_anchor = selection.anchor.is_some();
                 let (x, y) = selection
                     .anchor
@@ -860,6 +988,7 @@ impl App {
             Outcome::NoPattern => format!("无 UIA TextPattern，兼容读取无结果 · {elapsed} ms"),
             Outcome::NoSelection => format!("UIA 选区为空，兼容读取无结果 · {elapsed} ms"),
             Outcome::Protected => "已跳过密码控件".to_owned(),
+            Outcome::Excluded => "已跳过远程控制窗口".to_owned(),
             Outcome::Unavailable => "UI Automation 不可用".to_owned(),
         };
         selection::diagnostic(&format!("读取 | {status}"));
@@ -873,16 +1002,6 @@ impl App {
         let Some(selection) = self.selected.take() else {
             return;
         };
-        if self.live.borrow().is_some() && IsWindowVisible(self.result.window) != 0 {
-            ShowWindow(self.bar, SW_HIDE);
-            self.finish_error("result", "", "上一轮还在生成，完成后可再次划词。");
-            return;
-        }
-        if IsWindowVisible(self.result.window) != 0 {
-            self.hide(self.result.window);
-        }
-        self.result.session_id.replace(None);
-        self.result.translation_round.replace(None);
         let (ask, entry, kind) = match id {
             TRANSLATE => (
                 chat::Ask::Translate,
@@ -899,21 +1018,45 @@ impl App {
         let mut rect = RECT::default();
         GetWindowRect(self.bar, &mut rect);
         ShowWindow(self.bar, SW_HIDE);
+        // 窗已经开着就先把上一轮按关闭处理：会话落到它自己的槽位，
+        // 下面才知道这一次该续哪一段、还是开新的。
+        if IsWindowVisible(self.result.window) != 0 {
+            self.hide(self.result.window);
+        }
+        self.result.session_id.take();
+        self.result.translation_round.take();
+        // 打开即置顶：置顶时只认 Esc 与关闭按钮，取消置顶后失焦才收起。
+        self.result.pinned.set(true);
         self.result.set_content(kind, &selection.text);
-        let busy = self.live.borrow().is_some();
-        let transcript = PanelTranscript::from_question(&selection.text);
-        let question = if kind == design::PanelKind::Translate {
-            full::translation_turn(&selection.text, None, "", "selection")
+        // 恢复时长内续上同入口的会话：上次的结果先留在窗里，新选区接在后面。
+        // 超出时长或换了入口就是空窗，从头开始。
+        let settings = self.settings();
+        let restore_millis = settings.as_ref().map_or(0, settings::Settings::restore_millis);
+        let resumed = self.vault.borrow().as_ref()
+            .and_then(|vault| vault.resume(entry, vault::now_millis(), restore_millis).ok().flatten());
+        let direction = settings.as_ref().map(|settings| vault::TranslationDirection {
+            source: settings.translation_source(&selection.text).to_owned(),
+            target: settings.translation_target(&selection.text).to_owned(),
+        });
+        let transcript = if let Some(direction) = direction.filter(|_| kind == design::PanelKind::Translate) {
+            // 翻译窗初画只放原文，译文等 ask 之后随流式一起进来。
+            PanelTranscript::translating(resumed.as_ref(), "", &selection.text, direction)
         } else {
-            transcript.before.clone()
+            resumed.as_ref().map_or_else(
+                || PanelTranscript::from_question(&selection.text),
+                PanelTranscript::from_session,
+            )
         };
-        let initial = if busy {
-            format!("{}{}", question, render::placeholder("上一轮还在生成，完成后可再次划词。"))
+        // 正在生成时窗照开，只是不抢着发新请求：规则只管开关，不管有没有未完成的会话。
+        let busy = self.live.borrow().is_some();
+        let notice = if busy {
+            render::placeholder("上一轮还在生成，完成后可再次划词。")
         } else {
-            question
+            String::new()
         };
         self.result.transcript.replace(transcript);
-        let html = self.panel_html(&self.result, kind, &initial);
+        let conversation = self.result.transcript.borrow().with_answer(&notice);
+        let html = self.panel_html(&self.result, kind, &conversation);
         self.result.reload(&html);
         self.result.open(POINT {
             x: rect.left,
@@ -1096,6 +1239,26 @@ impl App {
             tray::Command::Quit => {
                 tray::remove(self.control);
                 DestroyWindow(self.control);
+            }
+        }
+    }
+
+    unsafe fn close_renderers(&self) {
+        // Close every WebView2 controller on its UI thread before destroying its host.
+        drop(self.bar_view.take());
+        drop(self.result.view.take());
+        drop(self.quick.view.take());
+        self.full.release_view();
+        self.preferences.release_view();
+        for window in [
+            self.bar,
+            self.result.window,
+            self.quick.window,
+            self.full.window(),
+            self.preferences.window(),
+        ] {
+            if !window.is_null() {
+                DestroyWindow(window);
             }
         }
     }
@@ -1390,6 +1553,8 @@ impl App {
         }
         let kind = design::PanelKind::Quick;
         self.quick.set_content(kind, "");
+        // 打开即置顶：置顶时只认 Esc 与关闭按钮，取消置顶后失焦才收起。
+        self.quick.pinned.set(true);
         let restore_millis = self.settings().unwrap_or_default().restore_millis();
         let resumed = self.vault.borrow().as_ref()
             .and_then(|vault| vault.resume(vault::Entry::Quick, vault::now_millis(), restore_millis).ok().flatten());
@@ -1475,6 +1640,8 @@ impl App {
             Some("stop") => self.cancel_from(view),
             Some("escape") => { self.escape_focused_panel(panel); }
             Some("close") => self.hide(panel.window),
+            // 还在 WebView2 的回调里，重建整页要挪回消息循环。
+            Some("new") => self.defer(Deferred::NewConversation(view)),
             Some("continue") => {
                 // 这里还在 WebView2 的回调里，建窗口要挪回消息循环。
                 let id = panel.session_id.borrow().clone();
@@ -1639,6 +1806,24 @@ impl App {
             .set(((width * 96 + dpi / 2) / dpi, (height * 96 + dpi / 2) / dpi));
     }
 
+    /// 未置顶的小窗在焦点切走后收起；置顶时只认 Esc 与关闭按钮。
+    /// 每 30 毫秒的节拍里跑一次，判据与划词浮条相同：只看真实前台窗口。
+    unsafe fn close_defocused_panels(&self) {
+        let foreground = GetForegroundWindow();
+        for panel in [&self.result, &self.quick] {
+            if IsWindowVisible(panel.window) == 0 {
+                continue;
+            }
+            if owns_window(panel.window, foreground) {
+                continue;
+            }
+            // 刚打开的那一小段时间不算失焦：前台可能还没来得及切过来。
+            if closes_on_focus_loss(panel.pinned.get(), panel.opened.get()) {
+                self.hide(panel.window);
+            }
+        }
+    }
+
     /// 收起一个窗口。两个小窗共用一个会话槽，先对上是哪个视图的会话再收尾，
     /// 免得关甲窗把乙窗的会话关掉。收尾时会取消在跑的生成再写槽位。
     unsafe fn hide(&self, window: HWND) {
@@ -1673,6 +1858,41 @@ impl App {
                 selection::diagnostic(&format!("登记会话槽位失败（{id}）：{error}"));
             }
         }
+    }
+
+    /// 标题栏的「新对话」：结束这一窗与当前会话的绑定，清掉该入口的恢复槽，
+    /// 把窗口重画成空白。旧会话文件保留，其他窗口若还在看同一条流则不能打断。
+    unsafe fn new_conversation(&self, view: &'static str) {
+        let panel = self.view_panel(view);
+        let kind = panel.kind.get();
+        let id = panel.session_id.take();
+        let started_here = self.binding.borrow().as_ref().is_some_and(|binding| {
+            binding.view == view && id.as_deref().map_or(true, |id| binding.id == id)
+        });
+        self.audience.borrow_mut().release(view);
+        let has_viewer = self.live.borrow().as_ref()
+            .is_some_and(|live| self.audience.borrow().anyone(live.id));
+        if started_here && !has_viewer {
+            self.stop_run();
+        }
+        let entry = kind.entry();
+        if let Some(store) = self.vault.borrow_mut().as_mut() {
+            if let Err(error) = store.clear_slot(entry) {
+                selection::diagnostic(&format!("清除会话恢复槽失败（{entry:?}）：{error}"));
+            }
+        }
+        panel.translation_round.replace(None);
+        panel.set_content(kind, "");
+        let answer = if kind == design::PanelKind::Quick
+            && !self.settings().is_some_and(|settings| settings.is_configured())
+        {
+            render::placeholder("请从托盘打开设置，填写模型配置。")
+        } else {
+            String::new()
+        };
+        let html = self.panel_html(panel, kind, &answer);
+        panel.reload(&html);
+        panel.run_script(&render::focus_script("draft"));
     }
 
     unsafe fn stop_run(&self) {
@@ -1742,8 +1962,10 @@ impl App {
         full::forget_deleted(self, id);
     }
 
+    /// Esc 收起小窗：置顶与否都响应。能走到这里的按键本来就落在这个窗上
+    /// （原生消息或页面脚本），所以不再额外校验前台窗口。
     unsafe fn escape_focused_panel(&self, panel: &Panel) -> bool {
-        if panel.pinned.get() || GetForegroundWindow() != panel.window || IsWindowVisible(panel.window) == 0 {
+        if IsWindowVisible(panel.window) == 0 {
             return false;
         }
         self.hide(panel.window);
@@ -1782,11 +2004,47 @@ unsafe fn build_view(
     width: i32,
     height: i32,
     view: &'static str,
-) -> Option<wry::WebView> {
+) -> Result<wry::WebView, String> {
+    let result: Result<_, String> = (|| {
+        let profile = if let Some(path) = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER")
+            .filter(|path| !path.is_empty())
+        {
+            // The runtime resolves an explicit relative override against the executable.
+            std::path::PathBuf::from(path)
+        } else {
+            std::env::var_os("LOCALAPPDATA")
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or("无法确定 Windows 的 LOCALAPPDATA 目录。")?
+                .join("AI Tool")
+                .join("WebView2")
+        };
+        if profile.is_absolute() {
+            std::fs::create_dir_all(&profile).map_err(|error| {
+                format!("无法创建 WebView2 缓存目录\n{}\n{error}", profile.display())
+            })?;
+        }
+        build_view_at(window, html, width, height, view, &profile).map_err(|error| {
+            format!("WebView2 初始化失败\n缓存目录：{}\n{error}", profile.display())
+        })
+    })();
+    result.inspect_err(|error| {
+        selection::diagnostic(&format!("{view} 视图建不出来：{error}"));
+    })
+}
+
+unsafe fn build_view_at(
+    window: HWND,
+    html: &str,
+    width: i32,
+    height: i32,
+    view: &'static str,
+    directory: &std::path::Path,
+) -> wry::Result<wry::WebView> {
     use wry::WebViewBuilderExtWindows;
-    let raw = raw_window_handle::Win32WindowHandle::new(std::num::NonZeroIsize::new(
-        window as isize,
-    )?);
+    let hwnd = std::num::NonZeroIsize::new(window as isize)
+        .ok_or(wry::Error::UnsupportedWindowHandle)?;
+    let raw = raw_window_handle::Win32WindowHandle::new(hwnd);
     let handle = raw_window_handle::WindowHandle::borrow_raw(
         raw_window_handle::RawWindowHandle::Win32(raw),
     );
@@ -1795,11 +2053,7 @@ unsafe fn build_view(
     let html = html.replacen("<html ", &format!("<html data-theme=\"{color_scheme}\" "), 1);
     let search = App::with(|app| app.settings().is_some_and(|settings| settings.search_configured())).unwrap_or(false);
     let initial_document = Cell::new(true);
-    // WebView2's default cache is next to the executable, where a standard user
-    // cannot write after installing into Program Files.
-    let profile = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir).join("AI Tool").join("WebView2");
-    let mut context = wry::WebContext::new(Some(profile));
+    let mut context = wry::WebContext::new(Some(directory.to_owned()));
     wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_browser_accelerator_keys(view != "settings")
         .with_html(html)
@@ -1844,10 +2098,6 @@ unsafe fn build_view(
             )),
         })
         .build_as_child(&handle)
-        .map_err(|error| {
-            selection::diagnostic(&format!("{view} 视图建不出来：{error}"));
-        })
-        .ok()
 }
 
 fn allow_webview_navigation(url: &str, initial_document: &Cell<bool>) -> bool {
@@ -1862,6 +2112,66 @@ fn allow_webview_navigation(url: &str, initial_document: &Cell<bool>) -> bool {
 #[cfg(test)]
 mod webview_tests {
     use super::*;
+
+    #[test]
+    fn pinned_panels_only_close_by_escape_or_the_button() {
+        // 置顶：只认 Esc 和关闭按钮，切走焦点也不关。
+        assert!(!closes_on_focus_loss(true, Some(Instant::now())));
+        // 未置顶：等过打开那一刻才按失焦收起，刚开的那一下不算。
+        assert!(closes_on_focus_loss(false, Some(Instant::now() - FOCUS_SETTLE)));
+        assert!(!closes_on_focus_loss(false, Some(Instant::now())));
+        // 还没开过的窗口没有打开时刻，不按失焦处理。
+        assert!(!closes_on_focus_loss(false, None));
+    }
+
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_exits_after_all_controllers_close() {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        use wry::WebViewExtWindows;
+
+        unsafe {
+            let hosts = [0, 1].map(|_| {
+                create_window(
+                    WS_EX_TOOLWINDOW, w!("STATIC"), "AI Tool WebView2 shutdown test",
+                    WS_POPUP, [0, 0, 320, 240], null_mut(),
+                ).expect("创建隐藏测试窗口")
+            });
+            let views = hosts.map(|host| {
+                build_view(host, "<html><body>关闭测试</body></html>", 320, 240, "full")
+                    .expect("创建测试 WebView2")
+            });
+            let mut browser_pids = [0; 2];
+            for (view, pid) in views.iter().zip(&mut browser_pids) {
+                view.webview().BrowserProcessId(pid).expect("取得测试浏览器 PID");
+            }
+            assert_ne!(browser_pids[0], 0);
+            assert_eq!(browser_pids[0], browser_pids[1], "同一缓存应共享浏览器进程");
+            let browser = OpenProcess(PROCESS_SYNCHRONIZE, 0, browser_pids[0]);
+            assert!(!browser.is_null(), "打开测试浏览器进程句柄");
+            let [first, last] = views;
+            drop(first);
+            assert_eq!(WaitForSingleObject(browser, 0), WAIT_TIMEOUT);
+            drop(last);
+            for host in hosts {
+                DestroyWindow(host);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut status = WaitForSingleObject(browser, 0);
+            while status == WAIT_TIMEOUT && Instant::now() < deadline {
+                let mut message: MSG = zeroed();
+                while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                status = WaitForSingleObject(browser, 25);
+            }
+            CloseHandle(browser);
+            assert_eq!(status, WAIT_OBJECT_0, "最后一个控制器关闭后，测试浏览器应退出");
+        }
+    }
 
     #[test]
     fn navigation_allows_one_inline_html_document_and_blocks_remote_pages() {
@@ -1972,7 +2282,8 @@ mod webview_tests {
             language: "auto",
             source_language: "auto",
             quick_hotkey: "Ctrl+F1",
-            restore_seconds: 180,
+            restore_minutes: 3,
+            launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "",
             webdav_state: "{}",
@@ -2008,8 +2319,8 @@ mod webview_tests {
                     shortcut.focus();
                     shortcut.dispatchEvent(new KeyboardEvent('keydown',{key:'F2',code:'F2',ctrlKey:true,bubbles:true,cancelable:true}));
                     setHotkey('Ctrl+F2');
-                    const seconds=document.querySelector('[data-field=restore_seconds]');
-                    seconds.value='90';
+                    const minutes=document.querySelector('[data-field=restore_minutes]');
+                    minutes.value='90';
                     document.querySelector('[data-action=save]').click();
                     const update={automatic:true,version:'0.2.0',phase:'available',latest:'0.3.0',prompt:true};
                     setUpdateState({...update,phase:'idle',prompt:false});
@@ -2026,7 +2337,7 @@ mod webview_tests {
                     const passed=independent&&shortcut.readOnly&&shortcut.value==='Ctrl+F2'&&
                       sent.some(message=>message.kind==='probe'&&message.probe==='vision'&&message.quick_disable_thinking===false)&&
                       sent.some(message=>message.kind==='set-shortcut'&&message.quick_hotkey==='Ctrl+F2')&&
-                      sent.some(message=>message.kind==='save'&&message.page==='keys'&&message.restore_seconds==='90')&&
+                      sent.some(message=>message.kind==='save'&&message.page==='keys'&&message.restore_minutes==='90')&&
                       prompted&&dismissed&&
                       sent.filter(message=>message.kind==='update-dismiss').length===1&&
                       sent.filter(message=>message.kind==='update-install').length===1;
@@ -2286,7 +2597,8 @@ impl Panel {
             window,
             body,
             view: RefCell::new(None),
-            pinned: Cell::new(false),
+            pinned: Cell::new(true),
+            opened: Cell::new(None),
             size: Cell::new(design::PANEL_SIZE),
             kind: Cell::new(design::PanelKind::Quick),
             source: RefCell::new(String::new()),
@@ -2304,7 +2616,7 @@ impl Panel {
         }
         let mut client = RECT::default();
         GetClientRect(self.window, &mut client);
-        let Some(render) = build_view(self.window, html, client.right, client.bottom, self.name)
+        let Ok(render) = build_view(self.window, html, client.right, client.bottom, self.name)
         else {
             selection::diagnostic("小窗的 WebView 起不来，退回纯文本正文");
             ShowWindow(self.body, SW_SHOW);
@@ -2349,13 +2661,9 @@ impl Panel {
     }
 
     unsafe fn open(&self, point: POINT) {
-        position(
-            self.window,
-            point,
-            self.size.get(),
-            self.pinned.get(),
-            false,
-        );
+        // 小窗在任何状态都保持在最前：置顶只决定能不能被失焦收起，不决定层级。
+        position(self.window, point, self.size.get(), true, false);
+        self.opened.set(Some(Instant::now()));
         let _ = SetForegroundWindow(self.window);
         // 输入框在页面里，原生 `SetFocus` 够不着，得让页面自己聚焦。
         match self.view.borrow().as_ref() {
@@ -2382,7 +2690,8 @@ impl Panel {
         self.fit_view();
     }
 
-    unsafe fn toggle_pin(&self) {
+    /// 置顶只改「能不能被失焦收起」；层级在任何状态都在最前，不随之变化。
+    fn toggle_pin(&self) {
         let pinned = !self.pinned.get();
         self.pinned.set(pinned);
         if let Some(view) = self.view.borrow().as_ref() {
@@ -2390,15 +2699,6 @@ impl Panel {
                 "window.setPinned && window.setPinned({pinned});"
             ));
         }
-        SetWindowPos(
-            self.window,
-            if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST },
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
     }
 
     /// 记下这一窗显示的是什么内容与哪段原文，重画时要用。
@@ -2668,6 +2968,7 @@ unsafe extern "system" fn window_proc(
                     Some(Deferred::FullSession(id)) => {
                         full::open_at(app, Some(&id));
                     }
+                    Some(Deferred::NewConversation(view)) => app.new_conversation(view),
                     Some(Deferred::Attachments { view, token, remaining, byte_budget }) => {
                         app.open_attachment_picker(view, token, remaining, byte_budget);
                     }
@@ -2726,11 +3027,7 @@ unsafe extern "system" fn window_proc(
                     }
                 }
                 QUICK => app.open_quick(),
-                EXIT => {
-                    // 先撤图标再销毁窗口，否则任务栏会留一个点不动的图标。
-                    tray::remove(app.control);
-                    DestroyWindow(app.control);
-                }
+                EXIT => app.command(tray::Command::Quit),
                 _ => return DefWindowProcW(window, message, wparam, lparam),
             },
             WM_SIZE if panel.is_some() => panel.unwrap().layout(),
@@ -2776,6 +3073,31 @@ unsafe extern "system" fn window_proc(
         }
         0
     })
+}
+
+/// 未置顶的小窗：等过打开那一刻、又不是当前前台窗口，就收起。
+/// 置顶时只认 Esc 与关闭按钮，失焦不关。
+fn closes_on_focus_loss(pinned: bool, opened: Option<Instant>) -> bool {
+    !pinned && opened.is_some_and(|at| at.elapsed() >= FOCUS_SETTLE)
+}
+
+/// 前台窗口是不是这一窗：它自己、它的根窗（WebView 的子窗），
+/// 或者挂在它名下的弹出窗（下拉框、附件选择框这类）。
+unsafe fn owns_window(root: HWND, foreground: HWND) -> bool {
+    if foreground.is_null() {
+        return false;
+    }
+    if foreground == root || GetAncestor(foreground, GA_ROOT) == root {
+        return true;
+    }
+    let mut owner = GetWindow(foreground, GW_OWNER);
+    while !owner.is_null() {
+        if owner == root {
+            return true;
+        }
+        owner = GetWindow(owner, GW_OWNER);
+    }
+    false
 }
 
 unsafe fn position(window: HWND, point: POINT, size: (i32, i32), topmost: bool, no_activate: bool) {

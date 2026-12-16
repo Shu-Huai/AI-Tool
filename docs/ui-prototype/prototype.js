@@ -140,7 +140,7 @@ function panel(key) {
      `<details class="source-box" open><summary>${icon('chevron')}原文</summary>${question[key]}</details>`}
   ${key==='translate' ? languages : ''}
   <div class="response">${answer[key]}${key==='search'?sourceLinks():''}</div>${extras(key)}${composer(true)}</div>
-  <footer class="float-footer"><span class="sub">${pinned.has(key) ? '已置顶 · Esc 关闭' : 'Esc 关闭'}</span>
+  <footer class="float-footer"><span class="sub">${pinned.has(key) ? '已置顶 · Esc 或关闭按钮收起' : '未置顶 · 切走焦点即收起'}</span>
   ${button('在完整窗口继续','continue','open','soft')}</footer></article>`;
 }
 
@@ -171,7 +171,7 @@ function preferences() {
     language: group('默认翻译语言', field('源语言', select('', '<option>自动检测</option><option>中文</option><option>英文</option>')) +
       field('目标语言', select('', '<option>根据源语言自动选择</option><option>简体中文</option><option>英文</option>'),'中文默认译成英文，其余默认译成中文。')),
     keys: group('全局快捷键', field('快捷聊天', `<input data-hotkey value="${quickHotkey}" readonly>`, '点击框后按下组合键。')) +
-      group('浮窗', field('恢复最近会话', '<input type="number" min="0" step="1" value="180">', '单位为秒，0 表示关闭自动恢复。')),
+      group('浮窗', field('恢复最近会话', '<input type="number" min="0" step="1" value="3">', '单位分钟，0 表示关闭自动恢复。')),
     sync: group('服务器',
       field('WebDAV 地址', value('https://dav.example.com/ai-tool/','url')) +
       field('用户名', value('desktop')) + field('WebDAV 密码', value('example-password','password')) +
