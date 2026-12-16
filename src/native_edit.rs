@@ -359,7 +359,7 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let [(_, ansi), (_, rich)] = probe_child(child, &path)
+        let [(_, ansi), (_, rich)] = probe_child(child, &path, Duration::from_secs(5))
             .expect("The native control fixture did not publish both window handles");
         assert!(matches!(ansi, Ok(Outcome::Found(value)) if value.text == "target"));
         assert!(matches!(rich, Ok(Outcome::Found(value)) if value.text == "前\n目标😀"));
@@ -392,7 +392,8 @@ $secret.Select(0, 9)
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let [(class, selected), (_, password)] = probe_child(child, &path)
+        // Windows PowerShell can take several seconds to cold-start and load WinForms.
+        let [(class, selected), (_, password)] = probe_child(child, &path, Duration::from_secs(30))
             .expect("The WinForms fixture did not publish both native window handles");
         assert!(
             class.starts_with("WindowsForms10.EDIT.app."),
@@ -418,8 +419,8 @@ $secret.Select(0, 9)
 
     type NativeProbe = (String, Result<Outcome, &'static str>);
 
-    fn probe_child(mut child: Child, path: &Path) -> Option<[NativeProbe; 2]> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+    fn probe_child(mut child: Child, path: &Path, timeout: Duration) -> Option<[NativeProbe; 2]> {
+        let deadline = Instant::now() + timeout;
         let report = loop {
             if let Ok(contents) = std::fs::read_to_string(&path) {
                 let handles = contents
