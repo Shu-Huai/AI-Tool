@@ -9,6 +9,7 @@ use std::time::Duration;
 const ENDPOINT: &str = "https://mcp.tavily.com/mcp/";
 const VERSION: &str = "2025-06-18";
 const LIMIT: usize = 512 * 1024;
+const MAX_RESULTS: usize = 20;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Source {
@@ -52,7 +53,7 @@ async fn search_at(client: Client, endpoint: &str, key: &str, query: &str) -> Re
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"tavily_search","arguments":{
             "query":query.chars().take(400).collect::<String>(),
-            "max_results":5,"search_depth":"basic","include_images":false,"include_raw_content":false
+            "max_results":MAX_RESULTS,"search_depth":"advanced","include_images":false,"include_raw_content":false
         }}
     })).await?;
     let result = read_reply(response, 2).await;
@@ -157,7 +158,7 @@ fn sources(result: Value) -> Result<Vec<Source>, String> {
     }
     let mut seen = std::collections::HashSet::new();
     found.retain(|source| web_url(&source.url) && seen.insert(source.url.clone()));
-    found.truncate(5);
+    found.truncate(MAX_RESULTS);
     for source in &mut found {
         source.title = source.title.chars().take(250).collect();
         source.content = source.content.chars().take(1400).collect();
@@ -208,6 +209,17 @@ mod tests {
     }
 
     #[test]
+    fn keeps_up_to_twenty_sources() {
+        let results: Vec<_> = (1..=20).map(|index| json!({
+            "title": format!("Result {index}"),
+            "url": format!("https://example.com/{index}")
+        })).collect();
+        let found = sources(json!({"structuredContent":{"results":results}})).unwrap();
+        assert_eq!(found.len(), 20);
+        assert_eq!(found[19].url, "https://example.com/20");
+    }
+
+    #[test]
     #[ignore = "需要访问本机 HTTP 回环端口"]
     fn performs_handshake_and_reads_a_streamed_tool_result() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -243,6 +255,8 @@ mod tests {
                     if expected == "tools/call" {
                         assert_eq!(body["params"]["name"], "tavily_search");
                         assert_eq!(body["params"]["arguments"]["query"], "synthetic query");
+                        assert_eq!(body["params"]["arguments"]["max_results"], 20);
+                        assert_eq!(body["params"]["arguments"]["search_depth"], "advanced");
                     }
                 }
                 let (status, content_type, extra, body) = match expected {

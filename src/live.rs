@@ -3,7 +3,7 @@
 //! 网络线程只管往通道里塞 `chat::Event`，界面线程在定时器里把事件吸干。
 //! 这里只放纯逻辑（拼文本、判终态），不碰任何窗口句柄，方便单测。
 
-use crate::chat::{Ask, Event};
+use crate::chat::{Ask, Event, Stage};
 use crate::vault::{Reference, TranslationDirection};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -51,6 +51,7 @@ pub struct Live {
     last_checkpoint: Option<Instant>,
     references: Vec<Reference>,
     references_changed: bool,
+    stage: Option<Stage>,
 }
 
 impl Live {
@@ -67,6 +68,7 @@ impl Live {
             last_checkpoint: None,
             references: Vec::new(),
             references_changed: false,
+            stage: None,
         }
     }
 
@@ -79,11 +81,20 @@ impl Live {
         self.stop.store(true, Ordering::Relaxed);
     }
 
-    pub fn progress(&self) -> &'static str {
+    pub fn status(&self) -> Option<&'static str> {
+        if self.finished {
+            return None;
+        }
+        if let Some(stage) = self.stage {
+            return Some(stage.label());
+        }
+        if !self.answer.is_empty() {
+            return Some("");
+        }
         if self.references.is_empty() {
-            self.ask.placeholder()
+            Some(self.ask.placeholder())
         } else {
-            "正在根据来源整理答案…"
+            Some("思考中…")
         }
     }
 
@@ -134,6 +145,11 @@ impl Live {
                     step = Some(Step::Repaint);
                 }
                 Event::Sources(_, _) => {},
+                Event::Stage(id, stage) if id == self.id && !self.finished => {
+                    self.stage = Some(stage);
+                    step = Some(Step::Repaint);
+                }
+                Event::Stage(_, _) => {},
                 Event::ReasoningDelta(id, text) => {
                     if id != self.id || self.finished {
                         continue;
@@ -148,6 +164,9 @@ impl Live {
                         continue;
                     }
                     self.answer.push_str(&text);
+                    if self.stage.is_some() && text.chars().any(|character| !character.is_whitespace()) {
+                        self.stage = Some(Stage::Answering);
+                    }
                     if step.is_none() {
                         step = Some(Step::Repaint);
                     }
@@ -256,14 +275,14 @@ mod tests {
         assert_eq!(live.absorb(), None);
         assert!(!live.is_finished());
         assert!(live.partial().is_empty());
-        assert_eq!(live.progress(), Ask::Translate.placeholder());
+        assert_eq!(live.status(), Some("正在翻译…"));
     }
 
     #[test]
     fn search_moves_to_writing_as_soon_as_sources_arrive() {
         let (sender, receiver) = channel();
         let mut live = Live::start(6, Ask::Search, receiver, Arc::new(AtomicBool::new(false)));
-        assert_eq!(live.progress(), "正在搜索…");
+        assert_eq!(live.status(), Some("搜索中…"));
         sender.send(Event::Sources(6, vec![Reference {
             title: "文档".to_owned(),
             url: "https://example.invalid".to_owned(),
@@ -271,7 +290,46 @@ mod tests {
         }])).unwrap();
         assert_eq!(live.absorb(), Some(Step::Repaint));
         assert!(live.partial().is_empty());
-        assert_eq!(live.progress(), "正在根据来源整理答案…");
+        assert_eq!(live.status(), Some("思考中…"));
+    }
+
+    #[test]
+    fn stage_events_repaint_and_first_answer_text_means_answering() {
+        let (sender, receiver) = channel();
+        let mut live = Live::start(6, Ask::ChatSearch, receiver, Arc::new(AtomicBool::new(false)));
+        sender.send(Event::Stage(6, Stage::Searching)).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert_eq!(live.status(), Some("搜索中…"));
+        sender.send(Event::Stage(6, Stage::Thinking)).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert_eq!(live.status(), Some("思考中…"));
+        sender.send(Event::Delta(6, " ".to_owned())).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert_eq!(live.status(), Some("思考中…"));
+        sender.send(Event::Delta(6, "答".to_owned())).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert_eq!(live.status(), Some("回答中…"));
+    }
+
+    #[test]
+    fn late_or_foreign_stage_events_are_ignored() {
+        let (mut live, sender) = live(6);
+        sender.send(Event::Stage(7, Stage::Searching)).unwrap();
+        assert_eq!(live.absorb(), None);
+        assert_eq!(live.status(), Some("正在翻译…"));
+        sender.send(Event::Failed(6, "结束".to_owned())).unwrap();
+        assert!(matches!(live.absorb(), Some(Step::Failed(_))));
+        sender.send(Event::Stage(6, Stage::Searching)).unwrap();
+        assert_eq!(live.absorb(), None);
+        assert_eq!(live.status(), None);
+    }
+
+    #[test]
+    fn non_search_body_hides_the_old_placeholder_but_stays_running() {
+        let (mut live, sender) = live(3);
+        sender.send(Event::Delta(3, "正文".to_owned())).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert_eq!(live.status(), Some(""));
     }
 
     #[test]

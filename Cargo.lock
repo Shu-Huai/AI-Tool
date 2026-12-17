@@ -2362,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "selection-spike"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "embed-resource",

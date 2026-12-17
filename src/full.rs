@@ -579,6 +579,14 @@ pub fn history_html(sessions: &[SessionSummary], current: Option<&str>, now: u64
 
 /// 把保存的消息按会话顺序渲染。
 pub fn messages_html(session: &Session, messages: &[vault::Message]) -> String {
+    messages_html_with(session, messages, true)
+}
+
+pub fn messages_html_without_reasoning(session: &Session, messages: &[vault::Message]) -> String {
+    messages_html_with(session, messages, false)
+}
+
+fn messages_html_with(session: &Session, messages: &[vault::Message], show_reasoning: bool) -> String {
     let mut out = String::new();
     for message in messages {
         out.push_str(&match message.role {
@@ -589,28 +597,45 @@ pub fn messages_html(session: &Session, messages: &[vault::Message]) -> String {
                 let sources: Vec<_> = session.references.iter().filter(|source| {
                     message.run_id.as_deref() == Some(source.run_id.as_str())
                 }).collect();
-                reply_with_reasoning(&message.text, &message.reasoning, &sources, message.run_id.as_deref().unwrap_or_default(), None, None)
+                if show_reasoning {
+                    reply_with_reasoning(&message.text, &message.reasoning, &sources, message.run_id.as_deref().unwrap_or_default(), None, None)
+                } else {
+                    reply_without_reasoning(&message.text, &sources, message.run_id.as_deref().unwrap_or_default(), None, None)
+                }
             }
-            Role::Tool | Role::Notice => format!(
-                "{}<p class=\"notice\">{}</p>",
-                reasoning_details(&message.reasoning, message.run_id.as_deref().unwrap_or_default(), false),
-                crate::render::escape(&message.text)
-            ),
+            Role::Tool | Role::Notice => {
+                let reasoning = if show_reasoning {
+                    reasoning_details(&message.reasoning, message.run_id.as_deref().unwrap_or_default(), false, false)
+                } else {
+                    String::new()
+                };
+                format!("{reasoning}<p class=\"notice\">{}</p>", crate::render::escape(&message.text))
+            }
         });
     }
     out
 }
 
 pub fn session_messages(session: &Session, messages: &[vault::Message]) -> String {
+    session_messages_with(session, messages, true)
+}
+
+pub fn session_messages_without_reasoning(session: &Session, messages: &[vault::Message]) -> String {
+    session_messages_with(session, messages, false)
+}
+
+fn session_messages_with(session: &Session, messages: &[vault::Message], show_reasoning: bool) -> String {
     if session.entry == Entry::Translate {
-        translation_messages_html(session, messages)
-    } else {
+        translation_messages_html(session, messages, show_reasoning)
+    } else if show_reasoning {
         messages_html(session, messages)
+    } else {
+        messages_html_without_reasoning(session, messages)
     }
 }
 
 /// 翻译轮次按原文和对应回复排版。旧记录缺少方向时只显示原文标记。
-fn translation_messages_html(session: &Session, mut messages: &[vault::Message]) -> String {
+fn translation_messages_html(session: &Session, mut messages: &[vault::Message], show_reasoning: bool) -> String {
     let mut out = String::new();
     while let Some((message, rest)) = messages.split_first() {
         if let Some(answer) = rest.first().filter(|answer| {
@@ -626,13 +651,13 @@ fn translation_messages_html(session: &Session, mut messages: &[vault::Message])
                 Some(vault::ReplyKind::Translation(direction)) => Some(direction),
                 _ => None,
             };
-            let answer_html = messages_html(session, std::slice::from_ref(answer));
+            let answer_html = messages_html_with(session, std::slice::from_ref(answer), show_reasoning);
             let legacy_round = message.at.to_string();
             let round = message.run_id.as_deref().unwrap_or(&legacy_round);
             out.push_str(&translation_turn(&message.text, direction, &answer_html, round));
             messages = &rest[1..];
         } else {
-            out.push_str(&messages_html(session, std::slice::from_ref(message)));
+            out.push_str(&messages_html_with(session, std::slice::from_ref(message), show_reasoning));
             messages = rest;
         }
     }
@@ -661,7 +686,19 @@ pub fn translation_turn(original: &str, direction: Option<&vault::TranslationDir
 
 /// 右侧对话的流式内容、来源和终态接在消息列表后面。
 pub fn transcript_html(session: &Session, current_reply: Option<&str>) -> String {
-    let mut out = messages_html(session, &session.messages);
+    transcript_html_with(session, current_reply, true)
+}
+
+pub fn transcript_html_without_reasoning(session: &Session, current_reply: Option<&str>) -> String {
+    transcript_html_with(session, current_reply, false)
+}
+
+fn transcript_html_with(session: &Session, current_reply: Option<&str>, show_reasoning: bool) -> String {
+    let mut out = if show_reasoning {
+        messages_html(session, &session.messages)
+    } else {
+        messages_html_without_reasoning(session, &session.messages)
+    };
     if let Some(reply_html) = current_reply {
         out.push_str(reply_html);
         return out;
@@ -680,9 +717,15 @@ pub fn transcript_html(session: &Session, current_reply: Option<&str>) -> String
         let sources: Vec<_> = session.references.iter()
             .filter(|source| source.run_id == session.run.run_id).collect();
         if !session.run.partial.is_empty() || !session.run.reasoning.is_empty() || note.is_some() || !sources.is_empty() {
-            out.push_str(&reply_with_reasoning(
-                &session.run.partial, &session.run.reasoning, &sources, &session.run.run_id, None, note.as_deref(),
-            ));
+            out.push_str(&if show_reasoning {
+                reply_with_reasoning(
+                    &session.run.partial, &session.run.reasoning, &sources, &session.run.run_id, None, note.as_deref(),
+                )
+            } else {
+                reply_without_reasoning(
+                    &session.run.partial, &sources, &session.run.run_id, None, note.as_deref(),
+                )
+            });
         }
     }
     out
@@ -731,19 +774,26 @@ pub fn live_reply(live: &crate::live::Live) -> String {
     let sources: Vec<_> = live.references().iter().collect();
     let run = live.id.to_string();
     let display_id = live.translation.as_ref().map_or(run.as_str(), |(_, round)| round.as_str());
-    reply_with_reasoning(live.partial(), live.reasoning(), &sources, display_id, Some(live.progress()), None)
+    reply_with_reasoning(live.partial(), live.reasoning(), &sources, display_id, live.status(), None)
 }
 
-pub fn reply(text: &str, sources: &[&vault::Reference], run: &str, progress: Option<&str>, note: Option<&str>) -> String {
-    reply_with_reasoning(text, "", sources, run, progress, note)
+pub fn live_reply_without_reasoning(live: &crate::live::Live) -> String {
+    let sources: Vec<_> = live.references().iter().collect();
+    let run = live.id.to_string();
+    let display_id = live.translation.as_ref().map_or(run.as_str(), |(_, round)| round.as_str());
+    reply_without_reasoning(live.partial(), &sources, display_id, live.status(), None)
 }
 
-fn reasoning_details(text: &str, run: &str, streaming: bool) -> String {
+pub fn reply(text: &str, sources: &[&vault::Reference], run: &str, status: Option<&str>, note: Option<&str>) -> String {
+    reply_with_reasoning(text, "", sources, run, status, note)
+}
+
+fn reasoning_details(text: &str, run: &str, streaming: bool, has_status: bool) -> String {
     let text = text.trim();
     if text.is_empty() {
         return String::new();
     }
-    let label = if streaming { "思考中…" } else { "思考过程" };
+    let label = if streaming && !has_status { "思考中…" } else { "思考过程" };
     let open = if streaming { " open" } else { "" };
     format!(
         "<details class=\"reasoning\" data-source-run=\"reasoning-{}\"{open}>\
@@ -758,25 +808,55 @@ pub fn reply_with_reasoning(
     reasoning: &str,
     sources: &[&vault::Reference],
     run: &str,
-    progress: Option<&str>,
+    status: Option<&str>,
     note: Option<&str>,
 ) -> String {
+    reply_with(text, reasoning, sources, run, status, note, true)
+}
+
+pub fn reply_without_reasoning(
+    text: &str,
+    sources: &[&vault::Reference],
+    run: &str,
+    status: Option<&str>,
+    note: Option<&str>,
+) -> String {
+    reply_with(text, "", sources, run, status, note, false)
+}
+
+fn reply_with(
+    text: &str,
+    reasoning: &str,
+    sources: &[&vault::Reference],
+    run: &str,
+    status: Option<&str>,
+    note: Option<&str>,
+    show_reasoning: bool,
+) -> String {
     use crate::render::{cited_markdown, escape, markdown, references};
+    let running = status.is_some();
+    let status_row = status.filter(|value| !value.is_empty());
     let has_body = !text.trim().is_empty();
-    let reasoning = reasoning_details(reasoning, run, progress.is_some() && !has_body);
+    let streaming = running && !has_body;
+    let reasoning = if show_reasoning {
+        reasoning_details(reasoning, run, streaming, status_row.is_some())
+    } else {
+        String::new()
+    };
+    let progress = status_row.map_or_else(String::new, |value| {
+        format!("<p class=\"reply-progress\" role=\"status\">{}<span class=\"stream\" aria-hidden=\"true\"></span></p>", escape(value))
+    });
     let answer = if has_body && !sources.is_empty() {
         cited_markdown(text, sources)
     } else if has_body {
         markdown(text)
-    } else if let Some(progress) = progress.filter(|_| reasoning.is_empty()) {
-        format!("<p class=\"reply-progress\" role=\"status\">{}<span class=\"stream\" aria-hidden=\"true\"></span></p>", escape(progress))
     } else {
         String::new()
     };
     let note = note.map_or_else(String::new, |note| format!("<p class=\"reply-note\">{}</p>", escape(note)));
     let sources = references(sources, run);
     let sourced = !sources.is_empty();
-    let copy = if has_body && progress.is_none() {
+    let copy = if has_body && !running {
         let (style, label) = if sourced {
             ("btn subtle copy-reply", "<span class=\"copy-reply-label\" aria-live=\"polite\">复制</span>")
         } else {
@@ -801,7 +881,7 @@ pub fn reply_with_reasoning(
     };
     format!(
         "<div class=\"assistant-row\">{}\
-         <div class=\"response{style}\">{lookup}{reasoning}<div class=\"answer-text\">{answer}</div>{note}{toolbar}</div></div>",
+         <div class=\"response{style}\">{lookup}{progress}{reasoning}<div class=\"answer-text\">{answer}</div>{note}{toolbar}</div></div>",
         design::mark()
     )
 }
@@ -1036,9 +1116,46 @@ mod tests {
         let source = vault::Reference {
             title: "示例来源".to_owned(), url: "https://example.com".to_owned(), run_id: "8".to_owned(),
         };
-        let html = reply("", &[&source], "8", Some("正在根据来源整理答案…"), None);
-        assert!(html.contains(r#"role="status">正在根据来源整理答案…"#));
+        let html = reply("", &[&source], "8", Some("思考中…"), None);
+        assert!(html.contains(r#"role="status">思考中…"#));
         assert!(html.contains("1 个来源") && !html.contains("data-action=\"copy\""));
+    }
+
+    #[test]
+    fn status_row_is_separate_from_the_answer_and_keeps_reasoning_collapsed() {
+        let html = reply_with_reasoning("最终回答", "先核对来源", &[], "8", Some("回答中…"), None);
+        assert!(html.contains(r#"role="status">回答中…"#));
+        assert!(html.contains("<summary><span>思考过程</span>"), "状态行存在时标题不再重复“思考中”");
+        assert!(html.contains("最终回答") && !html.contains("data-action=\"copy\""));
+    }
+
+    #[test]
+    fn thinking_status_is_not_duplicated_inside_the_reasoning_summary() {
+        let html = reply_with_reasoning("", "先想", &[], "8", Some("思考中…"), None);
+        assert!(html.contains(r#"role="status">思考中…"#));
+        assert!(html.contains("<summary><span>思考过程</span>"));
+        assert!(!html.contains("<span>思考中…</span>"));
+    }
+
+    #[test]
+    fn hidden_reasoning_keeps_the_answer_but_drops_saved_reasoning() {
+        let mut session = sample_session(Entry::Search, RunPhase::Completed);
+        session.messages[1].reasoning = "内部推理".to_owned();
+        let full = messages_html(&session, &session.messages);
+        let hidden = messages_html_without_reasoning(&session, &session.messages);
+        assert!(full.contains("内部推理"));
+        assert!(!hidden.contains("内部推理"));
+        assert!(hidden.contains("<strong>这样</strong>"));
+    }
+
+    #[test]
+    fn hidden_transcript_drops_the_running_reasoning() {
+        let mut session = sample_session(Entry::Quick, RunPhase::Streaming);
+        session.run.reasoning = "边想".to_owned();
+        let reply = reply_without_reasoning("答案", &[], "7", Some("回答中…"), None);
+        let html = transcript_html_without_reasoning(&session, Some(&reply));
+        assert!(!html.contains("边想"));
+        assert!(html.contains("答案") && html.contains(r#"role="status">回答中…"#));
     }
 
     #[test]

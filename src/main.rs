@@ -1392,7 +1392,7 @@ impl App {
                     }
                 }
                 if let Some(live) = self.live.borrow().as_ref() {
-                    self.deliver(live.id, live.partial(), Some(live.progress()), None);
+                    self.deliver(live.id, live.partial(), live.status(), None);
                 }
             }
             live::Step::Done(text, note) => {
@@ -1466,17 +1466,17 @@ impl App {
     }
 
     /// 把当前回答、引用和状态一起推给订阅视图。
-    unsafe fn deliver(&self, run: u64, text: &str, progress: Option<&str>, note: Option<&str>) {
+    unsafe fn deliver(&self, run: u64, text: &str, status: Option<&str>, note: Option<&str>) {
         let active = self.live.borrow();
         let sources: Vec<_> = active.as_ref().into_iter().flat_map(|live| live.references()).collect();
         let reasoning = active.as_ref().map_or("", |live| live.reasoning());
         let run_id = run.to_string();
         let display_id = active.as_ref().and_then(|live| live.translation.as_ref())
             .map_or(run_id.as_str(), |(_, round)| round.as_str());
-        let html = full::reply_with_reasoning(text, reasoning, &sources, display_id, progress, note);
-        let plain = live::compose(text, progress.unwrap_or_default(), note);
+        let plain = live::compose(text, status.unwrap_or_default(), note);
         let views = self.audience.borrow().listening(run);
         for view in views {
+            let html = reply_for_view(view, text, reasoning, &sources, display_id, status, note);
             match view {
                 "result" | "quick" => self.view_panel(view).show_answer(&html, &plain, false),
                 "full" => full::deliver(self, run, &html),
@@ -1565,7 +1565,7 @@ impl App {
             let active = self.live.borrow();
             let live = active.as_ref()?;
             (session.run.is_running() && session.run.run_id == live.id.to_string())
-                .then(|| (live.id, full::live_reply(live)))
+                .then(|| (live.id, full::live_reply_without_reasoning(live)))
         });
         if let Some((run, _)) = &running {
             self.audience.borrow_mut().watch("quick", *run);
@@ -1576,7 +1576,7 @@ impl App {
                 snapshot.run.phase = vault::RunPhase::Failed;
                 snapshot.run.reason = Some(session::INTERRUPTED.to_owned());
             }
-            full::transcript_html(&snapshot, running.as_ref().map(|(_, text)| text.as_str()))
+            full::transcript_html_without_reasoning(&snapshot, running.as_ref().map(|(_, text)| text.as_str()))
         } else if self.settings().is_some_and(|settings| settings.is_configured()) {
             String::new()
         } else {
@@ -2107,6 +2107,38 @@ fn allow_webview_navigation(url: &str, initial_document: &Cell<bool>) -> bool {
         || (url.strip_prefix("data:text/html")
             .is_some_and(|tail| tail.starts_with(';') || tail.starts_with(','))
             && initial_document.replace(false))
+}
+
+fn reply_for_view(
+    view: &str,
+    text: &str,
+    reasoning: &str,
+    sources: &[&vault::Reference],
+    run: &str,
+    status: Option<&str>,
+    note: Option<&str>,
+) -> String {
+    if view == "full" {
+        full::reply_with_reasoning(text, reasoning, sources, run, status, note)
+    } else {
+        full::reply_without_reasoning(text, sources, run, status, note)
+    }
+}
+
+#[cfg(test)]
+mod reply_view_tests {
+    use super::*;
+
+    #[test]
+    fn full_keeps_reasoning_while_small_windows_hide_it() {
+        let full = reply_for_view("full", "答案", "内部推理", &[], "7", Some("回答中…"), None);
+        let quick = reply_for_view("quick", "答案", "内部推理", &[], "7", Some("回答中…"), None);
+        let result = reply_for_view("result", "答案", "内部推理", &[], "7", Some("回答中…"), None);
+        assert!(full.contains("内部推理"));
+        assert!(!quick.contains("内部推理") && !result.contains("内部推理"));
+        assert!(quick.contains("答案") && quick.contains(r#"role="status">回答中…"#));
+        assert!(result.contains("答案") && result.contains(r#"role="status">回答中…"#));
+    }
 }
 
 #[cfg(test)]
@@ -2763,8 +2795,8 @@ impl PanelTranscript {
 
     fn from_parts(session: &vault::Session, before: &[vault::Message], after: &[vault::Message]) -> Self {
         Self {
-            before: full::session_messages(session, before),
-            after: full::session_messages(session, after),
+            before: full::session_messages_without_reasoning(session, before),
+            after: full::session_messages_without_reasoning(session, after),
             plain_before: plain_messages(before),
             plain_after: plain_messages(after),
             translation: None,
