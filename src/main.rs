@@ -2322,8 +2322,18 @@ unsafe fn build_view_at(
     let html = html.replacen("<html ", &format!("<html data-theme=\"{color_scheme}\" "), 1);
     let initial_document = Cell::new(true);
     let mut context = wry::WebContext::new(Some(directory.to_owned()));
-    wry::WebViewBuilder::new_with_web_context(&mut context)
-        .with_browser_accelerator_keys(view != "settings")
+    let mut builder = wry::WebViewBuilder::new_with_web_context(&mut context)
+        .with_browser_accelerator_keys(view != "settings");
+    if matches!(view, "result" | "quick" | "full") {
+        // 富内容渲染库与页面脚本都在本地打包：不联网取库，也不让模型内容
+        // 变成可执行的页面脚本。初始化脚本在页面第一次导航之前注册。
+        builder = builder
+            .with_initialization_script(include_str!("../assets/vendor/highlight.min.js"))
+            .with_initialization_script(include_str!("../assets/vendor/echarts.min.js"))
+            .with_initialization_script(include_str!("../assets/vendor/mermaid.min.js"))
+            .with_initialization_script(include_str!("../assets/rich.js"));
+    }
+    builder
         .with_html(html)
         .with_navigation_handler(move |url| allow_webview_navigation(&url, &initial_document))
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)

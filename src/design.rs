@@ -354,6 +354,7 @@ function followUpdate(scroller,content,html,force,resetSources){
       }
     });
   }
+  if(window.enhanceRich){ window.enhanceRich(content); }
   if(follow){ scroller.scrollTop=scroller.scrollHeight; }
 }
 function copyReply(action,setNotice){
@@ -523,6 +524,7 @@ const CHAT_SCRIPT: &str = r#"(function(){
     var template=document.createElement('template');
     template.innerHTML=html;
     content.insertBefore(template.content,content.firstChild);
+    if(window.enhanceRich){ window.enhanceRich(content); }
     feed.scrollTop=content.scrollHeight-distance;
     olderPending=false;
     olderMore=!!more;

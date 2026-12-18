@@ -14,25 +14,63 @@ pub fn markdown(source: &str) -> String {
 }
 
 pub fn cited_markdown(source: &str, references: &[&crate::vault::Reference]) -> String {
-    use pulldown_cmark::{html, Event, Options, Parser, Tag};
+    use pulldown_cmark::{html, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
 
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
 
     let mut needs_filter = !references.is_empty();
-    let events = Parser::new_ext(source, options).map(|event| match event {
-        Event::Html(_) | Event::InlineHtml(_) | Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
-            needs_filter = true;
-            event
+    let mut events: Vec<Event<'_>> = Vec::new();
+    let mut parser = Parser::new_ext(source, options);
+    while let Some(event) = parser.next() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
+                let language = info.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                if matches!(language.as_str(), "chart" | "mermaid") {
+                    let mut body = String::new();
+                    for inner in parser.by_ref() {
+                        match inner {
+                            Event::Text(text) => body.push_str(&text),
+                            Event::End(TagEnd::CodeBlock) => break,
+                            _ => {}
+                        }
+                    }
+                    needs_filter = true;
+                    events.push(Event::Html(CowStr::from(rich_block(&language, &body))));
+                } else {
+                    events.push(Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))));
+                }
+            }
+            Event::SoftBreak => events.push(Event::HardBreak),
+            Event::Html(_) | Event::InlineHtml(_) | Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
+                needs_filter = true;
+                events.push(event);
+            }
+            other => events.push(other),
         }
-        Event::SoftBreak => Event::HardBreak,
-        other => other,
-    });
+    }
 
     let mut output = String::new();
-    html::push_html(&mut output, events);
+    html::push_html(&mut output, events.into_iter());
     if needs_filter { safe_html(&output, references) } else { output }
+}
+
+/// 约定的围栏块：`chart` 的正文是 ECharts option JSON，`mermaid` 的正文是流程图源码。
+/// 原文放进 `rich-fallback`；脚本没跑、库加载失败或内容坏了时，用户仍然能读到原文。
+fn rich_block(language: &str, source: &str) -> String {
+    let (fallback_language, label) = if language == "chart" {
+        ("json", "图表")
+    } else {
+        ("mermaid", "流程图")
+    };
+    format!(
+        "<figure class=\"rich-block\" data-rich=\"{language}\" data-rich-state=\"pending\">\
+         <div class=\"rich-body\"></div>\
+         <pre class=\"rich-fallback\"><code class=\"language-{fallback_language}\">{}</code></pre>\
+         <figcaption class=\"rich-status\">{label}渲染失败，已显示原文。</figcaption></figure>",
+        escape(source),
+    )
 }
 
 pub fn web_url(url: &str) -> bool {
@@ -42,6 +80,11 @@ pub fn web_url(url: &str) -> bool {
             && parsed.username().is_empty()
             && parsed.password().is_none()
     })
+}
+
+/// 正文里的图片只接受 https：加载的是外部资源，链接相反可以放宽到 http。
+fn image_url(url: &str) -> bool {
+    web_url(url) && reqwest::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https")
 }
 
 #[derive(Default)]
@@ -119,7 +162,7 @@ impl TokenSink for HtmlFilter<'_> {
                         name == key
                     }).map(|attr| attr.value.as_ref())
                 };
-                if name == "img" && !attr("src").is_some_and(web_url) {
+                if name == "img" && !attr("src").is_some_and(image_url) {
                     if let Some(alt) = attr("alt") { output.push_str(&escape(alt)); }
                     return TokenSinkResult::Continue;
                 }
@@ -128,12 +171,21 @@ impl TokenSink for HtmlFilter<'_> {
                     let key = attribute.name.local.as_ref();
                     let value = attribute.value.as_ref();
                     let keep = match (name, key) {
-                        ("a", "href") | ("img", "src") => web_url(value),
+                        ("a", "href") => web_url(value),
+                        ("img", "src") => image_url(value),
                         ("img", "alt") | (_, "title") | ("details", "open") => true,
                         ("ol", "start") => value.parse::<u32>().is_ok(),
                         ("td" | "th", "colspan" | "rowspan") => value.parse::<u8>().is_ok(),
                         ("td" | "th", "style") => matches!(value, "text-align: left" | "text-align: right" | "text-align: center"),
                         ("code", "class") => value.starts_with("language-") && value.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
+                        // 围栏块生成器会发出的固定标记；状态只允许 pending，
+                        // 模型原文里的 HTML 不能借这些类名冒充已经渲染好的富内容。
+                        ("figure", "class") => value == "rich-block",
+                        ("figure", "data-rich") => matches!(value, "chart" | "mermaid"),
+                        ("figure", "data-rich-state") => value == "pending",
+                        ("div", "class") => value == "rich-body",
+                        ("pre", "class") => value == "rich-fallback",
+                        ("figcaption", "class") => value == "rich-status",
                         _ => false,
                     };
                     if keep {
@@ -347,6 +399,65 @@ mod tests {
     #[test]
     fn markdown_keeps_line_breaks_in_translated_text() {
         assert!(markdown("第一行\n第二行").contains("第一行<br />\n第二行"));
+    }
+
+    #[test]
+    fn chart_and_mermaid_fences_become_rich_blocks_with_escaped_fallback() {
+        let source = "```chart\n{\"title\":\"<script>alert(1)</script>\",\"series\":[]}\n```\n\n```mermaid\nflowchart LR\nA --> B\n```\n";
+        let html = markdown(source);
+        assert_eq!(html.matches("<figure class=\"rich-block\"").count(), 2, "{html}");
+        assert!(html.contains("data-rich=\"chart\""), "{html}");
+        assert!(html.contains("data-rich=\"mermaid\""), "{html}");
+        assert!(html.contains("data-rich-state=\"pending\""), "{html}");
+        assert!(html.contains("class=\"rich-fallback\""), "{html}");
+        assert!(html.contains("class=\"rich-body\""), "{html}");
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{html}");
+        assert!(html.contains("A --&gt; B"), "{html}");
+    }
+
+    #[test]
+    fn rich_blocks_survive_the_html_filter_with_references() {
+        let source = crate::vault::Reference {
+            title: "来源".to_owned(),
+            url: "https://example.com".to_owned(),
+            run_id: "run".to_owned(),
+        };
+        let html = cited_markdown(
+            "```chart\n{\"series\":[{\"type\":\"bar\",\"data\":[1]}]}\n```\n\n<script>alert(1)</script>",
+            &[&source],
+        );
+        assert!(html.contains("data-rich=\"chart\""), "{html}");
+        assert!(html.contains("class=\"rich-block\""), "{html}");
+        assert!(html.contains("class=\"rich-body\""), "{html}");
+        assert!(html.contains("class=\"rich-fallback\""), "{html}");
+        assert!(html.contains("class=\"rich-status\""), "{html}");
+        assert!(html.contains("data-rich-state=\"pending\""), "{html}");
+        assert!(!html.contains("<script"), "{html}");
+    }
+
+    #[test]
+    fn unknown_fences_fall_back_to_plain_code() {
+        let html = markdown("```sql\nSELECT 1;\n```\n");
+        assert!(html.contains("<pre><code class=\"language-sql\">SELECT 1;"), "{html}");
+        assert!(!html.contains("data-rich"), "{html}");
+    }
+
+    #[test]
+    fn fence_language_is_matched_by_its_first_word_case_insensitively() {
+        let html = markdown("```Chart title=one\n{}\n```\n");
+        assert!(html.contains("data-rich=\"chart\""), "{html}");
+        assert!(html.contains("data-rich-state=\"pending\""), "{html}");
+    }
+
+    #[test]
+    fn images_must_use_https() {
+        let html = markdown("![ok](https://example.com/a.png) ![bad](http://example.com/b.png)");
+        assert!(html.contains("src=\"https://example.com/a.png\""), "{html}");
+        assert!(!html.contains("http://example.com/b.png"), "{html}");
+        let raw = markdown("<img src=\"http://example.com/c.png\" alt=\"raw\">");
+        assert!(!raw.contains("http://example.com/c.png"), "{raw}");
+        assert!(raw.contains("raw"), "{raw}");
     }
 
 }
