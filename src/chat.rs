@@ -19,9 +19,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{future::{select, Either}, pin_mut, StreamExt};
-use rig_core::completion::{CompletionRequest, CompletionResponse, ToolDefinition};
+use rig_agent::agent::{AgentBuilder, AgentRunner, MultiTurnStreamItem};
+use rig_agent::completion::PromptError;
+use rig_core::completion::CompletionRequest;
 use rig_core::driver::Model;
-use rig_core::message::{Message, ToolCall, ToolChoice, ToolName, ToolResultContent, UserContent};
+use rig_core::error::{ErrorKind, ErrorReport};
+use rig_core::message::{Message, ToolChoice, UserContent};
 use rig_core::providers::openai::wire::Chat;
 use rig_core::providers::openai::{OpenAIConfig, Route};
 use rig_core::streaming::{Item, StreamEvent};
@@ -32,7 +35,7 @@ use serde_json::json;
 const SEARCH_TOOL: &str = "tavily_search";
 const SEARCH_QUERY_MAX_CHARS: usize = 400;
 const MAX_SEARCH_CALLS: usize = 8;
-const MAX_TOOL_RESULTS: usize = 8;
+const MAX_AGENT_TURNS: usize = 6;
 const RERANK_TIMEOUT: Duration = Duration::from_secs(45);
 const RERANK_QUESTION_CHARS: usize = 1000;
 const RERANK_SNIPPET_CHARS: usize = 320;
@@ -275,23 +278,34 @@ fn with_history(user: String, history: &[(bool, String)]) -> String {
     format!("会话历史（JSON）\n{}\n\n本轮消息\n{user}", serde_json::Value::Array(earlier))
 }
 
-fn request_for_turn(
+#[derive(Debug)]
+struct TurnInput {
+    preamble: String,
+    history: Vec<Message>,
+    prompt: Message,
+}
+
+fn turn_input(
     settings: &Settings,
     ask: Ask,
     text: &str,
     history: &[(bool, String)],
     attachments: &[ChatAttachment],
     direct_sources: Option<&[Source]>,
-) -> Result<CompletionRequest, String> {
-    let (mut system, mut user) = messages(ask, text, settings);
+) -> Result<TurnInput, String> {
+    let (mut preamble, mut user) = messages(ask, text, settings);
     if let Some(sources) = direct_sources {
         user = json!({"selection": user, "results": sources}).to_string();
     }
     if attachments.is_empty() {
-        return Ok(CompletionRequest::new(with_history(user, history)).preamble(system));
+        return Ok(TurnInput {
+            preamble,
+            history: Vec::new(),
+            prompt: Message::user(with_history(user, history)),
+        });
     }
-    system.push('\n');
-    system.push_str(ATTACHMENT_GUIDANCE);
+    preamble.push('\n');
+    preamble.push_str(ATTACHMENT_GUIDANCE);
 
     let user_message = |turn: usize, text: &str| {
         let content = std::iter::once(UserContent::text(text))
@@ -300,7 +314,7 @@ fn request_for_turn(
         Message::User { content }
     };
     let mut next_user = 0;
-    let mut messages: Vec<_> = history.iter().map(|(from_user, line)| {
+    let mut messages_vec: Vec<Message> = history.iter().map(|(from_user, line)| {
         if *from_user {
             let message = user_message(next_user, line);
             next_user += 1;
@@ -313,8 +327,9 @@ fn request_for_turn(
         return Err("附件所属的会话消息找不到。请重新添加附件后再试。".to_owned());
     }
     let user = if user.is_empty() { "概述本轮附件的内容。" } else { &user };
-    messages.push(user_message(next_user, user));
-    Ok(CompletionRequest::from(messages).preamble(system))
+    messages_vec.push(user_message(next_user, user));
+    let prompt = messages_vec.pop().expect("刚追加的本轮消息");
+    Ok(TurnInput { preamble, history: messages_vec, prompt })
 }
 
 /// 一次生成的同步入口：建运行时、跑完、返回结果。
@@ -358,11 +373,20 @@ fn execute(
         .enable_all()
         .build()
         .map_err(|error| format!("建不了异步运行时：{error}"))?;
-    let rerank_model = chat_model(settings);
+    let settings_for_search = settings.clone();
+    let question = text.to_owned();
+    let search: SearchFn = Arc::new(move |query: String| {
+        let settings = settings_for_search.clone();
+        let question = question.clone();
+        Box::pin(async move {
+            let model = chat_model(&settings);
+            let stop = AtomicBool::new(false);
+            search_and_rerank(&settings, &model, &question, query, &stop).await
+        }) as Pin<Box<dyn Future<Output = Result<Vec<Source>, String>> + Send>>
+    });
     runtime.block_on(cancellable(walk(
         settings, origin, ask, text, history, attachments, on_delta, on_reasoning, on_sources,
-        on_stage, stop,
-        |query| search_and_rerank(settings, &rerank_model, text, query, stop),
+        on_stage, stop, Some(search),
     ), stop))
 }
 
@@ -393,7 +417,142 @@ async fn cancellable<T>(
     }
 }
 
-async fn walk<S: Future<Output = Result<Vec<Source>, String>>>(
+fn lookup_instruction(ask: Ask) -> Option<&'static str> {
+    match ask {
+        Ask::Explain => Some("解释依赖有待核实的公开事实时，先查证，再解释。"),
+        Ask::ChatSearch => Some("用户要求查资料，或回答需要核实时效信息、公开事实时，先检索，再回答。"),
+        _ => None,
+    }
+}
+
+fn build_runner(
+    settings: &Settings,
+    origin: Origin,
+    ask: Ask,
+    input: &TurnInput,
+    search: &Option<SearchFn>,
+    tools_offered: bool,
+) -> AgentRunner {
+    let mut preamble = input.preamble.clone();
+    if tools_offered {
+        if let Some(instruction) = lookup_instruction(ask) {
+            preamble.push('\n');
+            preamble.push_str(instruction);
+        }
+        preamble.push('\n');
+        preamble.push_str(WEB_EVIDENCE);
+    }
+    let mut builder = AgentBuilder::new(chat_model(settings)).preamble(preamble);
+    if let Some(params) = origin.extra_body(settings) {
+        builder = builder.additional_params(params);
+    }
+    if settings.max_tokens > 0 {
+        builder = builder.max_tokens(u64::from(settings.max_tokens));
+    }
+    if tools_offered {
+        if let Some(search) = search {
+            builder = builder.tool(TavilySearchTool::new(search.clone()));
+        }
+        builder = builder.tool_choice(ToolChoice::Auto);
+    }
+    builder.build()
+        .prompt(input.prompt.clone())
+        .history(input.history.clone())
+        .max_turns(MAX_AGENT_TURNS)
+}
+
+async fn stream_agent(
+    runner: AgentRunner,
+    report: &mut Report,
+    on_delta: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
+    on_sources: &mut dyn FnMut(&[Reference]),
+    on_stage: &mut dyn FnMut(Stage),
+    stop: &AtomicBool,
+) -> Result<(), PromptError> {
+    let mut stream = runner.stream();
+    let mut reasoning_in_round = false;
+    let mut needs_separator = false;
+    let timeout = Duration::from_secs(60);
+    loop {
+        let item = match tokio::time::timeout(timeout, stream.next()).await {
+            Err(_) => return Err(PromptError::Provider(ProviderError::Stalled(timeout))),
+            Ok(None) => break,
+            Ok(Some(Ok(item))) => item,
+            Ok(Some(Err(error))) => return Err(error),
+        };
+        if stop.load(Ordering::Relaxed) {
+            return Err(PromptError::Cancelled { chat_history: Vec::new(), reason: "已取消。".to_owned() });
+        }
+        match item {
+            MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text { text, .. })) if !text.is_empty() => {
+                report.answer.push_str(&text);
+                needs_separator = true;
+                on_delta(&text);
+            }
+            MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Reasoning { text, .. })) if !text.is_empty() => {
+                if report.reasoned > 0 && !reasoning_in_round {
+                    on_reasoning("\n\n");
+                }
+                reasoning_in_round = true;
+                report.reasoned += 1;
+                on_reasoning(&text);
+            }
+            MultiTurnStreamItem::ToolExecutionStarted { tool_call } if tool_call.function.name.as_str() == SEARCH_TOOL => {
+                on_stage(Stage::Searching);
+            }
+            MultiTurnStreamItem::ToolResult { tool_result } if tool_result.name.as_str() == SEARCH_TOOL => {
+                let payload = tool_result.content.iter().find_map(|part| {
+                    serde_json::from_str::<serde_json::Value>(&part.to_text("")).ok()
+                });
+                if let Some(error) = payload.as_ref().and_then(|value| value.get("error")).and_then(|value| value.as_str()) {
+                    report.notice = Some(error.to_owned());
+                }
+                let sources: Vec<Source> = payload.as_ref()
+                    .and_then(|value| value.get("results"))
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    .unwrap_or_default();
+                if !sources.is_empty() {
+                    publish_sources(&sources, on_sources);
+                }
+                if needs_separator {
+                    report.answer.push_str("\r\n\r\n");
+                    on_delta("\r\n\r\n");
+                    needs_separator = false;
+                }
+                reasoning_in_round = false;
+                on_stage(Stage::Thinking);
+            }
+            MultiTurnStreamItem::CompletionCall(call) => {
+                report.truncated = call.finish_reason.is_some_and(|reason| reason.truncated_output());
+            }
+            MultiTurnStreamItem::FinalResponse(response) => {
+                if report.answer.is_empty() {
+                    let text = response.output();
+                    if !text.is_empty() {
+                        report.answer.push_str(&text);
+                        on_delta(&text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn prompt_error_message(settings: &Settings, error: &PromptError, attachments: &[ChatAttachment]) -> String {
+    match error {
+        PromptError::Provider(provider) => model_error(settings, provider, attachments),
+        PromptError::Report(report) => report_error_message(settings, report, attachments),
+        PromptError::Cancelled { .. } => "已取消。".to_owned(),
+        PromptError::MaxTurns { max_turns, .. } => format!("已达到本轮工具调用上限（最多 {max_turns} 次模型请求），已停止本轮。"),
+        PromptError::UnknownToolCall { tool_name, .. } => format!("模型返回了本轮未开放的工具调用（{tool_name}），请检查模型或网关配置。"),
+        other => explain(settings, &other.to_string()),
+    }
+}
+
+async fn walk(
     settings: &Settings,
     origin: Origin,
     ask: Ask,
@@ -405,114 +564,41 @@ async fn walk<S: Future<Output = Result<Vec<Source>, String>>>(
     on_sources: &mut dyn FnMut(&[Reference]),
     on_stage: &mut dyn FnMut(Stage),
     stop: &AtomicBool,
-    mut search: impl FnMut(String) -> S,
+    search: Option<SearchFn>,
 ) -> Result<Report, String> {
-    let model = chat_model(settings);
-    let staged = settings.search_configured() && matches!(ask, Ask::Search | Ask::ChatSearch | Ask::Explain);
-
+    let configured = settings.search_configured();
+    let staged = configured && matches!(ask, Ask::Search | Ask::ChatSearch | Ask::Explain);
     let direct_sources = if ask == Ask::Search {
         if staged {
             on_stage(Stage::Searching);
         }
+        let search = search.as_ref().ok_or_else(|| "联网搜索未配置。".to_owned())?;
         let sources = search(text.to_owned()).await?;
         publish_sources(&sources, on_sources);
         Some(sources)
     } else {
         None
     };
-    let mut request = request_for_turn(settings, ask, text, history, attachments, direct_sources.as_deref())?;
-
-    let lookup_instruction = match ask {
-        Ask::Explain => Some("解释依赖有待核实的公开事实时，先查证，再解释。"),
-        Ask::ChatSearch => Some("用户要求查资料，或回答需要核实时效信息、公开事实时，先检索，再回答。"),
-        _ => None,
-    }.filter(|_| settings.search_configured());
-    if let Some(params) = origin.extra_body(settings) {
-        request = request.additional_params(params);
-    }
-    if settings.max_tokens > 0 {
-        request = request.max_tokens(u64::from(settings.max_tokens));
-    }
-
+    let input = turn_input(settings, ask, text, history, attachments, direct_sources.as_deref())?;
+    let tools_offered = matches!(ask, Ask::ChatSearch | Ask::Explain) && configured && search.is_some();
     let mut report = Report::default();
-    let mut first_request = request.clone();
-    if let Some(instruction) = lookup_instruction {
-        add_instruction(&mut first_request, instruction);
-        first_request = first_request.tool(search_definition()).tool_choice(ToolChoice::Auto);
-    }
+    let runner = build_runner(settings, origin, ask, &input, &search, tools_offered);
     if staged {
         on_stage(Stage::Thinking);
     }
-    let (reply, lookup_offered) = match stream_round(&model, first_request, &mut report, on_delta, on_reasoning, stop).await {
-        Ok(reply) => (reply, lookup_instruction.is_some()),
-        Err(error) if lookup_instruction.is_some() && report.answer.is_empty() && rejects_tools(&error) => {
+    if let Err(error) = stream_agent(runner, &mut report, on_delta, on_reasoning, on_sources, on_stage, stop).await {
+        if tools_offered && report.answer.is_empty()
+            && rejects_tools_error(&error)
+        {
             report.notice = Some("当前模型接口不支持联网搜索工具，已直接回答。".to_owned());
-            let reply = stream_round(&model, request.clone(), &mut report, on_delta, on_reasoning, stop)
+            let plain = build_runner(settings, origin, ask, &input, &search, false);
+            stream_agent(plain, &mut report, on_delta, on_reasoning, on_sources, on_stage, stop)
                 .await
-                .map_err(|error| model_error(settings, &error, attachments))?;
-            (reply, false)
-        }
-        Err(error) => return Err(model_error(settings, &error, attachments)),
-    };
-
-    if reply.tool_calls().next().is_some() {
-        if !lookup_offered {
-            return Err("模型返回了本轮未开放的工具调用，请检查模型或网关配置。".to_owned());
-        }
-        let calls: Vec<_> = reply.tool_calls().take(MAX_TOOL_RESULTS + 1).collect();
-        if calls.len() > MAX_TOOL_RESULTS {
-            return Err("模型一次请求了过多工具，已停止本轮。".to_owned());
-        }
-
-        let mut used_search = false;
-        let mut results = Vec::with_capacity(calls.len());
-        for call in calls {
-            let result = if let Some(query) = search_query(call).filter(|_| !used_search) {
-                used_search = true;
-                if staged {
-                    on_stage(Stage::Searching);
-                }
-                match search(query.to_owned()).await {
-                    Ok(sources) => {
-                        publish_sources(&sources, on_sources);
-                        serde_json::to_string(&json!({"results": sources}))
-                            .map_err(|_| "无法整理 Tavily 搜索结果。")?
-                    }
-                    Err(reason) => {
-                        report.notice = Some(format!("自动检索未完成：{reason}"));
-                        json!({"error":"未取得外部资料。"}).to_string()
-                    }
-                }
-            } else {
-                json!({"error":"不支持该工具或参数，或已用完本轮搜索次数。"}).to_string()
-            };
-            results.push(call.result(vec![ToolResultContent::text(result)]));
-        }
-        if !used_search {
-            report.notice = Some("模型没有给出有效的搜索词，已直接回答。".to_owned());
-        }
-
-        let assistant_message = reply.message().ok_or("模型没有返回完整的工具调用。")?;
-        // 保留提供商的工具调用 ID、内容和原始消息次序。
-        request.chat_history.push(assistant_message.into());
-        request.chat_history.push(Message::tool_results(results).into());
-        add_instruction(&mut request, WEB_EVIDENCE);
-        request = request.tool(search_definition()).tool_choice(ToolChoice::None);
-        if !report.answer.is_empty() {
-            report.answer.push_str("\r\n\r\n");
-            on_delta("\r\n\r\n");
-        }
-        if staged && used_search {
-            on_stage(Stage::Thinking);
-        }
-        let final_reply = stream_round(&model, request, &mut report, on_delta, on_reasoning, stop)
-            .await
-            .map_err(|error| model_error(settings, &error, attachments))?;
-        if final_reply.tool_calls().next().is_some() {
-            return Err("模型在取得搜索结果后仍请求工具，已达到本轮工具调用上限。".to_owned());
+                .map_err(|error| prompt_error_message(settings, &error, attachments))?;
+        } else {
+            return Err(prompt_error_message(settings, &error, attachments));
         }
     }
-
     if report.answer.trim().is_empty() {
         return Err(if report.reasoned > 0 {
             "只收到了推理内容，没有正文。可在 settings.json 中提高 max_tokens，或为快捷功能启用「禁用思考」。".to_owned()
@@ -521,36 +607,6 @@ async fn walk<S: Future<Output = Result<Vec<Source>, String>>>(
         });
     }
     Ok(report)
-}
-
-fn add_instruction(request: &mut CompletionRequest, instruction: &str) {
-    if let Some(head) = request.chat_history.first_mut() {
-        if let Message::System { content } = std::sync::Arc::make_mut(head) {
-            content.push('\n');
-            content.push_str(instruction);
-        }
-    }
-}
-
-fn search_definition() -> ToolDefinition {
-    ToolDefinition::new(
-        ToolName::new(SEARCH_TOOL).expect("搜索工具名称非空"),
-        "查找本轮任务需要的公开资料。把前文中的指代写成具体主题；论文、书籍、作品等完整标题保持原样，不要翻译、缩写或增删限定词。检索词只保留必要的公开信息。",
-        json!({
-            "type":"object",
-            "properties":{"query":{"type":"string","minLength":1,"maxLength":SEARCH_QUERY_MAX_CHARS}},
-            "required":["query"],
-            "additionalProperties":false
-        }),
-    )
-}
-
-fn search_query(call: &ToolCall) -> Option<&str> {
-    if call.function.name.as_str() != SEARCH_TOOL || call.function.invalid_arguments.is_some() {
-        return None;
-    }
-    let query = call.function.arguments.get("query")?.as_str()?.trim();
-    (!query.is_empty() && query.chars().count() <= SEARCH_QUERY_MAX_CHARS).then_some(query)
 }
 
 async fn search_and_rerank(
@@ -823,72 +879,77 @@ fn publish_sources(sources: &[Source], on_sources: &mut dyn FnMut(&[Reference]))
     on_sources(&references);
 }
 
-async fn stream_round(
-    model: &Model<Chat>,
-    request: CompletionRequest,
-    report: &mut Report,
-    on_delta: &mut dyn FnMut(&str),
-    on_reasoning: &mut dyn FnMut(&str),
-    stop: &AtomicBool,
-) -> Result<CompletionResponse, ProviderError> {
-    let mut stream = model.stream(request)?;
-    let had_reasoning = report.reasoned > 0;
-    let mut reasoning_in_round = false;
-    let timeout = Duration::from_secs(60);
-    while let Some(item) = tokio::time::timeout(timeout, stream.next())
-        .await
-        .map_err(|_| ProviderError::Stalled(timeout))?
-    {
-        if stop.load(Ordering::Relaxed) {
-            return Err(ProviderError::request("已取消。"));
-        }
-        match item? {
-            Item::Event(StreamEvent::Text { text, .. }) => {
-                report.answer.push_str(&text);
-                on_delta(&text);
-            }
-            Item::Event(StreamEvent::Reasoning { text, .. }) if !text.is_empty() => {
-                if had_reasoning && !reasoning_in_round {
-                    on_reasoning("\n\n");
-                }
-                reasoning_in_round = true;
-                report.reasoned += 1;
-                on_reasoning(&text);
-            }
-            // 工具参数和其他协议内容不进入界面。
-            _ => {}
-        }
-    }
-    let reply = stream.partial();
-    report.truncated = reply.finish_reason().is_some_and(|reason| reason.truncated_output());
-    Ok(reply)
+fn rejects_tools(error: &ProviderError) -> bool {
+    rejects_tools_response(
+        error.provider_response_status().map(|status| status.as_u16()),
+        error.provider_response_body().unwrap_or_default(),
+    )
 }
 
-fn rejects_tools(error: &ProviderError) -> bool {
-    let status = error.provider_response_status().map(|status| status.as_u16());
+/// rig-agent 的流式响应用 `PromptError::Report` 转呈供应商 HTTP 拒绝，按同一口径识别。
+fn rejects_tools_error(error: &PromptError) -> bool {
+    match error {
+        PromptError::Provider(provider) => rejects_tools(provider),
+        PromptError::Report(report) => rejects_tools_response(
+            report.provider_response_status().map(|status| status.as_u16()),
+            report.provider_response_body().unwrap_or_default(),
+        ),
+        _ => false,
+    }
+}
+
+fn rejects_tools_response(status: Option<u16>, body: &str) -> bool {
     if !matches!(status, Some(400 | 422 | 501)) {
         return false;
     }
-    let body = error.provider_response_body().unwrap_or_default().to_ascii_lowercase();
+    let body = body.to_ascii_lowercase();
     body.contains("tool") || body.contains("function")
         || body.contains("工具") || body.contains("函数")
 }
 
 fn model_error(settings: &Settings, error: &ProviderError, attachments: &[ChatAttachment]) -> String {
-    if matches!(error, ProviderError::Stalled(_)) {
+    provider_error_message(
+        settings,
+        matches!(error, ProviderError::Stalled(_)),
+        error.provider_response_status().map(|status| status.as_u16()),
+        matches!(error, ProviderError::Request(_)),
+        &error.to_string(),
+        attachments,
+    )
+}
+
+fn report_error_message(settings: &Settings, report: &ErrorReport, attachments: &[ChatAttachment]) -> String {
+    provider_error_message(
+        settings,
+        matches!(report.kind, ErrorKind::Timeout),
+        report.provider_response_status().map(|status| status.as_u16()),
+        false,
+        &report.to_string(),
+        attachments,
+    )
+}
+
+fn provider_error_message(
+    settings: &Settings,
+    stalled: bool,
+    status: Option<u16>,
+    request_failure: bool,
+    text: &str,
+    attachments: &[ChatAttachment],
+) -> String {
+    if stalled {
         return "模型超过 60 秒未返回数据。".to_owned();
     }
     if attachments.is_empty() {
-        return explain(settings, &error.to_string());
+        return explain(settings, text);
     }
 
     // 不展示供应商原始错误正文，避免它回显文件内容。
-    match error.provider_response_status().map(|status| status.as_u16()) {
+    match status {
         Some(401 | 403) => "密钥被拒绝。请检查模型设置里的 API Key。".to_owned(),
         Some(413) => "请求超过模型端点允许的大小。请减少附件数量或压缩文件。".to_owned(),
         Some(429) => "模型端点返回了限流或额度错误，可以稍后重试。".to_owned(),
-        Some(400 | 415 | 422) | None if matches!(error, ProviderError::Request(_))
-            || error.provider_response_status().is_some() =>
+        Some(400 | 415 | 422) | None if request_failure || status.is_some() =>
             "模型端点拒绝了带附件的请求。请检查附件格式，或换用支持该格式的模型。".to_owned(),
         Some(status) => format!("带附件的请求失败（HTTP {status}）。"),
         None => "带附件的请求失败，请检查模型端点或网络连接。".to_owned(),
@@ -972,7 +1033,7 @@ pub async fn probe_model(settings: &Settings, image: bool) -> Result<String, Str
     };
     let stop = AtomicBool::new(false);
     let reply = walk(settings, Origin::Full, Ask::Chat, prompt, &[], &attachments, &mut |_| {}, &mut |_| {}, &mut |_| {},
-        &mut |_| {}, &stop, |_| std::future::ready(Err("检测不需要搜索。".to_owned()))).await?;
+        &mut |_| {}, &stop, None).await?;
     if !image {
         return Ok("连通性检测通过，模型已返回文本。".to_owned());
     }
@@ -988,6 +1049,9 @@ pub async fn probe_model(settings: &Settings, image: bool) -> Result<String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
 
     #[test]
     fn quick_thinking_switch_controls_only_quick_requests() {
@@ -1011,6 +1075,66 @@ mod tests {
             content: content.to_owned(),
             published_date: None,
         }
+    }
+
+    fn read_http_json(stream: &mut TcpStream) -> serde_json::Value {
+        let mut reader = BufReader::new(stream);
+        let mut size = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    size = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+        }
+        let mut body = vec![0; size.expect("有 Content-Length")];
+        reader.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn write_sse(stream: &mut TcpStream, deltas: &[serde_json::Value], finish: &str) {
+        let mut frames = String::new();
+        for (delta, reason) in deltas.iter().cloned().map(|delta| (delta, serde_json::Value::Null))
+            .chain(std::iter::once((json!({}), json!(finish))))
+        {
+            let frame = json!({
+                "object":"chat.completion.chunk", "id":"local_test", "created":0, "model":"test-model",
+                "choices":[{"index":0,"delta":delta,"finish_reason":reason}]
+            });
+            frames.push_str(&format!("data: {frame}\n\n"));
+        }
+        frames.push_str("data: [DONE]\n\n");
+        write!(stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{frames}",
+            frames.len()
+        ).unwrap();
+    }
+
+    fn write_http_error(stream: &mut TcpStream, status_line: &str, body: &str) {
+        write!(stream,
+            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).unwrap();
+    }
+
+    fn sse_answer(stream: &mut TcpStream, text: &str) {
+        write_sse(stream, &[json!({"role": "assistant", "content": text})], "stop");
+    }
+
+    fn sse_tool_call(stream: &mut TcpStream, query: &str) {
+        write_sse(stream, &[json!({"role": "assistant", "tool_calls": [{
+            "index": 0, "id": "call_test", "type": "function",
+            "function": {"name": SEARCH_TOOL, "arguments": json!({"query": query}).to_string()}
+        }]})], "tool_calls");
+    }
+
+    fn search_fn(f: impl Fn(String) -> Result<Vec<Source>, String> + Send + Sync + 'static) -> SearchFn {
+        Arc::new(move |query| Box::pin(std::future::ready(f(query))))
     }
 
     #[test]
@@ -1194,30 +1318,6 @@ mod tests {
     #[test]
     #[ignore = "需要本机 HTTP 回环"]
     fn rerank_uses_the_model_order_and_falls_back_on_unusable_output() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::{TcpListener, TcpStream};
-        use std::sync::mpsc;
-
-        fn read_request(stream: &mut TcpStream) -> serde_json::Value {
-            let mut reader = BufReader::new(stream);
-            let mut size = None;
-            loop {
-                let mut line = String::new();
-                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        size = Some(value.trim().parse::<usize>().unwrap());
-                    }
-                }
-            }
-            let mut body = vec![0; size.expect("有 Content-Length")];
-            reader.read_exact(&mut body).unwrap();
-            serde_json::from_slice(&body).unwrap()
-        }
-
         fn write_json(stream: &mut TcpStream, content: &str) {
             let body = json!({
                 "id":"chatcmpl-test", "object":"chat.completion", "created":0, "model":"test-model",
@@ -1237,7 +1337,7 @@ mod tests {
             for turn in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-                let request = read_request(&mut stream);
+                let request = read_http_json(&mut stream);
                 requests.send(request).unwrap();
                 let answer = if turn == 0 { "[2,1]" } else { "排序：[第二条, 第一条]" };
                 write_json(&mut stream, answer);
@@ -1289,48 +1389,6 @@ mod tests {
     #[test]
     #[ignore = "需要本机 TCP 回环"]
     fn explain_streams_and_only_searches_when_the_model_requests_a_tool() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::{TcpListener, TcpStream};
-        use std::sync::mpsc;
-
-        fn read_request(stream: &mut TcpStream) -> serde_json::Value {
-            let mut reader = BufReader::new(stream);
-            let mut size = None;
-            loop {
-                let mut line = String::new();
-                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        size = Some(value.trim().parse::<usize>().unwrap());
-                    }
-                }
-            }
-            let mut body = vec![0; size.expect("有 Content-Length")];
-            reader.read_exact(&mut body).unwrap();
-            serde_json::from_slice(&body).unwrap()
-        }
-
-        fn write_chunks(stream: &mut TcpStream, deltas: &[serde_json::Value], finish: &str) {
-            let mut frames = String::new();
-            for (delta, reason) in deltas.iter().cloned().map(|delta| (delta, serde_json::Value::Null))
-                .chain(std::iter::once((json!({}), json!(finish))))
-            {
-                let frame = json!({
-                    "object":"chat.completion.chunk", "id":"local_test", "created":0, "model":"test-model",
-                    "choices":[{"index":0,"delta":delta,"finish_reason":reason}]
-                });
-                frames.push_str(&format!("data: {frame}\n\n"));
-            }
-            frames.push_str("data: [DONE]\n\n");
-            write!(stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{frames}",
-                frames.len()
-            ).unwrap();
-        }
-
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let (requests, received) = mpsc::channel();
@@ -1338,16 +1396,12 @@ mod tests {
             for turn in 0..10 {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-                requests.send(read_request(&mut stream)).unwrap();
+                requests.send(read_http_json(&mut stream)).unwrap();
                 if matches!(turn, 1 | 7) {
-                    let query = if turn == 1 { "公开资料" } else { "Rust 1.80 发布日期" };
-                    write_chunks(&mut stream, &[json!({"role":"assistant", "tool_calls":[{
-                        "index":0, "id":"call_test","type":"function",
-                        "function":{"name":SEARCH_TOOL,"arguments":json!({"query":query}).to_string()}
-                    }]})], "tool_calls");
+                    sse_tool_call(&mut stream, if turn == 1 { "公开资料" } else { "Rust 1.80 发布日期" });
                 } else if matches!(turn, 4 | 5) {
                     let colors = if turn == 4 { "G B R" } else { "RGB" };
-                    write_chunks(&mut stream, &[json!({"role":"assistant","content":colors})], "stop");
+                    sse_answer(&mut stream, colors);
                 } else {
                     let mut deltas = Vec::new();
                     if turn == 3 {
@@ -1358,7 +1412,7 @@ mod tests {
                         json!({"role":"assistant", "content":"第一段"}),
                         json!({"content":"第二段"}),
                     ]);
-                    write_chunks(&mut stream, &deltas, "stop");
+                    write_sse(&mut stream, &deltas, "stop");
                 }
             }
         });
@@ -1372,23 +1426,27 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let stop = AtomicBool::new(false);
         for expected_calls in [0, 1] {
-            let mut queries = Vec::new();
+            let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
             let mut chunks = Vec::new();
             let mut sources = Vec::new();
             let mut stages = Vec::new();
+            let search = search_fn({
+                let queries = queries.clone();
+                move |query| {
+                    queries.lock().unwrap().push(query);
+                    Ok(vec![Source {
+                        title: "资料".to_owned(), url: "https://example.invalid/article".to_owned(),
+                        content: "来自测试资料".to_owned(), published_date: None,
+                    }])
+                }
+            });
             let report = runtime.block_on(walk(
                 &settings, Origin::Quick, Ask::Explain, "需要说明的词", &[], &[], &mut |chunk| chunks.push(chunk.to_owned()),
                 &mut |_| {},
                 &mut |references| sources.extend_from_slice(references),
-                &mut |stage| stages.push(stage), &stop,
-                |query| {
-                    queries.push(query);
-                    std::future::ready(Ok(vec![Source {
-                        title: "资料".to_owned(), url: "https://example.invalid/article".to_owned(),
-                        content: "来自测试资料".to_owned(), published_date: None,
-                    }]))
-                },
+                &mut |stage| stages.push(stage), &stop, Some(search),
             )).unwrap();
+            let queries = queries.lock().unwrap().clone();
             assert_eq!(queries.len(), expected_calls);
             assert_eq!(sources.len(), expected_calls);
             assert_eq!(
@@ -1434,25 +1492,28 @@ mod tests {
             &settings, Origin::Quick, Ask::ChatSearch, "你是谁？", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {},
             &mut |stage| chat_stages.push(stage), &stop,
-            |query| std::future::ready(Err(format!("日常对话不应发送到 Tavily：{query}"))),
+            Some(search_fn(|query| Err(format!("日常对话不应发送到 Tavily：{query}")))),
         )).unwrap();
         assert_eq!(report.answer, "第一段第二段");
         assert_eq!(chat_stages, [Stage::Thinking]);
         let history = [(true, "聊聊 Rust 1.80".to_owned()), (false, "它是 Rust 的一个版本。".to_owned())];
-        let mut queries = Vec::new();
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut sources = Vec::new();
         let mut search_stages = Vec::new();
-        let mut search = |query| {
-            queries.push(query);
-            std::future::ready(Ok(vec![Source {
-                title: "Rust 公告".to_owned(), url: "https://example.invalid/rust".to_owned(),
-                content: "版本发布信息".to_owned(), published_date: None,
-            }]))
-        };
+        let search = search_fn({
+            let queries = queries.clone();
+            move |query| {
+                queries.lock().unwrap().push(query);
+                Ok(vec![Source {
+                    title: "Rust 公告".to_owned(), url: "https://example.invalid/rust".to_owned(),
+                    content: "版本发布信息".to_owned(), published_date: None,
+                }])
+            }
+        });
         let report = runtime.block_on(walk(
             &settings, Origin::Full, Ask::ChatSearch, "什么时候发布的？", &history, &[],
             &mut |_| {}, &mut |_| {}, &mut |references| sources.extend_from_slice(references),
-            &mut |stage| search_stages.push(stage), &stop, &mut search,
+            &mut |stage| search_stages.push(stage), &stop, Some(search.clone()),
         )).unwrap();
         assert_eq!(report.answer, "第一段第二段");
         assert_eq!(sources[0].url, "https://example.invalid/rust");
@@ -1461,9 +1522,9 @@ mod tests {
         runtime.block_on(walk(
             &settings, Origin::Quick, Ask::Search, "Rust 版本公告", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {},
-            &mut |stage| direct_stages.push(stage), &stop, &mut search,
+            &mut |stage| direct_stages.push(stage), &stop, Some(search),
         )).unwrap();
-        assert_eq!(queries, ["Rust 1.80 发布日期", "Rust 版本公告"]);
+        assert_eq!(*queries.lock().unwrap(), ["Rust 1.80 发布日期", "Rust 版本公告"]);
         assert_eq!(direct_stages, [Stage::Searching, Stage::Thinking]);
         worker.join().unwrap();
         let requests: Vec<_> = received.try_iter().collect();
@@ -1483,10 +1544,13 @@ mod tests {
             requests[0]["tools"][0]["function"]["description"]
         );
         let last = &requests[2];
-        assert_eq!(last["tool_choice"], "none");
+        assert_eq!(last["tool_choice"], "auto");
+        assert_eq!(last["tools"][0]["function"]["name"], SEARCH_TOOL);
         let conversation = last["messages"].as_array().unwrap();
-        assert!(!requests[0]["messages"][0]["content"][0]["text"].as_str().unwrap().contains(WEB_EVIDENCE));
-        assert!(conversation[0]["content"][0]["text"].as_str().unwrap().contains(WEB_EVIDENCE));
+        for request in &requests[..3] {
+            let system = request["messages"][0]["content"][0]["text"].as_str().unwrap();
+            assert!(system.contains(WEB_EVIDENCE), "提供工具时 system 一开始就应带证据规范：{system}");
+        }
         assert_eq!(conversation.last().unwrap()["role"], "tool");
         assert_eq!(conversation.last().unwrap()["tool_call_id"], "call_test");
         assert!(conversation.last().unwrap()["content"].as_str().unwrap().contains("example.invalid/article"));
@@ -1503,6 +1567,7 @@ mod tests {
         assert_eq!(requests[6]["tool_choice"], "auto");
         assert_eq!(requests[6]["reasoning_effort"], "off");
         assert_eq!(requests[7]["tool_choice"], "auto");
+        assert_eq!(requests[8]["tool_choice"], "auto");
         let follow_up = requests[7]["messages"].as_array().unwrap();
         let user = follow_up.last().unwrap()["content"].as_str().unwrap();
         assert!(user.contains("聊聊 Rust 1.80") && user.contains("什么时候发布的？"));
@@ -1522,6 +1587,155 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "需要本机 TCP 回环"]
+    fn agent_keeps_calling_tools_across_rounds() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (requests, received) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for turn in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                requests.send(read_http_json(&mut stream)).unwrap();
+                match turn {
+                    0 => sse_tool_call(&mut stream, "第一轮检索"),
+                    1 => sse_tool_call(&mut stream, "第二轮检索"),
+                    _ => sse_answer(&mut stream, "两轮检索后的结论"),
+                }
+            }
+        });
+        let settings = Settings {
+            endpoint,
+            model: "test-model".to_owned(),
+            api_key: "not-a-key".to_owned(),
+            tavily_api_key: "not-a-tavily-key".to_owned(),
+            ..Settings::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let stop = AtomicBool::new(false);
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sources = Vec::new();
+        let mut stages = Vec::new();
+        let search = search_fn({
+            let queries = queries.clone();
+            move |query| {
+                queries.lock().unwrap().push(query);
+                Ok(vec![source(1, "检索资料")])
+            }
+        });
+        let report = runtime.block_on(walk(
+            &settings, Origin::Quick, Ask::Explain, "需要说明的词", &[], &[],
+            &mut |_| {}, &mut |_| {}, &mut |references| sources.extend_from_slice(references),
+            &mut |stage| stages.push(stage), &stop, Some(search),
+        )).unwrap();
+        worker.join().unwrap();
+        let requests: Vec<serde_json::Value> = received.try_iter().collect();
+        assert_eq!(report.answer, "两轮检索后的结论");
+        assert_eq!(*queries.lock().unwrap(), ["第一轮检索", "第二轮检索"]);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(stages, [
+            Stage::Thinking, Stage::Searching, Stage::Thinking, Stage::Searching, Stage::Thinking
+        ]);
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0]["tool_choice"], "auto");
+        assert_eq!(requests[1]["messages"].as_array().unwrap().last().unwrap()["role"], "tool");
+        let tool_messages = requests[2]["messages"].as_array().unwrap().iter()
+            .filter(|message| message["role"] == "tool").count();
+        assert_eq!(tool_messages, 2, "两轮工具结果都应回填给模型：{}", requests[2]["messages"]);
+    }
+
+    #[test]
+    #[ignore = "需要本机 TCP 回环"]
+    fn agent_stops_at_the_model_call_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (requests, received) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..MAX_AGENT_TURNS {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                requests.send(read_http_json(&mut stream)).unwrap();
+                sse_tool_call(&mut stream, "一直检索");
+            }
+        });
+        let settings = Settings {
+            endpoint,
+            model: "test-model".to_owned(),
+            api_key: "not-a-key".to_owned(),
+            tavily_api_key: "not-a-tavily-key".to_owned(),
+            ..Settings::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let stop = AtomicBool::new(false);
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let search = search_fn({
+            let queries = queries.clone();
+            move |query| {
+                queries.lock().unwrap().push(query);
+                Ok(vec![source(1, "检索资料")])
+            }
+        });
+        let error = runtime.block_on(walk(
+            &settings, Origin::Quick, Ask::Explain, "需要说明的词", &[], &[],
+            &mut |_| {}, &mut |_| {}, &mut |_| {},
+            &mut |_| {}, &stop, Some(search),
+        )).unwrap_err();
+        worker.join().unwrap();
+        let requests: Vec<serde_json::Value> = received.try_iter().collect();
+        assert!(error.contains("上限"), "错误要说明达到上限：{error}");
+        assert!(error.contains("6"), "错误要说明上限次数：{error}");
+        assert_eq!(queries.lock().unwrap().len(), MAX_AGENT_TURNS);
+        assert_eq!(requests.len(), MAX_AGENT_TURNS);
+    }
+
+    #[test]
+    #[ignore = "需要本机 TCP 回环"]
+    fn agent_falls_back_when_the_gateway_rejects_tools() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (requests, received) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            requests.send(read_http_json(&mut stream)).unwrap();
+            write_http_error(
+                &mut stream,
+                "HTTP/1.1 400 Bad Request",
+                r#"{"error":{"message":"tools are not supported","type":"invalid_request_error"}}"#,
+            );
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let request = read_http_json(&mut stream);
+            assert!(request.get("tools").is_none(), "降级请求不应再带工具：{request}");
+            requests.send(request).unwrap();
+            sse_answer(&mut stream, "降级后的回答");
+        });
+        let settings = Settings {
+            endpoint,
+            model: "test-model".to_owned(),
+            api_key: "not-a-key".to_owned(),
+            tavily_api_key: "not-a-tavily-key".to_owned(),
+            ..Settings::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let stop = AtomicBool::new(false);
+        let mut stages = Vec::new();
+        let report = runtime.block_on(walk(
+            &settings, Origin::Quick, Ask::Explain, "需要说明的词", &[], &[],
+            &mut |_| {}, &mut |_| {}, &mut |_| {},
+            &mut |stage| stages.push(stage), &stop,
+            Some(search_fn(|query| panic!("网关拒绝工具后不应真的检索：{query}"))),
+        )).unwrap();
+        worker.join().unwrap();
+        let requests: Vec<serde_json::Value> = received.try_iter().collect();
+        assert_eq!(report.answer, "降级后的回答");
+        assert_eq!(report.notice, Some("当前模型接口不支持联网搜索工具，已直接回答。".to_owned()));
+        assert_eq!(stages, [Stage::Thinking]);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["tool_choice"], "auto");
+    }
+
+    #[test]
     fn attachments_follow_their_actual_user_turn_and_text_only_shape_is_unchanged() {
         let history = [
             (true, "第一条".to_owned()),
@@ -1533,30 +1747,35 @@ mod tests {
             ChatAttachment { user_turn: 2, content: UserContent::text("本轮附件") },
         ];
         let settings = Settings::default();
-        let request = request_for_turn(&settings, Ask::Chat, "本轮消息", &history, &files, None).unwrap();
-        let user: Vec<_> = request.chat_history.iter().filter_map(|message| match message.as_ref() {
-            Message::User { content } => Some(content.clone()),
-            _ => None,
-        }).collect();
-        assert_eq!(user, vec![
+        let input = turn_input(&settings, Ask::Chat, "本轮消息", &history, &files, None).unwrap();
+        let user_contents = |messages: &[Message]| -> Vec<Vec<UserContent>> {
+            messages.iter().filter_map(|message| match message {
+                Message::User { content } => Some(content.iter().cloned().collect()),
+                _ => None,
+            }).collect()
+        };
+        assert_eq!(user_contents(&input.history), vec![
             vec![UserContent::text("第一条"), UserContent::text("第一条附件")],
             vec![UserContent::text("第二条")],
-            vec![UserContent::text("本轮消息"), UserContent::text("本轮附件")],
         ]);
-        let plain = request_for_turn(&settings, Ask::Chat, "本轮消息", &history, &[], None).unwrap();
-        assert_eq!(plain.chat_history.len(), 2);
-    }
-
-    #[test]
-    fn automatic_lookup_accepts_only_named_tool_and_a_bounded_query() {
-        let make = |name, query| ToolCall::from_wire("test-id",
-            rig_core::message::ToolFunction::new(ToolName::new(name).unwrap(), query));
-        let valid = make("tavily_search", serde_json::json!({"query":" 公开主题 "}));
-        assert_eq!(search_query(&valid), Some("公开主题"));
-        let invalid = make("other_tool", serde_json::json!({"query":"其他工具"}));
-        assert!(search_query(&invalid).is_none());
-        let too_long = make("tavily_search", serde_json::json!({"query":"a".repeat(401)}));
-        assert!(search_query(&too_long).is_none());
+        assert_eq!(
+            user_contents(std::slice::from_ref(&input.prompt)),
+            vec![vec![UserContent::text("本轮消息"), UserContent::text("本轮附件")]]
+        );
+        assert!(input.preamble.contains(ATTACHMENT_GUIDANCE));
+        let missing = turn_input(&settings, Ask::Chat, "本轮消息", &history[..1], &files, None);
+        assert!(missing.unwrap_err().contains("附件所属的会话消息找不到"));
+        let plain = turn_input(&settings, Ask::Chat, "本轮消息", &history, &[], None).unwrap();
+        assert!(plain.history.is_empty());
+        let prompt = user_contents(std::slice::from_ref(&plain.prompt));
+        assert_eq!(prompt.len(), 1);
+        let text: String = prompt[0].iter().filter_map(|part| match part {
+            UserContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        }).collect();
+        for expected in ["会话历史（JSON）", "本轮消息", "第一条", "第一条答复"] {
+            assert!(text.contains(expected), "无附件时仍把历史合并进一条 user 文本，缺 {expected}：{text}");
+        }
     }
 
     #[test]
