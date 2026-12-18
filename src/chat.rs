@@ -12,8 +12,10 @@ use crate::settings::Settings;
 use crate::tavily::Source;
 use crate::vault::Reference;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{future::{select, Either}, pin_mut, StreamExt};
@@ -23,11 +25,13 @@ use rig_core::message::{Message, ToolCall, ToolChoice, ToolName, ToolResultConte
 use rig_core::providers::openai::wire::Chat;
 use rig_core::providers::openai::{OpenAIConfig, Route};
 use rig_core::streaming::{Item, StreamEvent};
+use rig_core::tool::{Tool, ToolContext};
 use rig_core::ProviderError;
 use serde_json::json;
 
 const SEARCH_TOOL: &str = "tavily_search";
 const SEARCH_QUERY_MAX_CHARS: usize = 400;
+const MAX_SEARCH_CALLS: usize = 8;
 const MAX_TOOL_RESULTS: usize = 8;
 const RERANK_TIMEOUT: Duration = Duration::from_secs(45);
 const RERANK_QUESTION_CHARS: usize = 1000;
@@ -72,6 +76,65 @@ const ATTACHMENT_GUIDANCE: &str = "按用户本轮的要求使用实际收到的
 pub struct ChatAttachment {
     pub user_turn: usize,
     pub content: UserContent,
+}
+
+/// 一次回合内可调用的 Tavily 检索；每个工具实例共享一个调用计数。
+type SearchFn = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<Vec<Source>, String>> + Send>> + Send + Sync>;
+
+#[derive(serde::Deserialize)]
+struct SearchArgs {
+    query: String,
+}
+
+struct TavilySearchTool {
+    search: SearchFn,
+    calls: AtomicUsize,
+}
+
+impl TavilySearchTool {
+    fn new(search: SearchFn) -> Self {
+        Self { search, calls: AtomicUsize::new(0) }
+    }
+}
+
+impl rig_core::tool::Tool for TavilySearchTool {
+    const NAME: &'static str = SEARCH_TOOL;
+    type Args = SearchArgs;
+    type Output = String;
+    type Error = std::convert::Infallible;
+
+    fn description(&self) -> String {
+        "查找本轮任务需要的公开资料。把前文中的指代写成具体主题；论文、书籍、作品等完整标题保持原样，不要翻译、缩写或增删限定词。检索词只保留必要的公开信息。".to_owned()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {"query": {"type": "string", "minLength": 1, "maxLength": SEARCH_QUERY_MAX_CHARS}},
+            "required": ["query"],
+            "additionalProperties": false
+        })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
+        let query = args.query.trim();
+        if query.is_empty() {
+            return Ok(json!({"error": "模型没有给出有效的搜索词，已直接回答。"}).to_string());
+        }
+        if self.calls.fetch_add(1, Ordering::SeqCst) >= MAX_SEARCH_CALLS {
+            return Ok(json!({"error": "本轮搜索次数已用完，后续检索已跳过。"}).to_string());
+        }
+        let text = match (self.search)(query.to_owned()).await {
+            Ok(sources) => serde_json::to_string(&json!({"results": sources}))
+                .unwrap_or_else(|_| json!({"error": "无法整理 Tavily 搜索结果。"}).to_string()),
+            Err(reason) => json!({"error": format!("自动检索未完成：{reason}")}).to_string(),
+        };
+        Ok(text)
+    }
 }
 
 /// 对话的联网开关只决定本轮是否可检索。
@@ -948,6 +1011,48 @@ mod tests {
             content: content.to_owned(),
             published_date: None,
         }
+    }
+
+    #[test]
+    fn search_tool_stops_after_the_per_turn_budget() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let search: SearchFn = {
+            let calls = calls.clone();
+            Arc::new(move |query: String| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(query, "Rust 1.80 发布日期");
+                Box::pin(async { Ok(vec![source(1, "2024-07-25 发布")]) })
+                    as Pin<Box<dyn Future<Output = Result<Vec<Source>, String>> + Send>>
+            })
+        };
+        let tool = TavilySearchTool::new(search);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let mut context = rig_core::tool::ToolContext::new();
+            for _ in 0..MAX_SEARCH_CALLS {
+                let text = tool.call(&mut context, SearchArgs { query: " Rust 1.80 发布日期 ".to_owned() }).await.unwrap();
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["results"][0]["url"], "https://example.com/1");
+            }
+            let text = tool.call(&mut context, SearchArgs { query: "Rust 1.80 发布日期".to_owned() }).await.unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(value["error"].as_str().unwrap().contains("搜索次数"));
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), MAX_SEARCH_CALLS);
+    }
+
+    #[test]
+    fn search_tool_describes_its_bounded_query() {
+        let search: SearchFn = Arc::new(|_query: String| {
+            Box::pin(async { Ok(Vec::<Source>::new()) })
+                as Pin<Box<dyn Future<Output = Result<Vec<Source>, String>> + Send>>
+        });
+        let tool = TavilySearchTool::new(search);
+        let schema = tool.parameters();
+        assert_eq!(schema["properties"]["query"]["maxLength"], SEARCH_QUERY_MAX_CHARS);
+        assert_eq!(schema["required"], json!(["query"]));
+        assert!(tool.description().contains("完整标题"));
+        assert_eq!(<TavilySearchTool as Tool>::NAME, SEARCH_TOOL);
     }
 
     fn source_urls(sources: &[Source]) -> Vec<&str> {
