@@ -140,7 +140,7 @@ impl rig_core::tool::Tool for TavilySearchTool {
     }
 }
 
-/// 对话的联网开关只决定本轮是否可检索。
+/// 一次生成的任务类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {
     Translate,
@@ -148,7 +148,6 @@ pub enum Ask {
     Explain,
     /// 快捷聊天：用户直接输入问题，没有划词内容。
     Chat,
-    ChatSearch,
 }
 
 #[derive(Clone, Copy)]
@@ -173,7 +172,7 @@ impl Ask {
             Ask::Translate => "翻译",
             Ask::Explain => "解释",
             Ask::Search => "搜索",
-            Ask::Chat | Ask::ChatSearch => "对话",
+            Ask::Chat => "对话",
         }
     }
 
@@ -183,13 +182,12 @@ impl Ask {
             Ask::Translate => "正在翻译…",
             Ask::Explain => "正在解释…",
             Ask::Chat => "正在思考…",
-            Ask::ChatSearch => "思考中…",
             Ask::Search => "搜索中…",
         }
     }
 
     pub fn searches(self) -> bool {
-        matches!(self, Self::Search | Self::ChatSearch)
+        matches!(self, Self::Search)
     }
 }
 
@@ -260,7 +258,7 @@ fn messages(ask: Ask, text: &str, settings: &Settings) -> (String, String) {
             "用本轮网页资料回答选区里的问题，或者核实其中的说法。选区只有关键词时，说明查到了什么。\
              首段先给结论，再补充影响结论的依据、分歧或局限。时间关系重要时，区分事件日期和报道日期。\n{WEB_EVIDENCE}"
         ),
-        Ask::Chat | Ask::ChatSearch => "回答用户当前的问题，或完成他交代的任务。用前文理解指代和已经明确的要求。\
+        Ask::Chat => "回答用户当前的问题，或完成他交代的任务。用前文理解指代和已经明确的要求。\
             缺少关键信息时说清缺的是什么。只有本轮取得网页资料，才说明查到了什么。".to_owned(),
     };
     let user = if ask == Ask::Translate { text } else { text.trim() };
@@ -420,7 +418,7 @@ async fn cancellable<T>(
 fn lookup_instruction(ask: Ask) -> Option<&'static str> {
     match ask {
         Ask::Explain => Some("解释依赖有待核实的公开事实时，先查证，再解释。"),
-        Ask::ChatSearch => Some("用户要求查资料，或回答需要核实时效信息、公开事实时，先检索，再回答。"),
+        Ask::Chat => Some("用户要求查资料，或回答需要核实时效信息、公开事实时，先检索，再回答。"),
         _ => None,
     }
 }
@@ -576,7 +574,7 @@ async fn walk(
     search: Option<SearchFn>,
 ) -> Result<Report, String> {
     let configured = settings.search_configured();
-    let staged = configured && matches!(ask, Ask::Search | Ask::ChatSearch | Ask::Explain);
+    let staged = configured && matches!(ask, Ask::Search | Ask::Chat | Ask::Explain);
     let direct_sources = if ask == Ask::Search {
         if staged {
             on_stage(Stage::Searching);
@@ -589,7 +587,7 @@ async fn walk(
         None
     };
     let input = turn_input(settings, ask, text, history, attachments, direct_sources.as_deref())?;
-    let tools_offered = matches!(ask, Ask::ChatSearch | Ask::Explain) && configured && search.is_some();
+    let tools_offered = matches!(ask, Ask::Chat | Ask::Explain) && configured && search.is_some();
     let mut report = Report::default();
     let runner = build_runner(settings, origin, ask, &input, &search, tools_offered);
     if staged {
@@ -1498,7 +1496,7 @@ mod tests {
         assert!(runtime.block_on(probe_model(&settings, true)).unwrap_err().contains("未正确识别"));
         let mut chat_stages = Vec::new();
         let report = runtime.block_on(walk(
-            &settings, Origin::Quick, Ask::ChatSearch, "你是谁？", &[], &[],
+            &settings, Origin::Quick, Ask::Chat, "你是谁？", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {},
             &mut |stage| chat_stages.push(stage), &stop,
             Some(search_fn(|query| Err(format!("日常对话不应发送到 Tavily：{query}")))),
@@ -1520,7 +1518,7 @@ mod tests {
             }
         });
         let report = runtime.block_on(walk(
-            &settings, Origin::Full, Ask::ChatSearch, "什么时候发布的？", &history, &[],
+            &settings, Origin::Full, Ask::Chat, "什么时候发布的？", &history, &[],
             &mut |_| {}, &mut |_| {}, &mut |references| sources.extend_from_slice(references),
             &mut |stage| search_stages.push(stage), &stop, Some(search.clone()),
         )).unwrap();
@@ -1756,6 +1754,50 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "需要本机 TCP 回环"]
+    fn chat_without_a_search_key_still_answers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (requests, received) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                requests.send(read_http_json(&mut stream)).unwrap();
+                sse_answer(&mut stream, "直接回答");
+            }
+        });
+        let settings = Settings {
+            endpoint,
+            model: "test-model".to_owned(),
+            api_key: "not-a-key".to_owned(),
+            tavily_api_key: String::new(),
+            ..Settings::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let stop = AtomicBool::new(false);
+        for search in [
+            None,
+            Some(search_fn(|query| panic!("没有密钥时不应提供工具：{query}")) as SearchFn),
+        ] {
+            let mut stages = Vec::new();
+            let report = runtime.block_on(walk(
+                &settings, Origin::Quick, Ask::Chat, "直接回答我", &[], &[],
+                &mut |_| {}, &mut |_| {}, &mut |_| {},
+                &mut |stage| stages.push(stage), &stop, search,
+            )).unwrap();
+            assert_eq!(report.answer, "直接回答");
+            assert!(stages.is_empty(), "没有搜索密钥时不应发阶段：{stages:?}");
+        }
+        worker.join().unwrap();
+        let requests: Vec<serde_json::Value> = received.try_iter().collect();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(request.get("tools").is_none(), "没有密钥时不应提供工具：{request}");
+        }
+    }
+
+    #[test]
     fn attachments_follow_their_actual_user_turn_and_text_only_shape_is_unchanged() {
         let history = [
             (true, "第一条".to_owned()),
@@ -1829,12 +1871,20 @@ mod tests {
     #[test]
     fn only_translation_uses_the_language_setting() {
         let settings = Settings { source_language: "English".into(), language: "日本語".into(), ..Settings::default() };
-        for ask in [Ask::Explain, Ask::Search, Ask::Chat, Ask::ChatSearch] {
+        for ask in [Ask::Explain, Ask::Search, Ask::Chat] {
             let (system, _) = messages(ask, "x", &settings);
             for language in ["English", "日本語", "简体中文"] {
                 assert!(!system.contains(language), "{ask:?}: {system}");
             }
         }
+    }
+
+    #[test]
+    fn only_the_direct_search_needs_tavily_up_front() {
+        assert!(Ask::Search.searches());
+        assert!(!Ask::Chat.searches());
+        assert!(!Ask::Explain.searches());
+        assert!(!Ask::Translate.searches());
     }
 
     #[test]

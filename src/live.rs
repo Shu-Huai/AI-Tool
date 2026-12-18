@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn stage_events_repaint_and_first_answer_text_means_answering() {
         let (sender, receiver) = channel();
-        let mut live = Live::start(6, Ask::ChatSearch, receiver, Arc::new(AtomicBool::new(false)));
+        let mut live = Live::start(6, Ask::Chat, receiver, Arc::new(AtomicBool::new(false)));
         sender.send(Event::Stage(6, Stage::Searching)).unwrap();
         assert_eq!(live.absorb(), Some(Step::Repaint));
         assert_eq!(live.status(), Some("搜索中…"));

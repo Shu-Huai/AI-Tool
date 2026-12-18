@@ -300,7 +300,7 @@ pub fn handle(app: &App, message: &serde_json::Value) {
             if let Some(text) = message["text"].as_str() {
                 let text = text.trim();
                 if !text.is_empty() {
-                    let ask = if message["search"] == true { crate::chat::Ask::ChatSearch } else { crate::chat::Ask::Chat };
+                    let ask = crate::chat::Ask::Chat;
                     let accepted = app.message_uploads("full", message)
                         .is_some_and(|uploads| send(app, text, ask, uploads));
                     let literal = serde_json::Value::String(text.to_owned());

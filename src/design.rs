@@ -174,13 +174,12 @@ fn composer(label: &str, hint: &str) -> String {
   <textarea id="draft" aria-label="{label}"{placeholder} rows="1"></textarea>
   <div class="compose-actions"><div>
     <button class="icon-btn" type="button" id="pick-attachments" title="添加附件" aria-label="添加附件">{clip}</button>
-    <button class="btn subtle" type="button" id="web-search" disabled aria-pressed="false" title="请在设置中填写 Tavily API Key" aria-label="联网搜索">{globe}<span>搜索</span></button>
   </div><div>
     <button class="btn line-btn" type="button" id="stop-run" hidden>停止</button>
     <button class="btn solid send" type="submit" disabled aria-label="发送" title="发送">{up}</button>
   </div></div>
 </form>"#,
-        clip = icon("clip"), globe = icon("globe"), up = icon("up"), close = icon("close")
+        clip = icon("clip"), up = icon("up"), close = icon("close")
     )
 }
 
@@ -190,7 +189,6 @@ function bindComposer(){
   var draft=document.getElementById('draft');
   var composer=document.getElementById('composer');
   var button=composer.querySelector('.send');
-  var search=document.getElementById('web-search');
   var stop=document.getElementById('stop-run');
   var pick=document.getElementById('pick-attachments');
   var chips=document.getElementById('attachment-chips');
@@ -259,7 +257,7 @@ function bindComposer(){
     var input=draft.value.trim();
     pending={key:draftKey,input:input,text:input||'请查看附件。'};
     renderFiles();
-    post({kind:'send',text:pending.text,search:search.getAttribute('aria-pressed')==='true',
+    post({kind:'send',text:pending.text,
       attachments:files.map(function(file){return {name:file.name,data:file.data};})});
   });
   draft.addEventListener('keydown',function(event){
@@ -295,7 +293,6 @@ function bindComposer(){
     var resumed=drafts.get(key);
     draft.value=resumed?resumed.text:'';
     files=resumed?resumed.files:[];
-    search.setAttribute('aria-pressed','false');
     renderFiles();
   };
   window.forgetDraft=function(key){
@@ -308,15 +305,6 @@ function bindComposer(){
       renderFiles();
     }
   };
-  window.setSearchAvailable=function(available){
-    search.disabled=!available;
-    search.title=available?'联网搜索':'请在设置中填写 Tavily API Key';
-    if(!available){ search.setAttribute('aria-pressed','false'); }
-  };
-  search.addEventListener('click',function(){
-    search.setAttribute('aria-pressed',search.getAttribute('aria-pressed')==='true'?'false':'true');
-  });
-  window.setSearchAvailable(!!window.aiToolSearch);
   update();
 }
 function followUpdate(scroller,content,html,force,resetSources){
@@ -1383,6 +1371,21 @@ mod tests {
             hint: "",
         });
         assert!(!chat.contains("继续这个会话"), "会话输入框不该有占位文案");
+    }
+
+    #[test]
+    fn chat_composers_have_no_network_toggle_but_the_selection_bar_keeps_its_search() {
+        let chat = chat_page(&ChatPage { model: "", history: "", title: "", conversation: "", hint: "" });
+        let panel = panel_page(&PanelPage { kind: PanelKind::Quick, target: "", pinned: false, conversation: "" });
+        for page in [chat, panel] {
+            assert!(!page.contains(r#"id="web-search""#), "{page}");
+            assert!(!page.contains("window.setSearchAvailable"), "对话框脚本不应再有联网开关：{page}");
+            assert!(!page.contains("aiToolSearch"), "{page}");
+            assert!(!page.contains("search.getAttribute"), "{page}");
+        }
+        let bar = toolbar_page(false);
+        assert!(bar.contains(r#"aria-label="联网搜索""#), "划词浮条的搜索入口必须保留");
+        assert!(bar.contains("window.setSearchAvailable"));
     }
 
     #[test]

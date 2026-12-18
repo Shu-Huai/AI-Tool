@@ -1620,7 +1620,7 @@ impl App {
                 }
                 let entry = panel.kind.get().entry();
                 let existing = panel.session_id.borrow().clone();
-                let ask = if message["search"] == true { chat::Ask::ChatSearch } else { chat::Ask::Chat };
+                let ask = chat::Ask::Chat;
                 let accepted = self.message_uploads(view, message)
                     .is_some_and(|uploads| {
                         if entry == vault::Entry::Translate && ask == chat::Ask::Chat && uploads.is_empty()
@@ -2051,13 +2051,11 @@ unsafe fn build_view_at(
     let mode = Theme::system().mode();
     let color_scheme = if mode == theme::Mode::Dark { "dark" } else { "light" };
     let html = html.replacen("<html ", &format!("<html data-theme=\"{color_scheme}\" "), 1);
-    let search = App::with(|app| app.settings().is_some_and(|settings| settings.search_configured())).unwrap_or(false);
     let initial_document = Cell::new(true);
     let mut context = wry::WebContext::new(Some(directory.to_owned()));
     wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_browser_accelerator_keys(view != "settings")
         .with_html(html)
-        .with_initialization_script(format!("window.aiToolSearch={search};"))
         .with_navigation_handler(move |url| allow_webview_navigation(&url, &initial_document))
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_ipc_handler(move |request| {
