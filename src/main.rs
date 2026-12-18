@@ -11,6 +11,7 @@ mod design;
 mod full;
 mod hotkey;
 mod ia2;
+mod intent;
 mod java_bridge;
 mod java_worker;
 mod live;
@@ -108,6 +109,21 @@ struct AttachmentReply {
     token: u64,
     sequence: u64,
     files: Result<Vec<serde_json::Value>, String>,
+}
+
+/// 一句普通输入正在等意图分类：回来后还要按这个快照决定要不要发出。
+struct IntentJob {
+    token: u64,
+    text: String,
+    uploads: Vec<attachments::Upload>,
+    entry: vault::Entry,
+    existing: Option<String>,
+}
+
+struct IntentReply {
+    view: &'static str,
+    token: u64,
+    plan: intent::Plan,
 }
 
 #[derive(Clone, Copy)]
@@ -327,6 +343,11 @@ struct App {
     replacing: Cell<Option<String>>,
     /// 还没有会话时先记下用户在思考开关上的选择，发出第一轮时按它建会话。
     thinking_pending: RefCell<std::collections::BTreeMap<&'static str, bool>>,
+    /// 等分类结果的发送请求；每个视图最多一条。
+    intent_jobs: RefCell<std::collections::BTreeMap<&'static str, IntentJob>>,
+    intent_sender: mpsc::Sender<IntentReply>,
+    intent_replies: Receiver<IntentReply>,
+    intent_sequence: Cell<u64>,
 }
 
 /// 面板当前展示的会话：来自哪个入口、会话 id、挂在哪个视图上。
@@ -549,6 +570,7 @@ fn run(update_result: Option<&str>, login_launch: bool) -> std::io::Result<()> {
         let quick = Panel::create("quick", "快捷聊天", "", 0)?;
 
         let (attachment_sender, attachment_replies) = mpsc::channel();
+        let (intent_sender, intent_replies) = mpsc::channel();
         APP.with(|slot| {
             let _ = slot.set(App {
                 control,
@@ -584,6 +606,10 @@ fn run(update_result: Option<&str>, login_launch: bool) -> std::io::Result<()> {
                 binding: RefCell::new(None),
                 replacing: Cell::new(None),
                 thinking_pending: RefCell::new(std::collections::BTreeMap::new()),
+                intent_jobs: RefCell::new(std::collections::BTreeMap::new()),
+                intent_sender,
+                intent_replies,
+                intent_sequence: Cell::new(0),
                 audience: RefCell::new(audience::Audience::new()),
             });
         });
@@ -898,6 +924,7 @@ impl App {
             return;
         }
         self.receive_attachments();
+        self.receive_intents();
         if self.sync.poll(|| self.settings(), |next| self.apply_synced_settings(next)) {
             self.preferences.webdav_state(&self.sync.view(false));
             self.reconcile_deleted_conversations();
@@ -1107,12 +1134,7 @@ impl App {
     /// 面板已经先显示占位文案再启动请求，所以用户点下按钮就有反馈，
     /// 不用等第一个字出来。
     unsafe fn ask(&self, ask: chat::Ask, entry: vault::Entry, view: &'static str, text: &str, uploads: Vec<attachments::Upload>) -> bool {
-        self.start(ask, entry, view, text, None, None, uploads)
-    }
-
-    /// 从完整窗口接着问：续在点开的那个会话上，不走入口槽位。
-    unsafe fn ask_in(&self, id: &str, entry: vault::Entry, text: &str, ask: chat::Ask, uploads: Vec<attachments::Upload>) -> bool {
-        self.start(ask, entry, "full", text, Some(id.to_owned()), None, uploads)
+        self.start(ask, entry, view, text, None, None, uploads, None)
     }
 
     /// 换目标语言后重译：不新开会话消息，结果顶替上一版译文。
@@ -1120,7 +1142,7 @@ impl App {
         let panel = self.view_panel(view);
         let existing = panel.session_id.borrow().clone();
         let round = panel.translation_round.borrow().clone();
-        self.start(chat::Ask::Translate, vault::Entry::Translate, view, source, existing, round, Vec::new())
+        self.start(chat::Ask::Translate, vault::Entry::Translate, view, source, existing, round, Vec::new(), None)
     }
 
     fn pending_thinking(&self, view: &str) -> Option<bool> {
@@ -1180,15 +1202,20 @@ impl App {
         existing: Option<String>,
         replacing: Option<String>,
         uploads: Vec<attachments::Upload>,
+        target: Option<String>,
     ) -> bool {
         let action = ask.verb();
-        let Some(settings) = self.settings().filter(settings::Settings::is_configured) else {
+        let Some(mut settings) = self.settings().filter(settings::Settings::is_configured) else {
             self.finish_error(view, action, "先在设置里填写模型端点、API Key 和模型。");
             return false;
         };
         if ask.searches() && !settings.search_configured() {
             self.finish_error(view, action, "请先在模型与搜索中填写 Tavily API Key。");
             return false;
+        }
+        // 一句话里指定的目标语言只覆盖这一次请求，不写回设置。
+        if let Some(target) = target.as_deref().map(str::trim).filter(|target| !target.is_empty()) {
+            settings.language = target.to_owned();
         }
         if self.live.borrow().is_some() {
             let replacing_current = replacing.is_some() && self.binding.borrow().as_ref()
@@ -1480,6 +1507,112 @@ impl App {
         }
     }
 
+    /// 意图分类回来后：对准发送前的快照，仍有效就真正开始这一轮。
+    unsafe fn receive_intents(&self) {
+        while let Ok(reply) = self.intent_replies.try_recv() {
+            let job = {
+                let mut jobs = self.intent_jobs.borrow_mut();
+                if jobs.get(reply.view).is_some_and(|job| job.token == reply.token) {
+                    jobs.remove(reply.view)
+                } else {
+                    None
+                }
+            };
+            let Some(job) = job else {
+                continue;
+            };
+            let visible = if reply.view == "full" {
+                IsWindowVisible(self.full.window()) != 0
+            } else {
+                IsWindowVisible(self.view_panel(reply.view).window) != 0
+            };
+            let still_here = if reply.view == "full" {
+                full::current_id(self) == job.existing
+            } else {
+                self.view_panel(reply.view).session_id.borrow().as_deref() == job.existing.as_deref()
+            };
+            if !visible || !still_here {
+                self.finish_send(reply.view, false, &job.text);
+                continue;
+            }
+            let accepted = self.start(
+                reply.plan.ask,
+                job.entry,
+                reply.view,
+                &reply.plan.text,
+                job.existing,
+                reply.plan.replacing,
+                job.uploads,
+                reply.plan.target,
+            );
+            self.finish_send(reply.view, accepted, &job.text);
+        }
+    }
+
+    /// 告诉页面这一轮的发送已经处理完：成功才清掉输入框，失败保留草稿。
+    unsafe fn finish_send(&self, view: &str, accepted: bool, text: &str) {
+        let literal = serde_json::json!(text).to_string();
+        let script = format!("window.finishSend?.({accepted},{literal});");
+        if view == "full" {
+            full::run_view_script(self, &script);
+        } else {
+            self.view_panel(view).run_script(&script);
+        }
+    }
+
+    /// 小窗/完整窗口的一次普通发送：明确句式和划词会话的换语言先走规则，
+    /// 其余交给一次短分类；分类期间输入框保持 pending，回来后由 `receive_intents` 收尾。
+    unsafe fn submit(&self, view: &'static str, text: &str, uploads: Vec<attachments::Upload>) {
+        let existing = if view == "full" {
+            full::current_id(self)
+        } else {
+            self.view_panel(view).session_id.borrow().clone()
+        };
+        let session = existing.as_deref().and_then(|id| self.load_session(id));
+        let entry = if view == "full" {
+            session.as_ref().map_or(vault::Entry::Quick, |session| session.entry)
+        } else {
+            self.view_panel(view).kind.get().entry()
+        };
+        if let Some(settings) = self.settings().filter(settings::Settings::is_configured) {
+            if let Some(plan) = intent::fast_path(text, session.as_ref(), settings.search_configured()) {
+                let accepted = self.start(
+                    plan.ask, entry, view, &plan.text, existing, plan.replacing, uploads, plan.target,
+                );
+                self.finish_send(view, accepted, text);
+                return;
+            }
+            let token = self.intent_sequence.get() + 1;
+            self.intent_sequence.set(token);
+            let prompt = intent::classification_input(text, session.as_ref(), settings.search_configured());
+            let search_configured = settings.search_configured();
+            let message = text.to_owned();
+            let planned_text = message.clone();
+            self.intent_jobs.borrow_mut().insert(view, IntentJob {
+                token,
+                text: message,
+                uploads,
+                entry,
+                existing,
+            });
+            let sender = self.intent_sender.clone();
+            std::thread::spawn(move || {
+                let decision = chat::classify_intent(&settings, &prompt)
+                    .ok()
+                    .and_then(|reply| intent::parse_decision(&reply));
+                let plan = match decision {
+                    Some(decision) => intent::resolve(&decision, &planned_text, session.as_ref(), search_configured),
+                    None => intent::chat_plan(&planned_text),
+                };
+                let _ = sender.send(IntentReply { view, token, plan });
+            });
+            return;
+        }
+        // 没有可用配置：照旧走普通对话，由 start 给出「先配置」的提示。
+        let accepted = self.start(chat::Ask::Chat, entry, view, text, existing, None, uploads, None);
+        self.finish_send(view, accepted, text);
+    }
+
     unsafe fn pump(&self) {
         let Some(step) = self.live.borrow_mut().as_mut().and_then(live::Live::absorb) else {
             return;
@@ -1731,22 +1864,22 @@ impl App {
                 if text.is_empty() {
                     return;
                 }
+                let Some(uploads) = self.message_uploads(view, message) else {
+                    self.finish_send(view, false, text);
+                    return;
+                };
                 let entry = panel.kind.get().entry();
-                let existing = panel.session_id.borrow().clone();
-                let ask = chat::Ask::Chat;
-                let accepted = self.message_uploads(view, message)
-                    .is_some_and(|uploads| {
-                        if entry == vault::Entry::Translate && ask == chat::Ask::Chat && uploads.is_empty()
-                            && !panel.source.borrow().trim().is_empty()
-                        {
-                            if let Some(language) = settings::requested_translation_language(text) {
-                                return self.change_translation_target(view, language);
-                            }
-                        }
-                        self.start(ask, entry, view, text, existing, None, uploads)
-                    });
-                let literal = serde_json::Value::String(text.to_owned());
-                panel.run_script(&format!("window.finishSend({accepted},{literal});"));
+                // 划词结果窗里的整句换语言指令仍直接重译，不用等分类。
+                if entry == vault::Entry::Translate && uploads.is_empty()
+                    && !panel.source.borrow().trim().is_empty()
+                {
+                    if let Some(language) = settings::requested_translation_language(text) {
+                        let accepted = self.change_translation_target(view, language);
+                        self.finish_send(view, accepted, text);
+                        return;
+                    }
+                }
+                self.submit(view, text, uploads);
             }
             Some("pick-attachments") => self.pick_attachments(view, message),
             Some("pin") => panel.toggle_pin(),
@@ -2986,16 +3119,13 @@ impl PanelTranscript {
 
 /// 新附件优先，旧文件按最近轮次重放，限制单次请求的附件总量。
 fn model_attachments(
-    ask: chat::Ask,
+    _ask: chat::Ask,
     history: &[(bool, String)],
     session: Option<&vault::Session>,
     root: Option<&std::path::Path>,
     run_id: &str,
     current: &[attachments::Upload],
 ) -> Result<Vec<chat::ChatAttachment>, String> {
-    if ask == chat::Ask::Translate {
-        return Ok(Vec::new());
-    }
     let user_turn = history.iter().filter(|(is_user, _)| *is_user).count();
     let mut files = Vec::new();
     let mut remaining = attachments::MAX_TOTAL_BYTES;

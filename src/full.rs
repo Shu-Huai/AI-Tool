@@ -306,11 +306,10 @@ pub fn handle(app: &App, message: &serde_json::Value) {
             if let Some(text) = message["text"].as_str() {
                 let text = text.trim();
                 if !text.is_empty() {
-                    let ask = crate::chat::Ask::Chat;
-                    let accepted = app.message_uploads("full", message)
-                        .is_some_and(|uploads| send(app, text, ask, uploads));
-                    let literal = serde_json::Value::String(text.to_owned());
-                    app.full.run_script(&format!("window.finishSend({accepted},{literal});"));
+                    match app.message_uploads("full", message) {
+                        Some(uploads) => unsafe { app.submit("full", text, uploads) },
+                        None => unsafe { app.finish_send("full", false, text) },
+                    }
                 }
             }
         }
@@ -357,21 +356,6 @@ pub fn handle(app: &App, message: &serde_json::Value) {
             "完整窗口发来一条看不懂的消息，已忽略（{other:?}）"
         )),
     }
-}
-
-/// 在当前打开的会话上接着问：续同一个会话，不走入口槽位。
-pub fn send(app: &App, text: &str, ask: crate::chat::Ask, uploads: Vec<crate::attachments::Upload>) -> bool {
-    let Some(id) = app.full.current.borrow().clone() else {
-        return unsafe { app.ask(ask, Entry::Quick, "full", text, uploads) };
-    };
-    let entry = app
-        .full
-        .session
-        .borrow()
-        .as_ref()
-        .map(|session| session.entry)
-        .unwrap_or(Entry::Quick);
-    unsafe { app.ask_in(&id, entry, text, ask, uploads) }
 }
 
 /// 在右侧正文末尾补一句提示（没配置、会话不存在之类），不留白屏。

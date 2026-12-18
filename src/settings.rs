@@ -69,6 +69,71 @@ impl Default for Settings {
     }
 }
 
+/// 目标语言的别名表，写作时按名字长的优先匹配（`language_from_prefix`）。
+const LANGUAGE_ALIASES: &[(&str, &str)] = &[
+    ("德文", "Deutsch"),
+    ("德语", "Deutsch"),
+    ("german", "Deutsch"),
+    ("deutsch", "Deutsch"),
+    ("英文", "English"),
+    ("英语", "English"),
+    ("english", "English"),
+    ("中文", "简体中文"),
+    ("汉语", "简体中文"),
+    ("简中", "简体中文"),
+    ("简体中文", "简体中文"),
+    ("简体", "简体中文"),
+    ("chinese", "简体中文"),
+    ("simplified chinese", "简体中文"),
+    ("繁中", "繁體中文"),
+    ("繁体中文", "繁體中文"),
+    ("繁體中文", "繁體中文"),
+    ("繁体", "繁體中文"),
+    ("traditional chinese", "繁體中文"),
+    ("日文", "日本語"),
+    ("日语", "日本語"),
+    ("日本語", "日本語"),
+    ("japanese", "日本語"),
+    ("韩文", "한국어"),
+    ("韩语", "한국어"),
+    ("한국어", "한국어"),
+    ("korean", "한국어"),
+    ("法文", "français"),
+    ("法语", "français"),
+    ("français", "français"),
+    ("french", "français"),
+    ("西班牙文", "español"),
+    ("西班牙语", "español"),
+    ("español", "español"),
+    ("spanish", "español"),
+    ("俄文", "русский"),
+    ("俄语", "русский"),
+    ("русский", "русский"),
+    ("russian", "русский"),
+];
+
+/// 把用户写的语言名（如「德文」「german」）规整成写进提示词的正式名字。
+pub fn normalize_language(word: &str) -> Option<&'static str> {
+    let word = word.trim();
+    LANGUAGE_ALIASES.iter()
+        .find(|(alias, _)| word.eq_ignore_ascii_case(alias))
+        .map(|(_, name)| *name)
+}
+
+/// 从一段文字的开头识别语言名，返回（正式名字，剩下的文字）。
+pub fn language_from_prefix(text: &str) -> Option<(&'static str, &str)> {
+    let text = text.trim_start();
+    let mut aliases: Vec<(&str, &str)> = LANGUAGE_ALIASES.iter().copied().collect();
+    aliases.sort_by_key(|(alias, _)| std::cmp::Reverse(alias.len()));
+    for (alias, name) in aliases {
+        let Some(head) = text.get(..alias.len()) else { continue };
+        if head.eq_ignore_ascii_case(alias) {
+            return Some((name, &text[alias.len()..]));
+        }
+    }
+    None
+}
+
 /// 仅识别一整句换译指令，含有额外要求的内容仍可交给会话处理。
 pub fn requested_translation_language(text: &str) -> Option<&'static str> {
     let text = text.trim().trim_end_matches(['。', '.', '！', '!']).trim_end();
@@ -82,18 +147,7 @@ pub fn requested_translation_language(text: &str) -> Option<&'static str> {
         "翻成", "译成", "换成", "改成", "translate it to ", "translate this to ",
         "translate into ", "translate to ",
     ].iter().find_map(|prefix| text.strip_prefix(*prefix))?.trim();
-    match language {
-        "德文" | "德语" | "german" | "deutsch" => Some("Deutsch"),
-        "英文" | "英语" | "english" => Some("English"),
-        "中文" | "汉语" | "简中" | "简体中文" | "简体" | "chinese" | "simplified chinese" => Some("简体中文"),
-        "繁中" | "繁体中文" | "繁體中文" | "繁体" | "traditional chinese" => Some("繁體中文"),
-        "日文" | "日语" | "日本語" | "japanese" => Some("日本語"),
-        "韩文" | "韩语" | "한국어" | "korean" => Some("한국어"),
-        "法文" | "法语" | "français" | "french" => Some("français"),
-        "西班牙文" | "西班牙语" | "español" | "spanish" => Some("español"),
-        "俄文" | "俄语" | "русский" | "russian" => Some("русский"),
-        _ => None,
-    }
+    normalize_language(language)
 }
 
 impl Settings {

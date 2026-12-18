@@ -40,6 +40,7 @@ const MAX_SEARCH_CALLS: usize = 8;
 const MAX_AGENT_TURNS: usize = 6;
 const MODEL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const RERANK_TIMEOUT: Duration = Duration::from_secs(45);
+const INTENT_TIMEOUT: Duration = Duration::from_secs(8);
 const RERANK_QUESTION_CHARS: usize = 1000;
 const RERANK_SNIPPET_CHARS: usize = 320;
 const SEARCH_VARIANTS: usize = 2;
@@ -402,6 +403,32 @@ fn chat_model(settings: &Settings) -> Model<Chat> {
         .with_route(Route::Chat)
         .client();
     client.chat(settings.model.trim())
+}
+
+/// 一次短调用判定自然语言意图。调用方只在已配置时调用；输出原样交给 intent 模块解码。
+pub fn classify_intent(settings: &Settings, user: &str) -> Result<String, String> {
+    if !settings.is_configured() {
+        return Err(
+            "还没有配置密钥：settings.json 里的 api_key 是空的。填好后重开窗口。".to_owned(),
+        );
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("建不了异步运行时：{error}"))?;
+    let model = chat_model(settings);
+    let mut request = CompletionRequest::new(user.to_owned()).preamble(crate::intent::INSTRUCTION);
+    if let Some(params) = thinking_body(false) {
+        request = request.additional_params(params);
+    }
+    request = request.max_tokens(400);
+    runtime.block_on(async move {
+        match tokio::time::timeout(INTENT_TIMEOUT, model.call(request)).await {
+            Ok(Ok(response)) => Ok(response.text()),
+            Ok(Err(error)) => Err(format!("意图分类失败：{error}")),
+            Err(_) => Err("意图分类超时。".to_owned()),
+        }
+    })
 }
 
 async fn wait_for_stop(stop: &AtomicBool) {
