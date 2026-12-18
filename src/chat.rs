@@ -28,7 +28,9 @@ use rig_core::message::{Message, ToolChoice, UserContent};
 use rig_core::providers::openai::wire::Chat;
 use rig_core::providers::openai::{OpenAIConfig, Route};
 use rig_core::streaming::{Item, StreamEvent};
-use rig_core::tool::{Tool, ToolContext};
+#[cfg(test)]
+use rig_core::tool::Tool;
+use rig_core::tool::ToolContext;
 use rig_core::ProviderError;
 use serde_json::json;
 
@@ -36,6 +38,7 @@ const SEARCH_TOOL: &str = "tavily_search";
 const SEARCH_QUERY_MAX_CHARS: usize = 400;
 const MAX_SEARCH_CALLS: usize = 8;
 const MAX_AGENT_TURNS: usize = 6;
+const MODEL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const RERANK_TIMEOUT: Duration = Duration::from_secs(45);
 const RERANK_QUESTION_CHARS: usize = 1000;
 const RERANK_SNIPPET_CHARS: usize = 320;
@@ -468,20 +471,44 @@ async fn stream_agent(
     on_stage: &mut dyn FnMut(Stage),
     stop: &AtomicBool,
 ) -> Result<(), PromptError> {
+    stream_agent_with_idle_timeout(
+        runner, report, on_delta, on_reasoning, on_sources, on_stage, stop, MODEL_IDLE_TIMEOUT,
+    ).await
+}
+
+async fn stream_agent_with_idle_timeout(
+    runner: AgentRunner,
+    report: &mut Report,
+    on_delta: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
+    on_sources: &mut dyn FnMut(&[Reference]),
+    on_stage: &mut dyn FnMut(Stage),
+    stop: &AtomicBool,
+    idle_timeout: Duration,
+) -> Result<(), PromptError> {
     let mut stream = runner.stream();
     let mut reasoning_in_round = false;
     let mut needs_separator = false;
-    let timeout = Duration::from_secs(60);
     // 回调契约是整份快照（界面与会话持久化都会用它替换本轮引用）：
     // 累积各轮工具结果并按 URL 去重，保留首次出现的顺序。
     let mut cited_sources: Vec<Source> = Vec::new();
     let mut cited_urls = std::collections::HashSet::new();
+    let mut tool_running = false;
     loop {
-        let item = match tokio::time::timeout(timeout, stream.next()).await {
-            Err(_) => return Err(PromptError::Provider(ProviderError::Stalled(timeout))),
-            Ok(None) => break,
-            Ok(Some(Ok(item))) => item,
-            Ok(Some(Err(error))) => return Err(error),
+        // 工具执行期间不向模型取流：检索等工具自身可能比空闲预算更慢，
+        // 空闲超时只约束“等待模型返回”，不能误杀正在工作的检索。
+        let next = if tool_running {
+            stream.next().await
+        } else {
+            match tokio::time::timeout(idle_timeout, stream.next()).await {
+                Err(_) => return Err(PromptError::Provider(ProviderError::Stalled(idle_timeout))),
+                Ok(item) => item,
+            }
+        };
+        let item = match next {
+            None => break,
+            Some(Ok(item)) => item,
+            Some(Err(error)) => return Err(error),
         };
         if stop.load(Ordering::Relaxed) {
             return Err(PromptError::Cancelled { chat_history: Vec::new(), reason: "已取消。".to_owned() });
@@ -501,14 +528,19 @@ async fn stream_agent(
                 on_reasoning(&text);
             }
             MultiTurnStreamItem::ToolExecutionStarted { tool_call } if tool_call.function.name.as_str() == SEARCH_TOOL => {
+                tool_running = true;
                 on_stage(Stage::Searching);
             }
             MultiTurnStreamItem::ToolResult { tool_result } if tool_result.name.as_str() == SEARCH_TOOL => {
+                tool_running = false;
                 let payload = tool_result.content.iter().find_map(|part| {
                     serde_json::from_str::<serde_json::Value>(&part.to_text("")).ok()
                 });
                 if let Some(error) = payload.as_ref().and_then(|value| value.get("error")).and_then(|value| value.as_str()) {
                     report.notice = Some(error.to_owned());
+                } else {
+                    // 后续检索成功（或不再报错）时，上一轮的失败提示已过时。
+                    report.notice = None;
                 }
                 let sources: Vec<Source> = payload.as_ref()
                     .and_then(|value| value.get("results"))
@@ -1144,6 +1176,24 @@ mod tests {
         Arc::new(move |query| Box::pin(std::future::ready(f(query))))
     }
 
+    fn accept_before(listener: &TcpListener, deadline: std::time::Instant) -> TcpStream {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("等待模型请求超时或失败：{error}"),
+            }
+        }
+    }
+
     #[test]
     fn search_tool_stops_after_the_per_turn_budget() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1664,13 +1714,125 @@ mod tests {
 
     #[test]
     #[ignore = "需要本机 TCP 回环"]
+    fn agent_does_not_apply_model_idle_timeout_while_a_tool_runs() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (requests, received) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut stream = accept_before(&listener, std::time::Instant::now() + Duration::from_secs(4));
+            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            requests.send(read_http_json(&mut stream)).unwrap();
+            sse_tool_call(&mut stream, "慢检索");
+            let mut stream = accept_before(&listener, std::time::Instant::now() + Duration::from_secs(4));
+            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            requests.send(read_http_json(&mut stream)).unwrap();
+            sse_answer(&mut stream, "等检索完成后回答");
+        });
+        let settings = Settings {
+            endpoint,
+            model: "test-model".to_owned(),
+            api_key: "not-a-key".to_owned(),
+            tavily_api_key: "not-a-tavily-key".to_owned(),
+            ..Settings::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let stop = AtomicBool::new(false);
+        let input = turn_input(&settings, Ask::Explain, "需要说明的词", &[], &[], None).unwrap();
+        // 检索比测试用模型空闲预算慢，但会成功返回；空闲计时不应覆盖工具执行。
+        let search: SearchFn = Arc::new(|_query| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                Ok::<_, String>(vec![source(1, "慢资料")])
+            })
+        });
+        let search = Some(search);
+        let runner = build_runner(&settings, Origin::Quick, Ask::Explain, &input, &search, true);
+        let mut report = Report::default();
+        let mut snapshots = Vec::new();
+        let result = runtime.block_on(stream_agent_with_idle_timeout(
+            runner, &mut report, &mut |_| {}, &mut |_| {},
+            &mut |references| snapshots.push(references.to_vec()), &mut |_| {},
+            &stop, Duration::from_millis(200),
+        ));
+        if let Err(error) = result {
+            panic!("工具执行不应触发模型空闲超时：{error:?}");
+        }
+        worker.join().unwrap();
+        let requests: Vec<serde_json::Value> = received.try_iter().collect();
+        assert_eq!(report.answer, "等检索完成后回答");
+        assert_eq!(report.notice, None);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0][0].url, "https://example.com/1");
+        assert_eq!(requests.len(), 2, "检索结束后应回到模型继续回答");
+    }
+
+    #[test]
+    #[ignore = "需要本机 TCP 回环"]
+    fn a_successful_search_round_clears_the_previous_failure_notice() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (requests, received) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for turn in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                requests.send(read_http_json(&mut stream)).unwrap();
+                match turn {
+                    0 => sse_tool_call(&mut stream, "第一轮检索"),
+                    1 => sse_tool_call(&mut stream, "第二轮检索"),
+                    _ => sse_answer(&mut stream, "补检索后的回答"),
+                }
+            }
+        });
+        let settings = Settings {
+            endpoint,
+            model: "test-model".to_owned(),
+            api_key: "not-a-key".to_owned(),
+            tavily_api_key: "not-a-tavily-key".to_owned(),
+            ..Settings::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let stop = AtomicBool::new(false);
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut snapshots = Vec::new();
+        let search = search_fn({
+            let queries = queries.clone();
+            move |query| {
+                let first = query == "第一轮检索";
+                queries.lock().unwrap().push(query);
+                if first {
+                    Err("网络抖动".to_owned())
+                } else {
+                    Ok(vec![source(1, "检索资料")])
+                }
+            }
+        });
+        let report = runtime.block_on(walk(
+            &settings, Origin::Quick, Ask::Explain, "需要说明的词", &[], &[],
+            &mut |_| {}, &mut |_| {}, &mut |references| snapshots.push(references.to_vec()),
+            &mut |_| {}, &stop, Some(search),
+        )).unwrap();
+        worker.join().unwrap();
+        let requests: Vec<serde_json::Value> = received.try_iter().collect();
+        assert_eq!(report.answer, "补检索后的回答");
+        assert_eq!(report.notice, None, "后续检索成功后不应保留失败提示");
+        assert_eq!(*queries.lock().unwrap(), ["第一轮检索", "第二轮检索"]);
+        assert_eq!(requests.len(), 3);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0][0].url, "https://example.com/1");
+    }
+
+    #[test]
+    #[ignore = "需要本机 TCP 回环"]
     fn agent_stops_at_the_model_call_limit() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let (requests, received) = mpsc::channel();
         let worker = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
             for _ in 0..MAX_AGENT_TURNS {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = accept_before(&listener, std::time::Instant::now() + Duration::from_secs(4));
                 stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
                 requests.send(read_http_json(&mut stream)).unwrap();
                 sse_tool_call(&mut stream, "一直检索");
@@ -1751,6 +1913,16 @@ mod tests {
         assert_eq!(stages, [Stage::Thinking]);
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0]["tool_choice"], "auto");
+        let first_system = requests[0]["messages"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(first_system.contains(WEB_EVIDENCE), "首次请求应带联网证据规范：{first_system}");
+        let retry = &requests[1];
+        assert!(retry.get("tool_choice").is_none(), "降级请求不应指定工具选择：{retry}");
+        let retry_system = retry["messages"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(!retry_system.contains(WEB_EVIDENCE), "降级请求不应带联网证据规范：{retry_system}");
+        assert!(
+            !retry_system.contains(lookup_instruction(Ask::Explain).unwrap()),
+            "降级请求不应带检索指令：{retry_system}"
+        );
     }
 
     #[test]
