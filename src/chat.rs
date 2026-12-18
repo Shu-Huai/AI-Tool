@@ -474,6 +474,10 @@ async fn stream_agent(
     let mut reasoning_in_round = false;
     let mut needs_separator = false;
     let timeout = Duration::from_secs(60);
+    // 回调契约是整份快照（界面与会话持久化都会用它替换本轮引用）：
+    // 累积各轮工具结果并按 URL 去重，保留首次出现的顺序。
+    let mut cited_sources: Vec<Source> = Vec::new();
+    let mut cited_urls = std::collections::HashSet::new();
     loop {
         let item = match tokio::time::timeout(timeout, stream.next()).await {
             Err(_) => return Err(PromptError::Provider(ProviderError::Stalled(timeout))),
@@ -512,8 +516,13 @@ async fn stream_agent(
                     .and_then(|value| value.get("results"))
                     .and_then(|value| serde_json::from_value(value.clone()).ok())
                     .unwrap_or_default();
-                if !sources.is_empty() {
-                    publish_sources(&sources, on_sources);
+                for source in sources {
+                    if cited_urls.insert(source.url.clone()) {
+                        cited_sources.push(source);
+                    }
+                }
+                if !cited_sources.is_empty() {
+                    publish_sources(&cited_sources, on_sources);
                 }
                 if needs_separator {
                     report.answer.push_str("\r\n\r\n");
@@ -1614,25 +1623,36 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let stop = AtomicBool::new(false);
         let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut sources = Vec::new();
+        let mut snapshots: Vec<Vec<Reference>> = Vec::new();
         let mut stages = Vec::new();
         let search = search_fn({
             let queries = queries.clone();
             move |query| {
+                let first = query == "第一轮检索";
                 queries.lock().unwrap().push(query);
-                Ok(vec![source(1, "检索资料")])
+                Ok(if first {
+                    vec![source(1, "检索资料")]
+                } else {
+                    // 第二轮故意重复第一轮的 URL 并排在新来源之前，验证按首次出现顺序去重。
+                    vec![source(2, "第二轮的新资料"), source(1, "检索资料")]
+                })
             }
         });
         let report = runtime.block_on(walk(
             &settings, Origin::Quick, Ask::Explain, "需要说明的词", &[], &[],
-            &mut |_| {}, &mut |_| {}, &mut |references| sources.extend_from_slice(references),
+            &mut |_| {}, &mut |_| {}, &mut |references| snapshots.push(references.to_vec()),
             &mut |stage| stages.push(stage), &stop, Some(search),
         )).unwrap();
         worker.join().unwrap();
         let requests: Vec<serde_json::Value> = received.try_iter().collect();
         assert_eq!(report.answer, "两轮检索后的结论");
         assert_eq!(*queries.lock().unwrap(), ["第一轮检索", "第二轮检索"]);
-        assert_eq!(sources.len(), 2);
+        let urls = |references: &[Reference]| {
+            references.iter().map(|reference| reference.url.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(snapshots.len(), 2, "每次工具结果都应发布一份整份快照");
+        assert_eq!(urls(&snapshots[0]), ["https://example.com/1"]);
+        assert_eq!(urls(&snapshots[1]), ["https://example.com/1", "https://example.com/2"]);
         assert_eq!(stages, [
             Stage::Thinking, Stage::Searching, Stage::Thinking, Stage::Searching, Stage::Thinking
         ]);
