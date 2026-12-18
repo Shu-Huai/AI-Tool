@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 会话文件的结构版本。字段只增不改，读旧文件时用 `#[serde(default)]` 兜底。
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 
 /// 单段最多容纳的消息条数（约 8 轮问答）。超过就封段开新文件。
 const CHUNK_MESSAGES: usize = 16;
@@ -59,6 +59,39 @@ impl Entry {
             Entry::Quick => "quick",
         }
     }
+}
+
+/// 一轮对话的任务类型。与入口分开保存：窗口只决定恢复槽，任务类型跟着每一轮。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TurnMode {
+    #[default]
+    Chat,
+    Translate,
+    Search,
+    Explain,
+}
+
+impl TurnMode {
+    /// 这一轮是不是划词带来的专门任务（翻译、检索摘要、解释）。
+    pub fn is_special(self) -> bool {
+        !matches!(self, TurnMode::Chat)
+    }
+}
+
+/// 一轮对话的元数据。`run_id` 与消息上的 `run_id` 对齐。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub mode: TurnMode,
+    #[serde(default)]
+    pub thinking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_run_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +229,11 @@ pub struct Session {
     pub references: Vec<Reference>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    /// 当前会话的思考开关。`None` 表示旧会话没记录过，按窗口默认。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<Turn>,
     /// 已落盘的条数。不写进文件，读回时等于消息总数。
     #[serde(skip)]
     pub written: usize,
@@ -214,6 +252,8 @@ impl PartialEq for Session {
             && self.messages == other.messages
             && self.references == other.references
             && self.attachments == other.attachments
+            && self.thinking == other.thinking
+            && self.turns == other.turns
     }
 }
 
@@ -252,6 +292,10 @@ struct Meta {
     references: Vec<Reference>,
     #[serde(default)]
     attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    turns: Vec<Turn>,
 }
 
 impl Meta {
@@ -274,6 +318,8 @@ impl Meta {
             chunks,
             references: session.references.clone(),
             attachments: session.attachments.clone(),
+            thinking: session.thinking,
+            turns: session.turns.clone(),
         }
     }
 
@@ -291,6 +337,8 @@ impl Meta {
             messages: Vec::new(),
             references: self.references.clone(),
             attachments: self.attachments.clone(),
+            thinking: self.thinking,
+            turns: self.turns.clone(),
             written: 0,
         }
     }
@@ -331,6 +379,45 @@ impl Session {
             messages: self.messages.len(),
             phase: self.run.phase,
         }
+    }
+
+    pub fn turn(&self, run_id: &str) -> Option<&Turn> {
+        self.turns.iter().find(|turn| turn.run_id == run_id)
+    }
+
+    /// 这一轮该用哪种卡片。读不到元数据的旧会话按旧数据推断：
+    /// 译文回复是翻译；首轮问答沿用入口；其余都算聊天。
+    pub fn mode_for(&self, run_id: &str) -> TurnMode {
+        if let Some(turn) = self.turn(run_id) {
+            return turn.mode;
+        }
+        if self.messages.iter().any(|message| {
+            message.role == Role::Assistant
+                && message.run_id.as_deref() == Some(run_id)
+                && matches!(message.reply_kind, Some(ReplyKind::Translation(_)))
+        }) {
+            return TurnMode::Translate;
+        }
+        let entry_mode = match self.entry {
+            Entry::Translate => Some(TurnMode::Translate),
+            Entry::Search => Some(TurnMode::Search),
+            Entry::Explain => Some(TurnMode::Explain),
+            Entry::Quick => None,
+        };
+        if let (Some(mode), Some(first)) = (
+            entry_mode,
+            self.messages.iter().find(|message| message.role == Role::User),
+        ) {
+            if first.run_id.as_deref() == Some(run_id) {
+                return mode;
+            }
+        }
+        TurnMode::Chat
+    }
+
+    /// 历史回合的推理是否展示。没记录这一轮的旧数据沿用窗口的老规矩。
+    pub fn reasoning_visible(&self, run_id: &str, legacy_default: bool) -> bool {
+        self.turn(run_id).map_or(legacy_default, |turn| turn.thinking)
     }
 }
 
@@ -568,6 +655,17 @@ impl Vault {
 
     /// 新建一个空会话并立刻落盘，返回可直接编辑的结构。
     pub fn create(&mut self, entry: Entry, title: &str, at: u64) -> Result<Session> {
+        self.create_with_thinking(entry, title, at, None)
+    }
+
+    /// 新建会话并可带上默认思考开关；旧调用方走 `create`，保持语义不变。
+    pub fn create_with_thinking(
+        &mut self,
+        entry: Entry,
+        title: &str,
+        at: u64,
+        thinking: Option<bool>,
+    ) -> Result<Session> {
         let _write = lock_writes();
         let id = self.free_id(at)?;
         let session = Session {
@@ -582,6 +680,8 @@ impl Vault {
             messages: Vec::new(),
             references: Vec::new(),
             attachments: Vec::new(),
+            thinking,
+            turns: Vec::new(),
             written: 0,
         };
         fs::create_dir_all(self.chunks_dir(&session.id)?)?;
@@ -1060,6 +1160,27 @@ impl Vault {
                 .then(left.id.cmp(&right.id))
         });
         Ok(listing)
+    }
+
+    /// 记下一轮对话的元数据。同一 `run_id` 重记时覆盖旧的。
+    pub fn record_turn(&mut self, id: &str, turn: &Turn, at: u64) -> Result<()> {
+        let _write = lock_writes();
+        let mut session = self
+            .load(id)?
+            .ok_or_else(|| Error::Io(io::Error::new(io::ErrorKind::NotFound, id.to_owned())))?;
+        session.turns.retain(|existing| existing.run_id != turn.run_id);
+        session.turns.push(turn.clone());
+        self.save_meta_locked(&mut session, at)
+    }
+
+    /// 记住这个会话的思考开关。之后无论从哪个窗口打开、是否同步到另一台机器，都以它为准。
+    pub fn set_thinking(&mut self, id: &str, thinking: bool, at: u64) -> Result<()> {
+        let _write = lock_writes();
+        let mut session = self
+            .load(id)?
+            .ok_or_else(|| Error::Io(io::Error::new(io::ErrorKind::NotFound, id.to_owned())))?;
+        session.thinking = Some(thinking);
+        self.save_meta_locked(&mut session, at)
     }
 
     /// 追加一条消息，返回落盘后的会话。
@@ -2268,6 +2389,8 @@ mod tests {
             revision: 4,
             created_at: 100,
             updated_at: 200,
+            thinking: None,
+            turns: Vec::new(),
             run: Run::default(),
             messages: vec![Message {
                 role: Role::User,
@@ -2382,6 +2505,8 @@ mod tests {
             revision: 3,
             created_at: 1_000,
             updated_at: 2_000,
+            thinking: None,
+            turns: Vec::new(),
             run: Run::default(),
             messages: vec![Message {
                 role: Role::User,
@@ -2492,5 +2617,84 @@ mod tests {
         let reloaded = scratch.reopen().load(&session.id).unwrap().unwrap();
         assert_eq!(reloaded.title, "新标题");
         assert_eq!(reloaded.messages.len(), 1);
+    }
+
+    #[test]
+    fn turn_metadata_and_the_session_thinking_switch_survive_reload() {
+        let mut scratch = Scratch::new();
+        let session = scratch
+            .vault
+            .create_with_thinking(Entry::Quick, "会话", 1_000, Some(true))
+            .unwrap();
+        assert_eq!(session.schema, SCHEMA);
+        assert_eq!(session.thinking, Some(true));
+        assert!(session.turns.is_empty());
+
+        let first = Turn {
+            run_id: "1".into(),
+            mode: TurnMode::Chat,
+            thinking: true,
+            anchor: None,
+            replaces_run_id: None,
+        };
+        let second = Turn {
+            run_id: "2".into(),
+            mode: TurnMode::Search,
+            thinking: false,
+            anchor: Some("找资料".into()),
+            replaces_run_id: None,
+        };
+        scratch.vault.record_turn(&session.id, &first, 1_010).unwrap();
+        scratch.vault.record_turn(&session.id, &second, 1_020).unwrap();
+        scratch.vault.set_thinking(&session.id, false, 1_030).unwrap();
+
+        let reopened = scratch.reopen().load(&session.id).unwrap().unwrap();
+        assert_eq!(reopened.thinking, Some(false), "开关跟着会话走");
+        assert_eq!(reopened.turn("1"), Some(&first));
+        assert_eq!(reopened.turn("2"), Some(&second));
+        assert_eq!(reopened.mode_for("2"), TurnMode::Search);
+        assert!(!reopened.reasoning_visible("2", true));
+        assert_eq!(reopened.mode_for("99"), TurnMode::Chat, "认不出的回合按聊天");
+
+        // 同一回合重记只保留一份，避免同步/重放后出现重复元数据。
+        scratch.vault.record_turn(&session.id, &first, 1_040).unwrap();
+        let reopened = scratch.reopen().load(&session.id).unwrap().unwrap();
+        assert_eq!(reopened.turns.len(), 2);
+    }
+
+    #[test]
+    fn legacy_sessions_without_turn_metadata_still_infer_their_cards() {
+        let mut scratch = Scratch::new();
+        let created = scratch.vault.create(Entry::Search, "旧检索", 1_000).unwrap();
+        scratch.vault.begin_run(&created.id, "1", 1_100).unwrap();
+        scratch.vault.append(&created.id, Role::User, "查一下", 1_100).unwrap();
+        scratch.vault.append(&created.id, Role::Assistant, "查到了", 1_200).unwrap();
+        scratch.vault.finish_run(&created.id, RunPhase::Completed, None, 1_200).unwrap();
+        scratch.vault.begin_run(&created.id, "2", 1_300).unwrap();
+        scratch.vault.append(&created.id, Role::User, "再问", 1_300).unwrap();
+        scratch.vault.finish_run(&created.id, RunPhase::Failed, Some("x"), 1_400).unwrap();
+
+        let loaded = scratch.vault.load(&created.id).unwrap().unwrap();
+        assert_eq!(loaded.thinking, None, "旧会话不凭空写开关");
+        assert!(loaded.turns.is_empty());
+        assert_eq!(loaded.mode_for("1"), TurnMode::Search, "首轮沿用入口");
+        assert_eq!(loaded.mode_for("2"), TurnMode::Chat);
+        assert!(loaded.reasoning_visible("1", true), "没有记录时听窗口默认");
+        assert!(!loaded.reasoning_visible("1", false));
+
+        // 译文回复即使没有回合记录，旧数据也认得是翻译卡片。
+        let quick = scratch.vault.create(Entry::Quick, "旧翻译", 2_000).unwrap();
+        scratch.vault.begin_run(&quick.id, "7", 2_100).unwrap();
+        scratch.vault.append(&quick.id, Role::User, "As you know", 2_100).unwrap();
+        scratch.vault.append(&quick.id, Role::Assistant, "如你所知", 2_200).unwrap();
+        scratch.vault.finish_run(&quick.id, RunPhase::Completed, None, 2_200).unwrap();
+        let mut loaded = scratch.vault.load(&quick.id).unwrap().unwrap();
+        loaded.messages[1].reply_kind = Some(ReplyKind::Translation(TranslationDirection {
+            source: "auto".into(),
+            target: "中文".into(),
+        }));
+        scratch.vault.rewrite(&mut loaded, 2_300).unwrap();
+        let again = scratch.reopen().load(&quick.id).unwrap().unwrap();
+        assert_eq!(again.mode_for("7"), TurnMode::Translate);
     }
 }

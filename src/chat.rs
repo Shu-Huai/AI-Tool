@@ -153,20 +153,13 @@ pub enum Ask {
     Chat,
 }
 
-#[derive(Clone, Copy)]
-pub enum Origin {
-    Full,
-    Quick,
-}
-
-impl Origin {
-    fn extra_body(self, settings: &Settings) -> Option<serde_json::Value> {
-        (matches!(self, Self::Quick) && settings.quick_disable_thinking).then(|| json!({
-            "enable_thinking": false,
-            "thinking": {"type": "disabled"},
-            "reasoning_effort": "off"
-        }))
-    }
+/// 关闭思考时显式关掉供应商常见的三个开关；开启时不发送这些字段，沿用模型/网关默认。
+pub fn thinking_body(enabled: bool) -> Option<serde_json::Value> {
+    (!enabled).then(|| json!({
+        "enable_thinking": false,
+        "thinking": {"type": "disabled"},
+        "reasoning_effort": "off"
+    }))
 }
 
 impl Ask {
@@ -191,6 +184,17 @@ impl Ask {
 
     pub fn searches(self) -> bool {
         matches!(self, Self::Search)
+    }
+}
+
+impl From<Ask> for crate::vault::TurnMode {
+    fn from(ask: Ask) -> Self {
+        match ask {
+            Ask::Translate => Self::Translate,
+            Ask::Search => Self::Search,
+            Ask::Explain => Self::Explain,
+            Ask::Chat => Self::Chat,
+        }
     }
 }
 
@@ -347,14 +351,14 @@ fn once(
     stop: &AtomicBool,
 ) -> Result<Report, String> {
     execute(
-        settings, Origin::Quick, ask, text, history, &[], on_delta, &mut |_| {}, &mut |_| {},
+        settings, false, ask, text, history, &[], on_delta, &mut |_| {}, &mut |_| {},
         &mut |_| {}, stop,
     )
 }
 
 fn execute(
     settings: &Settings,
-    origin: Origin,
+    thinking: bool,
     ask: Ask,
     text: &str,
     history: &[(bool, String)],
@@ -386,7 +390,7 @@ fn execute(
         }) as Pin<Box<dyn Future<Output = Result<Vec<Source>, String>> + Send>>
     });
     runtime.block_on(cancellable(walk(
-        settings, origin, ask, text, history, attachments, on_delta, on_reasoning, on_sources,
+        settings, thinking, ask, text, history, attachments, on_delta, on_reasoning, on_sources,
         on_stage, stop, Some(search),
     ), stop))
 }
@@ -428,7 +432,7 @@ fn lookup_instruction(ask: Ask) -> Option<&'static str> {
 
 fn build_runner(
     settings: &Settings,
-    origin: Origin,
+    thinking: bool,
     ask: Ask,
     input: &TurnInput,
     search: &Option<SearchFn>,
@@ -444,7 +448,7 @@ fn build_runner(
         preamble.push_str(WEB_EVIDENCE);
     }
     let mut builder = AgentBuilder::new(chat_model(settings)).preamble(preamble);
-    if let Some(params) = origin.extra_body(settings) {
+    if let Some(params) = thinking_body(thinking) {
         builder = builder.additional_params(params);
     }
     if settings.max_tokens > 0 {
@@ -593,7 +597,7 @@ fn prompt_error_message(settings: &Settings, error: &PromptError, attachments: &
 
 async fn walk(
     settings: &Settings,
-    origin: Origin,
+    thinking: bool,
     ask: Ask,
     text: &str,
     history: &[(bool, String)],
@@ -621,7 +625,7 @@ async fn walk(
     let input = turn_input(settings, ask, text, history, attachments, direct_sources.as_deref())?;
     let tools_offered = matches!(ask, Ask::Chat | Ask::Explain) && configured && search.is_some();
     let mut report = Report::default();
-    let runner = build_runner(settings, origin, ask, &input, &search, tools_offered);
+    let runner = build_runner(settings, thinking, ask, &input, &search, tools_offered);
     if staged {
         on_stage(Stage::Thinking);
     }
@@ -630,7 +634,7 @@ async fn walk(
             && rejects_tools_error(&error)
         {
             report.notice = Some("当前模型接口不支持联网搜索工具，已直接回答。".to_owned());
-            let plain = build_runner(settings, origin, ask, &input, &search, false);
+            let plain = build_runner(settings, thinking, ask, &input, &search, false);
             stream_agent(plain, &mut report, on_delta, on_reasoning, on_sources, on_stage, stop)
                 .await
                 .map_err(|error| prompt_error_message(settings, &error, attachments))?;
@@ -640,7 +644,7 @@ async fn walk(
     }
     if report.answer.trim().is_empty() {
         return Err(if report.reasoned > 0 {
-            "只收到了推理内容，没有正文。可在 settings.json 中提高 max_tokens，或为快捷功能启用「禁用思考」。".to_owned()
+            "只收到了推理内容，没有正文。可在 settings.json 中提高 max_tokens，或关掉本会话的思考开关后重试。".to_owned()
         } else {
             "网关没有返回任何内容。".to_owned()
         });
@@ -655,10 +659,10 @@ async fn search_and_rerank(
     query: String,
     stop: &AtomicBool,
 ) -> Result<Vec<Source>, String> {
-    // 查询改写和重排是辅助调用，跟随「快捷功能禁用思考」开关，避免搜索等待过久。
+    // 查询改写和重排是辅助调用，始终关闭思考，避免搜索等待过久。
     let (base, variants) = futures::future::join(
         crate::tavily::search(&settings.tavily_api_key, &query),
-        query_variants(model, settings, Origin::Quick, question, &query, stop),
+        query_variants(model, settings, question, &query, stop),
     ).await;
     let mut results = Vec::with_capacity(variants.len() + 1);
     results.push(base);
@@ -675,14 +679,13 @@ async fn search_and_rerank(
         return Ok(sources);
     }
     let mut sources =
-        rerank_sources(model, settings, Origin::Quick, question, &query, sources, stop).await;
+        rerank_sources(model, settings, question, &query, sources, stop).await;
     sources.truncate(SEARCH_RESULT_LIMIT);
     Ok(sources)
 }
 
 fn query_variants_request(
     settings: &Settings,
-    origin: Origin,
     question: &str,
     query: &str,
 ) -> CompletionRequest {
@@ -691,7 +694,7 @@ fn query_variants_request(
         "search_query": query.chars().take(SEARCH_QUERY_MAX_CHARS).collect::<String>(),
     }).to_string();
     let mut request = CompletionRequest::new(user).preamble(QUERY_INSTRUCTION);
-    if let Some(params) = origin.extra_body(settings) {
+    if let Some(params) = thinking_body(false) {
         request = request.additional_params(params);
     }
     if settings.max_tokens > 0 {
@@ -703,7 +706,6 @@ fn query_variants_request(
 async fn query_variants(
     model: &Model<Chat>,
     settings: &Settings,
-    origin: Origin,
     question: &str,
     query: &str,
     stop: &AtomicBool,
@@ -711,7 +713,7 @@ async fn query_variants(
     if stop.load(Ordering::Relaxed) {
         return Vec::new();
     }
-    let request = query_variants_request(settings, origin, question, query);
+    let request = query_variants_request(settings, question, query);
     let call = tokio::time::timeout(QUERY_EXPANSION_TIMEOUT, model.call(request));
     pin_mut!(call);
     let stopped = wait_for_stop(stop);
@@ -816,7 +818,6 @@ fn combine_search_results(results: Vec<Result<Vec<Source>, String>>) -> Result<V
 
 fn rerank_request(
     settings: &Settings,
-    origin: Origin,
     question: &str,
     query: &str,
     sources: &[Source],
@@ -836,7 +837,7 @@ fn rerank_request(
         "results": candidates,
     }).to_string();
     let mut request = CompletionRequest::new(user).preamble(RERANK_INSTRUCTION);
-    if let Some(params) = origin.extra_body(settings) {
+    if let Some(params) = thinking_body(false) {
         request = request.additional_params(params);
     }
     if settings.max_tokens > 0 {
@@ -889,7 +890,6 @@ fn apply_rerank(sources: Vec<Source>, reply: &str) -> Vec<Source> {
 async fn rerank_sources(
     model: &Model<Chat>,
     settings: &Settings,
-    origin: Origin,
     question: &str,
     query: &str,
     sources: Vec<Source>,
@@ -898,7 +898,7 @@ async fn rerank_sources(
     if sources.len() < 2 || stop.load(Ordering::Relaxed) {
         return sources;
     }
-    let request = rerank_request(settings, origin, question, query, &sources);
+    let request = rerank_request(settings, question, query, &sources);
     let call = tokio::time::timeout(RERANK_TIMEOUT, model.call(request));
     pin_mut!(call);
     let stopped = wait_for_stop(stop);
@@ -1003,7 +1003,7 @@ fn explain(_settings: &Settings, error: &str) -> String {
     }
     if lowered.contains("400") && lowered.contains("reasoning") {
         return format!(
-            "网关拒绝了推理参数（{error}）。若在快捷功能中遇到此错误，可在设置中关闭「快捷功能禁用思考」。"
+            "网关拒绝了推理参数（{error}）。可关掉本会话的思考开关后重试。"
         );
     }
     format!("网关报错：{error}")
@@ -1012,7 +1012,7 @@ fn explain(_settings: &Settings, error: &str) -> String {
 /// 跑一次生成并把增量推给界面；`id` 用来让界面丢弃过期结果。
 pub fn run(
     settings: &Settings,
-    origin: Origin,
+    thinking: bool,
     ask: Ask,
     text: &str,
     history: &[(bool, String)],
@@ -1038,7 +1038,7 @@ pub fn run(
         let _ = sender.send(Event::Stage(id, stage));
     };
     match execute(
-        settings, origin, ask, text, history, attachments, &mut send, &mut reasoning, &mut sources,
+        settings, thinking, ask, text, history, attachments, &mut send, &mut reasoning, &mut sources,
         &mut stage, stop,
     ) {
         Ok(report) => {
@@ -1071,7 +1071,7 @@ pub async fn probe_model(settings: &Settings, image: bool) -> Result<String, Str
         ("只回复「可用」两个字。", Vec::new())
     };
     let stop = AtomicBool::new(false);
-    let reply = walk(settings, Origin::Full, Ask::Chat, prompt, &[], &attachments, &mut |_| {}, &mut |_| {}, &mut |_| {},
+    let reply = walk(settings, true, Ask::Chat, prompt, &[], &attachments, &mut |_| {}, &mut |_| {}, &mut |_| {},
         &mut |_| {}, &stop, None).await?;
     if !image {
         return Ok("连通性检测通过，模型已返回文本。".to_owned());
@@ -1093,18 +1093,11 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
-    fn quick_thinking_switch_controls_only_quick_requests() {
-        let mut settings = Settings {
-            reasoning: "high".into(),
-            provider_params: serde_json::Map::from_iter([("temperature".into(), json!(0.9))]),
-            ..Default::default()
-        };
-        assert_eq!(Origin::Quick.extra_body(&settings), Some(json!({
+    fn thinking_off_sends_all_three_disable_fields_and_on_sends_none() {
+        assert_eq!(thinking_body(false), Some(json!({
             "enable_thinking": false, "thinking": {"type": "disabled"}, "reasoning_effort": "off"
         })));
-        assert_eq!(Origin::Full.extra_body(&settings), None);
-        settings.quick_disable_thinking = false;
-        assert_eq!(Origin::Quick.extra_body(&settings), None);
+        assert_eq!(thinking_body(true), None);
     }
 
     fn source(number: u8, content: &str) -> Source {
@@ -1411,14 +1404,14 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let sources = vec![source(1, &"甲".repeat(400)), source(2, "乙")];
         let first = runtime.block_on(rerank_sources(
-            &model, &settings, Origin::Full, "需要回答的问题", "检索词", sources.clone(), &stop,
+            &model, &settings, "需要回答的问题", "检索词", sources.clone(), &stop,
         ));
         assert_eq!(
             source_urls(&first),
             ["https://example.com/2", "https://example.com/1"]
         );
         let second = runtime.block_on(rerank_sources(
-            &model, &settings, Origin::Full, "需要回答的问题", "检索词", sources, &stop,
+            &model, &settings, "需要回答的问题", "检索词", sources, &stop,
         ));
         assert_eq!(
             source_urls(&second),
@@ -1498,7 +1491,7 @@ mod tests {
                 }
             });
             let report = runtime.block_on(walk(
-                &settings, Origin::Quick, Ask::Explain, "需要说明的词", &[], &[], &mut |chunk| chunks.push(chunk.to_owned()),
+                &settings, false, Ask::Explain, "需要说明的词", &[], &[], &mut |chunk| chunks.push(chunk.to_owned()),
                 &mut |_| {},
                 &mut |references| sources.extend_from_slice(references),
                 &mut |stage| stages.push(stage), &stop, Some(search),
@@ -1533,7 +1526,7 @@ mod tests {
         }).collect();
         let (events, delivered) = mpsc::channel();
         let (answer, _) = run(
-            &settings, Origin::Full, Ask::Chat, "第二次发送", &history, &files,
+            &settings, true, Ask::Chat, "第二次发送", &history, &files,
             42, &events, &stop,
         ).unwrap();
         assert_eq!(answer, "第一段第二段");
@@ -1546,7 +1539,7 @@ mod tests {
         assert!(runtime.block_on(probe_model(&settings, true)).unwrap_err().contains("未正确识别"));
         let mut chat_stages = Vec::new();
         let report = runtime.block_on(walk(
-            &settings, Origin::Quick, Ask::Chat, "你是谁？", &[], &[],
+            &settings, false, Ask::Chat, "你是谁？", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {},
             &mut |stage| chat_stages.push(stage), &stop,
             Some(search_fn(|query| Err(format!("日常对话不应发送到 Tavily：{query}")))),
@@ -1568,7 +1561,7 @@ mod tests {
             }
         });
         let report = runtime.block_on(walk(
-            &settings, Origin::Full, Ask::Chat, "什么时候发布的？", &history, &[],
+            &settings, true, Ask::Chat, "什么时候发布的？", &history, &[],
             &mut |_| {}, &mut |_| {}, &mut |references| sources.extend_from_slice(references),
             &mut |stage| search_stages.push(stage), &stop, Some(search.clone()),
         )).unwrap();
@@ -1577,7 +1570,7 @@ mod tests {
         assert_eq!(search_stages, [Stage::Thinking, Stage::Searching, Stage::Thinking]);
         let mut direct_stages = Vec::new();
         runtime.block_on(walk(
-            &settings, Origin::Quick, Ask::Search, "Rust 版本公告", &[], &[],
+            &settings, false, Ask::Search, "Rust 版本公告", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {},
             &mut |stage| direct_stages.push(stage), &stop, Some(search),
         )).unwrap();
@@ -1687,7 +1680,7 @@ mod tests {
             }
         });
         let report = runtime.block_on(walk(
-            &settings, Origin::Quick, Ask::Explain, "需要说明的词", &[], &[],
+            &settings, false, Ask::Explain, "需要说明的词", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |references| snapshots.push(references.to_vec()),
             &mut |stage| stages.push(stage), &stop, Some(search),
         )).unwrap();
@@ -1747,7 +1740,7 @@ mod tests {
             })
         });
         let search = Some(search);
-        let runner = build_runner(&settings, Origin::Quick, Ask::Explain, &input, &search, true);
+        let runner = build_runner(&settings, false, Ask::Explain, &input, &search, true);
         let mut report = Report::default();
         let mut snapshots = Vec::new();
         let result = runtime.block_on(stream_agent_with_idle_timeout(
@@ -1809,7 +1802,7 @@ mod tests {
             }
         });
         let report = runtime.block_on(walk(
-            &settings, Origin::Quick, Ask::Explain, "需要说明的词", &[], &[],
+            &settings, false, Ask::Explain, "需要说明的词", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |references| snapshots.push(references.to_vec()),
             &mut |_| {}, &stop, Some(search),
         )).unwrap();
@@ -1856,7 +1849,7 @@ mod tests {
             }
         });
         let error = runtime.block_on(walk(
-            &settings, Origin::Quick, Ask::Explain, "需要说明的词", &[], &[],
+            &settings, false, Ask::Explain, "需要说明的词", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {},
             &mut |_| {}, &stop, Some(search),
         )).unwrap_err();
@@ -1901,7 +1894,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut stages = Vec::new();
         let report = runtime.block_on(walk(
-            &settings, Origin::Quick, Ask::Explain, "需要说明的词", &[], &[],
+            &settings, false, Ask::Explain, "需要说明的词", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {},
             &mut |stage| stages.push(stage), &stop,
             Some(search_fn(|query| panic!("网关拒绝工具后不应真的检索：{query}"))),
@@ -1954,7 +1947,7 @@ mod tests {
         ] {
             let mut stages = Vec::new();
             let report = runtime.block_on(walk(
-                &settings, Origin::Quick, Ask::Chat, "直接回答我", &[], &[],
+                &settings, false, Ask::Chat, "直接回答我", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {},
                 &mut |stage| stages.push(stage), &stop, search,
             )).unwrap();
@@ -2124,7 +2117,7 @@ mod tests {
             &settings,
             "400 Bad Request: unsupported value for reasoning_effort",
         );
-        assert!(text.contains("快捷功能禁用思考"), "{text}");
+        assert!(text.contains("可关掉本会话的思考开关"), "{text}");
     }
 
     /// 红线：配置里写 `"reasoning_effort": "off"` 后，真实请求必须

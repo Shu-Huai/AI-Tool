@@ -4,7 +4,7 @@
 //! 这里只放纯逻辑（拼文本、判终态），不碰任何窗口句柄，方便单测。
 
 use crate::chat::{Ask, Event, Stage};
-use crate::vault::{Reference, TranslationDirection};
+use crate::vault::{Reference, TranslationDirection, TurnMode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
@@ -41,8 +41,15 @@ pub enum Step {
 pub struct Live {
     pub id: u64,
     pub ask: Ask,
-    /// 原文所在轮次。重译的请求 ID 与原文轮次不同。
-    pub translation: Option<(TranslationDirection, String)>,
+    /// 本轮的任务类型与思考开关，生成期间固定，不受之后按钮变化影响。
+    pub mode: TurnMode,
+    pub thinking: bool,
+    /// 划过的那段原文/待搜索文本；聊天轮为空。
+    pub anchor: String,
+    /// 划词翻译的方向；只有在翻译任务时才有。
+    pub direction: Option<TranslationDirection>,
+    /// 重译时被替换的旧回合 id。界面据此在旧位置画新卡。
+    pub replaces: Option<String>,
     receiver: Receiver<Event>,
     stop: Arc<AtomicBool>,
     answer: String,
@@ -58,8 +65,12 @@ impl Live {
     pub fn start(id: u64, ask: Ask, receiver: Receiver<Event>, stop: Arc<AtomicBool>) -> Self {
         Live {
             id,
+            mode: TurnMode::from(ask),
             ask,
-            translation: None,
+            thinking: false,
+            anchor: String::new(),
+            direction: None,
+            replaces: None,
             receiver,
             stop,
             answer: String::new(),

@@ -9,7 +9,7 @@
 use super::{build_view, create_window, place_process_window, App, CLASS};
 use crate::design::{self, ChatPage};
 use crate::selection;
-use crate::vault::{self, Entry, Role, RunPhase, Session, SessionSummary};
+use crate::vault::{self, Entry, Role, RunPhase, Session, SessionSummary, TurnMode};
 use std::cell::{Cell, RefCell};
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::*;
@@ -27,7 +27,7 @@ pub struct Full {
     /// 右侧当前打开的是哪个会话。
     current: RefCell<Option<String>>,
     /// 当前会话已经读进内存的内容：流式增量到达时整段重画，不必每个节拍读一次盘。
-    session: RefCell<Option<Session>>,
+    pub(super) session: RefCell<Option<Session>>,
     /// 正文窗口还能往前读到哪里；`None` 表示已经到头。
     before: RefCell<Option<String>>,
 }
@@ -51,7 +51,7 @@ impl Full {
         drop(self.view.take());
     }
 
-    fn run_script(&self, script: &str) {
+    pub(super) fn run_script(&self, script: &str) {
         if let Some(view) = self.view.borrow().as_ref() {
             let _ = view.evaluate_script(script);
         }
@@ -76,6 +76,8 @@ pub fn open_at(app: &App, session_id: Option<&str>) -> bool {
         Some(id) => draw_session(app, &id, previous.as_deref() != Some(id.as_str())),
         None => {
             show(app, "新建会话", &design::welcome());
+            let on = app.pending_thinking("full").unwrap_or(true);
+            app.full.run_script(&format!("window.setThinking({on});"));
             render_history(app);
         }
     }
@@ -171,6 +173,7 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
         }
     }
     let title = session_title(&session);
+    let thinking = session.thinking.unwrap_or(true);
     let running = current_transcript.is_some();
     let html = current_transcript.unwrap_or_else(|| transcript_html(&session, None));
     app.full.current.replace(Some(session.id.clone()));
@@ -183,6 +186,7 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
     }
     let more = app.full.before.borrow().is_some();
     app.full.run_script(&format!("window.setOlder({more});"));
+    app.full.run_script(&format!("window.setThinking({thinking});"));
     set_running(app, running);
     render_history(app);
 }
@@ -250,12 +254,14 @@ pub fn update_references(app: &App, run: u64, references: &[vault::Reference]) {
 
 /// 清空右栏，回到「新建会话」。
 pub fn new_session(app: &App) {
+    app.clear_pending_thinking("full");
     app.full.current.replace(None);
     app.full.session.replace(None);
     app.full.before.replace(None);
     app.audience.borrow_mut().release("full");
     set_running(app, false);
     show(app, "新建会话", &design::welcome());
+    app.full.run_script("window.setThinking(true);");
     render_history(app);
     app.full.run_script("document.getElementById('draft').focus();");
 }
@@ -328,6 +334,9 @@ pub fn handle(app: &App, message: &serde_json::Value) {
         }
         Some("older") => load_older(app, message),
         Some("new") => new_session(app),
+        Some("thinking") => {
+            app.set_thinking("full", message["on"].as_bool().unwrap_or(false));
+        }
         Some("delete-session") => {
             if let Some(id) = message["id"].as_str().filter(|id| current_id(app).as_deref() == Some(*id)) {
                 match app.delete_conversation(id) {
@@ -586,9 +595,20 @@ pub fn messages_html_without_reasoning(session: &Session, messages: &[vault::Mes
     messages_html_with(session, messages, false)
 }
 
-fn messages_html_with(session: &Session, messages: &[vault::Message], show_reasoning: bool) -> String {
+/// 把一段消息按每一轮保存的 `mode` 渲染成对应的卡片。
+///
+/// `legacy_show_reasoning` 是旧会话没有逐轮记录时的默认：完整窗口看得到推理，
+/// 小窗看不到；有记录的回合以记录为准。
+fn messages_html_with(session: &Session, messages: &[vault::Message], legacy_show_reasoning: bool) -> String {
     let mut out = String::new();
     for message in messages {
+        let run = message.run_id.as_deref().unwrap_or_default();
+        let mode = session.mode_for(run);
+        if message.role == Role::User && mode.is_special() {
+            // 划词任务的原文放在卡片顶部，不再另画一个用户气泡。
+            continue;
+        }
+        let show_reasoning = session.reasoning_visible(run, legacy_show_reasoning);
         out.push_str(&match message.role {
             Role::User => user_with_attachments(&message.text, session.attachments.iter().filter(|attachment| {
                 message.run_id.as_deref() == Some(attachment.run_id.as_str())
@@ -597,11 +617,12 @@ fn messages_html_with(session: &Session, messages: &[vault::Message], show_reaso
                 let sources: Vec<_> = session.references.iter().filter(|source| {
                     message.run_id.as_deref() == Some(source.run_id.as_str())
                 }).collect();
-                if show_reasoning {
-                    reply_with_reasoning(&message.text, &message.reasoning, &sources, message.run_id.as_deref().unwrap_or_default(), None, None)
+                let inner = if show_reasoning {
+                    reply_with_reasoning(&message.text, &message.reasoning, &sources, run, None, None)
                 } else {
-                    reply_without_reasoning(&message.text, &sources, message.run_id.as_deref().unwrap_or_default(), None, None)
-                }
+                    reply_without_reasoning(&message.text, &sources, run, None, None)
+                };
+                turn_card(mode, &anchor_for(session, run), message_direction(message), &inner, run)
             }
             Role::Tool | Role::Notice => {
                 let reasoning = if show_reasoning {
@@ -617,51 +638,62 @@ fn messages_html_with(session: &Session, messages: &[vault::Message], show_reaso
 }
 
 pub fn session_messages(session: &Session, messages: &[vault::Message]) -> String {
-    session_messages_with(session, messages, true)
+    messages_html_with(session, messages, true)
 }
 
 pub fn session_messages_without_reasoning(session: &Session, messages: &[vault::Message]) -> String {
-    session_messages_with(session, messages, false)
+    messages_html_with(session, messages, false)
 }
 
-fn session_messages_with(session: &Session, messages: &[vault::Message], show_reasoning: bool) -> String {
-    if session.entry == Entry::Translate {
-        translation_messages_html(session, messages, show_reasoning)
-    } else if show_reasoning {
-        messages_html(session, messages)
-    } else {
-        messages_html_without_reasoning(session, messages)
+/// 这一轮卡片顶部展示的原文：优先用保存下来的快照，旧数据退回同 run 的用户消息。
+fn anchor_for(session: &Session, run: &str) -> String {
+    session.turn(run).and_then(|turn| turn.anchor.clone())
+        .or_else(|| {
+            session.messages.iter()
+                .find(|message| message.role == Role::User && message.run_id.as_deref() == Some(run))
+                .map(|message| message.text.clone())
+        })
+        .unwrap_or_default()
+}
+
+fn message_direction(message: &vault::Message) -> Option<&vault::TranslationDirection> {
+    match &message.reply_kind {
+        Some(vault::ReplyKind::Translation(direction)) => Some(direction),
+        _ => None,
     }
 }
 
-/// 翻译轮次按原文和对应回复排版。旧记录缺少方向时只显示原文标记。
-fn translation_messages_html(session: &Session, mut messages: &[vault::Message], show_reasoning: bool) -> String {
-    let mut out = String::new();
-    while let Some((message, rest)) = messages.split_first() {
-        if let Some(answer) = rest.first().filter(|answer| {
-            message.role == Role::User && answer.role == Role::Assistant
-                && message.run_id == answer.run_id
-                && answer.reply_kind != Some(vault::ReplyKind::FollowUp)
-                && !message.run_id.as_deref().is_some_and(|run| {
-                    session.attachments.iter().any(|attachment| attachment.run_id == run)
-                        || session.references.iter().any(|source| source.run_id == run)
-                })
-        }) {
-            let direction = match &answer.reply_kind {
-                Some(vault::ReplyKind::Translation(direction)) => Some(direction),
-                _ => None,
-            };
-            let answer_html = messages_html_with(session, std::slice::from_ref(answer), show_reasoning);
-            let legacy_round = message.at.to_string();
-            let round = message.run_id.as_deref().unwrap_or(&legacy_round);
-            out.push_str(&translation_turn(&message.text, direction, &answer_html, round));
-            messages = &rest[1..];
-        } else {
-            out.push_str(&messages_html_with(session, std::slice::from_ref(message), show_reasoning));
-            messages = rest;
-        }
+fn direction_for<'a>(session: &'a Session, run: &str) -> Option<&'a vault::TranslationDirection> {
+    session.messages.iter()
+        .find(|message| message.role == Role::Assistant && message.run_id.as_deref() == Some(run))
+        .and_then(message_direction)
+}
+
+/// 按回合类型套对应卡片：聊天直接是气泡，翻译、检索摘要、解释各有自己的标题。
+pub fn turn_card(
+    mode: TurnMode,
+    anchor: &str,
+    direction: Option<&vault::TranslationDirection>,
+    reply_html: &str,
+    run: &str,
+) -> String {
+    use crate::render::escape;
+    match mode {
+        TurnMode::Chat => reply_html.to_owned(),
+        TurnMode::Translate => translation_turn(anchor, direction, reply_html, run),
+        TurnMode::Search => format!(
+            "<article class=\"search-turn\" data-turn=\"{run}\">\
+             <p class=\"turn-label search-label\">{icon}<span>检索摘要</span></p>\
+             <p class=\"turn-anchor\">{anchor}</p>{reply_html}</article>",
+            run = escape(run), icon = design::icon("find"), anchor = escape(anchor),
+        ),
+        TurnMode::Explain => format!(
+            "<article class=\"explain-turn\" data-turn=\"{run}\">\
+             <p class=\"turn-label explain-label\">{icon}<span>解释</span></p>\
+             <p class=\"turn-anchor\">{anchor}</p>{reply_html}</article>",
+            run = escape(run), icon = design::icon("book"), anchor = escape(anchor),
+        ),
     }
-    out
 }
 
 pub fn translation_turn(original: &str, direction: Option<&vault::TranslationDirection>, reply: &str, round: &str) -> String {
@@ -694,11 +726,7 @@ pub fn transcript_html_without_reasoning(session: &Session, current_reply: Optio
 }
 
 fn transcript_html_with(session: &Session, current_reply: Option<&str>, show_reasoning: bool) -> String {
-    let mut out = if show_reasoning {
-        messages_html(session, &session.messages)
-    } else {
-        messages_html_without_reasoning(session, &session.messages)
-    };
+    let mut out = messages_html_with(session, &session.messages, show_reasoning);
     if let Some(reply_html) = current_reply {
         out.push_str(reply_html);
         return out;
@@ -717,7 +745,7 @@ fn transcript_html_with(session: &Session, current_reply: Option<&str>, show_rea
         let sources: Vec<_> = session.references.iter()
             .filter(|source| source.run_id == session.run.run_id).collect();
         if !session.run.partial.is_empty() || !session.run.reasoning.is_empty() || note.is_some() || !sources.is_empty() {
-            out.push_str(&if show_reasoning {
+            let inner = if show_reasoning {
                 reply_with_reasoning(
                     &session.run.partial, &session.run.reasoning, &sources, &session.run.run_id, None, note.as_deref(),
                 )
@@ -725,22 +753,33 @@ fn transcript_html_with(session: &Session, current_reply: Option<&str>, show_rea
                 reply_without_reasoning(
                     &session.run.partial, &sources, &session.run.run_id, None, note.as_deref(),
                 )
-            });
+            };
+            out.push_str(&turn_card(
+                session.mode_for(&session.run.run_id),
+                &anchor_for(session, &session.run.run_id),
+                direction_for(session, &session.run.run_id),
+                &inner,
+                &session.run.run_id,
+            ));
         }
     }
     out
 }
 
 fn transcript_for_live(session: &Session, reply_html: &str, live: &crate::live::Live) -> String {
-    if let Some((_, round)) = &live.translation {
-        if let Some((question, next)) = crate::session::translation_turn(session, round) {
-            let mut html = messages_html(session, &session.messages[..=question]);
-            html.push_str(reply_html);
-            html.push_str(&messages_html(session, &session.messages[next..]));
+    let run = live.id.to_string();
+    let card = turn_card(live.mode, &live.anchor, live.direction.as_ref(), reply_html, &run);
+    if let Some(old) = live.replaces.as_deref() {
+        if let Some((question, next)) = crate::session::translation_turn(session, old) {
+            let mut html = messages_html_with(session, &session.messages[..question], true);
+            html.push_str(&card);
+            html.push_str(&messages_html_with(session, &session.messages[next..], true));
             return html;
         }
     }
-    transcript_html(session, Some(reply_html))
+    let mut html = messages_html_with(session, &session.messages, true);
+    html.push_str(&card);
+    html
 }
 
 pub fn user_message(text: &str) -> String {
@@ -773,15 +812,11 @@ fn user_with_attachments<'a>(
 pub fn live_reply(live: &crate::live::Live) -> String {
     let sources: Vec<_> = live.references().iter().collect();
     let run = live.id.to_string();
-    let display_id = live.translation.as_ref().map_or(run.as_str(), |(_, round)| round.as_str());
-    reply_with_reasoning(live.partial(), live.reasoning(), &sources, display_id, live.status(), None)
-}
-
-pub fn live_reply_without_reasoning(live: &crate::live::Live) -> String {
-    let sources: Vec<_> = live.references().iter().collect();
-    let run = live.id.to_string();
-    let display_id = live.translation.as_ref().map_or(run.as_str(), |(_, round)| round.as_str());
-    reply_without_reasoning(live.partial(), &sources, display_id, live.status(), None)
+    if live.thinking {
+        reply_with_reasoning(live.partial(), live.reasoning(), &sources, &run, live.status(), None)
+    } else {
+        reply_without_reasoning(live.partial(), &sources, &run, live.status(), None)
+    }
 }
 
 pub fn reply(text: &str, sources: &[&vault::Reference], run: &str, status: Option<&str>, note: Option<&str>) -> String {
@@ -1017,6 +1052,8 @@ mod tests {
             revision: 2,
             created_at: 1_000,
             updated_at: 2_000,
+            thinking: None,
+            turns: Vec::new(),
             run: Run {
                 phase,
                 run_id: "7".to_owned(),
@@ -1065,17 +1102,76 @@ mod tests {
     }
 
     #[test]
-    fn full_transcript_displays_translation_as_normal_messages() {
+    fn full_transcript_shows_a_translation_turn_as_a_card() {
         let mut session = sample_session(Entry::Translate, RunPhase::Completed);
         session.messages[1].reply_kind = Some(vault::ReplyKind::Translation(vault::TranslationDirection {
             source: "中文".into(),
             target: "English".into(),
         }));
         let html = transcript_html(&session, None);
-        assert!(!html.contains("class=\"translation-turn\""));
-        assert!(html.contains("class=\"user-bubble\""));
+        assert!(html.contains("class=\"translation-turn\""));
+        assert!(!html.contains("class=\"user-bubble\""));
+        assert!(html.contains("`代码` 怎么读"), "卡片顶部是原文：{html}");
         assert!(html.contains(design::mark()));
         assert!(session_messages(&session, &session.messages).contains("class=\"translation-turn\""));
+    }
+
+    #[test]
+    fn each_turn_mode_picks_its_card_and_thinking_controls_visibility() {
+        let direction = vault::TranslationDirection {
+            source: "auto".into(),
+            target: "中文".into(),
+        };
+        let mut search = sample_session(Entry::Search, RunPhase::Completed);
+        search.messages[1].reasoning = "先检索再作答".into();
+        // 元数据说这一轮是检索时，卡片以元数据为准，不被旧的 reply_kind 带偏。
+        search.messages[1].reply_kind = Some(vault::ReplyKind::Translation(direction.clone()));
+        search.turns.push(vault::Turn {
+            run_id: "7".into(),
+            mode: vault::TurnMode::Search,
+            thinking: false,
+            anchor: Some("查一下".into()),
+            replaces_run_id: None,
+        });
+        let html = transcript_html(&search, None);
+        assert!(html.contains("class=\"search-turn\""), "{html}");
+        assert!(!html.contains("class=\"translation-turn\""));
+        assert!(!html.contains("class=\"user-bubble\""), "检索卡片自带原文，不再重复气泡");
+        assert!(html.contains("查一下"));
+        assert!(!html.contains("先检索再作答"), "记录为关思考时不展示推理");
+
+        let mut explain = sample_session(Entry::Explain, RunPhase::Completed);
+        explain.messages[1].reasoning = "先想清楚再解释".into();
+        explain.thinking = Some(false);
+        explain.turns.push(vault::Turn {
+            run_id: "7".into(),
+            mode: vault::TurnMode::Explain,
+            thinking: true,
+            anchor: Some("解释一下".into()),
+            replaces_run_id: None,
+        });
+        let html = transcript_html(&explain, None);
+        assert!(html.contains("class=\"explain-turn\""), "{html}");
+        assert!(html.contains("解释一下"));
+        assert!(html.contains("先想清楚再解释"), "这一轮开了思考，重开历史也看得到推理");
+        let small = session_messages_without_reasoning(&explain, &explain.messages);
+        assert!(small.contains("class=\"explain-turn\""));
+        assert!(small.contains("先想清楚再解释"), "小窗里这一轮开了思考，同样展示推理");
+
+        // 同一个解释入口的会话里，后续聊天回合是普通气泡，不套解释卡片。
+        let mut chat = sample_session(Entry::Explain, RunPhase::Completed);
+        chat.messages[1].reasoning = "私下想一想".into();
+        chat.turns.push(vault::Turn {
+            run_id: "7".into(),
+            mode: vault::TurnMode::Chat,
+            thinking: false,
+            anchor: None,
+            replaces_run_id: None,
+        });
+        let html = transcript_html(&chat, None);
+        assert!(html.contains("class=\"user-bubble\""), "{html}");
+        assert!(!html.contains("class=\"explain-turn\""));
+        assert!(!html.contains("私下想一想"));
     }
 
     #[test]
@@ -1083,12 +1179,15 @@ mod tests {
         let session = sample_session(Entry::Translate, RunPhase::Streaming);
         let (_, receiver) = std::sync::mpsc::channel();
         let mut live = crate::live::Live::start(8, crate::chat::Ask::Translate, receiver, Default::default());
-        live.translation = Some((vault::TranslationDirection { source: "中文".into(), target: "Deutsch".into() }, "7".into()));
+        live.mode = TurnMode::Translate;
+        live.anchor = "一段原文".into();
+        live.direction = Some(vault::TranslationDirection { source: "中文".into(), target: "Deutsch".into() });
+        live.replaces = Some("7".into());
         let html = transcript_for_live(&session, &reply("Neue Übersetzung", &[], "8", Some("正在翻译…"), None), &live);
-        assert_eq!(html.matches("class=\"user-bubble\"").count(), 1);
-        assert!(!html.contains("translation-turn"));
+        assert_eq!(html.matches("class=\"user-bubble\"").count(), 0);
+        assert_eq!(html.matches("class=\"translation-turn\"").count(), 1);
         assert!(html.contains("Neue Übersetzung"));
-        assert!(!html.contains("<strong>这样</strong>"));
+        assert!(!html.contains("<strong>这样</strong>"), "{html}");
     }
 
     #[test]

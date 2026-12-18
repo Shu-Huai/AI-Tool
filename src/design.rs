@@ -102,6 +102,11 @@ pub struct ChatPage<'a> {
 
 /// 完整窗口：左栏历史、右栏对话与输入框。
 pub fn chat_page(page: &ChatPage<'_>) -> String {
+    chat_page_with_thinking(page, true)
+}
+
+/// 完整窗口的思考按钮初始状态由会话决定（新会话默认开启）。
+pub fn chat_page_with_thinking(page: &ChatPage<'_>, thinking: bool) -> String {
     let hint = if page.hint.is_empty() {
         r#"<span id="hint" hidden></span>"#.to_owned()
     } else {
@@ -119,7 +124,7 @@ pub fn chat_page(page: &ChatPage<'_>) -> String {
   <section class="conversation">
     <div class="topline">
       <div class="conversation-name"><h1 id="title">{title}</h1></div>
-      <div class="conversation-actions"><span class="model" id="model" title="{model}">{model}</span>
+      <div class="conversation-actions">{thinking}<span class="model" id="model" title="{model}">{model}</span>
         <button type="button" class="icon-btn delete-action" data-action="confirm-delete" aria-label="删除会话" title="删除会话" hidden>{trash}</button>
       </div>
     </div>
@@ -142,6 +147,7 @@ pub fn chat_page(page: &ChatPage<'_>) -> String {
 </dialog>
 </article>"#,
         new = button("新建会话", "new", Some("plus"), "soft"),
+        thinking = thinking_button(thinking),
         find = format!(
             r#"<label class="find">{icon}<input id="find-history" placeholder="搜索会话" aria-label="搜索会话"></label>"#,
             icon = icon("find")
@@ -155,6 +161,15 @@ pub fn chat_page(page: &ChatPage<'_>) -> String {
         conversation = page.conversation,
     );
     shell(&inner, CHAT_SCRIPT)
+}
+
+fn thinking_button(on: bool) -> String {
+    format!(
+        r#"<button class="btn line-btn thinking-btn" type="button" data-action="thinking" aria-pressed="{pressed}" title="{title}" aria-label="{label}"><span>思考</span></button>"#,
+        pressed = if on { "true" } else { "false" },
+        title = if on { "思考已开启：下一轮请求开启思考" } else { "思考已关闭：下一轮请求不发送思考参数" },
+        label = if on { "思考已开启" } else { "思考已关闭" },
+    )
 }
 
 pub fn welcome() -> String {
@@ -368,6 +383,13 @@ document.addEventListener('click',function(event){
   event.preventDefault();
   if(link.protocol==='http:'||link.protocol==='https:'){ post({kind:'link',url:link.href}); }
 });
+window.setThinking=function(on){
+  var button=document.querySelector('[data-action=thinking]');
+  if(!button){ return; }
+  button.setAttribute('aria-pressed', on?'true':'false');
+  button.setAttribute('aria-label', on?'思考已开启':'思考已关闭');
+  button.title=on?'思考已开启：下一轮请求开启思考':'思考已关闭：下一轮请求不发送思考参数';
+};
 "#;
 
 const CHAT_SCRIPT: &str = r#"(function(){
@@ -391,6 +413,7 @@ const CHAT_SCRIPT: &str = r#"(function(){
     var action=event.target.closest('[data-action]');
     if(!action){ return; }
     var name=action.getAttribute('data-action');
+    if(name==='thinking'){ post({kind:'thinking', on: action.getAttribute('aria-pressed')!=='true'}); return; }
     if(name==='copy'){ copyReply(action,window.setNotice); return; }
     if(name==='confirm-delete'){
       if(currentConversation){
@@ -607,6 +630,11 @@ pub struct PanelPage<'a> {
 
 /// 小窗：标题栏、会话消息、追问区和底栏。
 pub fn panel_page(page: &PanelPage<'_>) -> String {
+    panel_page_with_thinking(page, false)
+}
+
+/// 小窗的思考按钮初始状态：新会话默认关闭，旧会话有记录时以会话为准。
+pub fn panel_page_with_thinking(page: &PanelPage<'_>, thinking: bool) -> String {
     let pinned = if page.pinned {
         "true"
     } else {
@@ -630,6 +658,7 @@ pub fn panel_page(page: &PanelPage<'_>) -> String {
   <div class="titlebar" id="titlebar">
     <div class="windowname">{mark}<span>{title}</span></div>
     <div class="controls">
+      {thinking}
       <button class="icon-btn" type="button" title="新对话" aria-label="新对话" data-action="new">{new}</button>
       <button class="icon-btn" type="button" title="固定窗口" aria-label="固定窗口" data-action="pin" aria-pressed="{pinned}">{pin}</button>
       <button class="icon-btn" type="button" title="关闭窗口" aria-label="关闭窗口" data-action="close">{close}</button>
@@ -657,6 +686,7 @@ pub fn panel_page(page: &PanelPage<'_>) -> String {
         },
         title = page.kind.title(),
         new = icon("plus"),
+        thinking = thinking_button(thinking),
         pin = icon("pin"),
         open = icon("open"),
         close = icon("close"),
@@ -694,6 +724,7 @@ const PANEL_SCRIPT: &str = r#"(function(){
     if(!action){ return; }
     var name=action.getAttribute('data-action');
     if(name==='copy'){ copyReply(action,window.setPanelNotice); return; }
+    if(name==='thinking'){ post({kind:'thinking', on: action.getAttribute('aria-pressed')!=='true'}); return; }
     if(name==='pin'){
       var pressed=action.getAttribute('aria-pressed')!=='true';
       window.setPinned(pressed);
@@ -822,7 +853,6 @@ pub struct SettingsPage<'a> {
     pub endpoint: &'a str,
     pub api_key: &'a str,
     pub model: &'a str,
-    pub quick_disable_thinking: bool,
     pub language: &'a str,
     pub source_language: &'a str,
     pub quick_hotkey: &'a str,
@@ -866,8 +896,6 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
   <label class="field"><div>API 端点</div><div><input data-field="endpoint" type="url" value="{endpoint}" placeholder="https://api.example.com/v1"></div></label>
   <label class="field"><div>API Key</div><div class="field-control"><input data-field="api_key" type="password" value="{key}"><button class="btn line-btn" type="button" data-action="reveal">显示</button></div></label>
   <label class="field"><div>模型</div><div><input data-field="model" value="{model}" placeholder="deepseek-chat"></div></label>
-  <label class="field"><div>快捷功能禁用思考<small>用于快捷聊天、翻译、搜索和解释。完整窗口使用供应商的默认设置。</small></div>
-    <div><span class="check-wrap switch-wrap"><input type="checkbox" role="switch" data-field="quick_disable_thinking"{thinking_checked}>{check}</span></div></label>
   <div class="settings-info">{model_probe}{vision_probe}</div>
 </section>
 <section class="settings-section"><h2>联网搜索</h2>
@@ -878,8 +906,6 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
         endpoint = escape(page.endpoint),
         key = escape(page.api_key),
         model = escape(page.model),
-        thinking_checked = if page.quick_disable_thinking { " checked" } else { "" },
-        check = icon("check"),
         model_probe = probe("model", "检测模型连通性"),
         vision_probe = probe("vision", "检测多模态（图片）"),
         search_probe = probe("search", "检测搜索连通性"),
@@ -1345,6 +1371,55 @@ mod tests {
     }
 
     #[test]
+    fn thinking_button_reflects_the_requested_state_in_both_windows() {
+        let chat = ChatPage {
+            model: "deepseek-chat",
+            history: "",
+            title: "",
+            conversation: "",
+            hint: "",
+        };
+        let on = chat_page_with_thinking(&chat, true);
+        let off = chat_page_with_thinking(&chat, false);
+        assert!(on.contains(r#"data-action="thinking" aria-pressed="true""#), "{on}");
+        assert!(off.contains(r#"data-action="thinking" aria-pressed="false""#), "{off}");
+        assert!(on.contains("name==='thinking'"), "完整窗口要能点击切换：{on}");
+        assert!(chat_page(&chat).contains(r#"aria-pressed="true""#), "完整窗口默认开思考");
+
+        let quick = PanelPage {
+            kind: PanelKind::Quick,
+            target: "",
+            pinned: false,
+            conversation: "",
+        };
+        let small = panel_page(&quick);
+        let small_on = panel_page_with_thinking(&quick, true);
+        assert!(small.contains(r#"data-action="thinking" aria-pressed="false""#), "{small}");
+        assert!(small.contains("name==='thinking'"), "小窗也要能点击切换：{small}");
+        assert!(small_on.contains(r#"data-action="thinking" aria-pressed="true""#), "{small_on}");
+        assert!(small_on.contains("window.setThinking"));
+        // 设置页不再有「禁用思考」：思考跟着会话与窗口走。
+        let settings = SettingsPage {
+            endpoint: "https://example.com".into(),
+            api_key: "".into(),
+            model: "m".into(),
+            language: "简体中文".into(),
+            source_language: "自动识别".into(),
+            quick_hotkey: "Alt+Q".into(),
+            restore_minutes: 3,
+            launch_at_login: false,
+            active_hotkey: None,
+            tavily_api_key: "".into(),
+            webdav_state: "".into(),
+            update_state: "".into(),
+            status: "".into(),
+        };
+        let page = settings_page(&settings);
+        assert!(!page.contains("quick_disable_thinking"), "{page}");
+        assert!(!page.contains("快捷功能禁用思考"), "{page}");
+    }
+
+    #[test]
     fn chat_inputs_stay_blank_until_typed() {
         for kind in [
             PanelKind::Translate,
@@ -1474,7 +1549,6 @@ mod tests {
             endpoint: "https://api.example.com/v1",
             api_key: "k",
             model: "deepseek-chat",
-            quick_disable_thinking: true,
             language: "简体中文",
             source_language: "auto",
             quick_hotkey: "Ctrl+F1",
@@ -1491,7 +1565,8 @@ mod tests {
         }
         assert!(page.contains("data-action=\"save\""));
         assert!(page.contains("data-field=\"endpoint\""));
-        assert!(page.contains(r#"role="switch" data-field="quick_disable_thinking" checked"#));
+        assert!(!page.contains("quick_disable_thinking"));
+        assert!(!page.contains("快捷功能禁用思考"));
         assert!(page.contains(r#"data-probe="vision""#));
         assert!(page.contains(r#"data-field="restore_minutes""#));
         assert!(page.contains(r#"data-field="launch_at_login""#));
@@ -1521,7 +1596,6 @@ mod tests {
             endpoint: "https://api.example.com/v1",
             api_key: "",
             model: "deepseek-chat",
-            quick_disable_thinking: false,
             language: "简体中文",
             source_language: "auto",
             quick_hotkey: "Ctrl+F1",

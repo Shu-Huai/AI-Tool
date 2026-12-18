@@ -187,7 +187,6 @@ pub fn render(app: &App) {
         endpoint: &settings.endpoint,
         api_key: &settings.api_key,
         model: &settings.model,
-        quick_disable_thinking: settings.quick_disable_thinking,
         language: &settings.language,
         source_language: &settings.source_language,
         quick_hotkey: &settings.quick_hotkey,
@@ -318,9 +317,6 @@ fn edited(app: &App, message: &serde_json::Value, page: &str) -> Result<Settings
     settings.endpoint = endpoint;
     settings.api_key = text("api_key");
     settings.tavily_api_key = text("tavily_api_key");
-    if let Some(disabled) = message["quick_disable_thinking"].as_bool() {
-        settings.quick_disable_thinking = disabled;
-    }
     settings.model = model;
     Ok(settings)
 }

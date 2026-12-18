@@ -325,6 +325,8 @@ struct App {
     binding: RefCell<Option<Binding>>,
     /// 换语言重译时记下要改写的会话：这一轮的回答顶替上一版译文。
     replacing: Cell<Option<String>>,
+    /// 还没有会话时先记下用户在思考开关上的选择，发出第一轮时按它建会话。
+    thinking_pending: RefCell<std::collections::BTreeMap<&'static str, bool>>,
 }
 
 /// 面板当前展示的会话：来自哪个入口、会话 id、挂在哪个视图上。
@@ -581,6 +583,7 @@ fn run(update_result: Option<&str>, login_launch: bool) -> std::io::Result<()> {
                 vault: RefCell::new(sessions),
                 binding: RefCell::new(None),
                 replacing: Cell::new(None),
+                thinking_pending: RefCell::new(std::collections::BTreeMap::new()),
                 audience: RefCell::new(audience::Audience::new()),
             });
         });
@@ -1025,6 +1028,7 @@ impl App {
         }
         self.result.session_id.take();
         self.result.translation_round.take();
+        self.clear_pending_thinking("result");
         // 打开即置顶：置顶时只认 Esc 与关闭按钮，取消置顶后失焦才收起。
         self.result.pinned.set(true);
         self.result.set_content(kind, &selection.text);
@@ -1034,6 +1038,19 @@ impl App {
         let restore_millis = settings.as_ref().map_or(0, settings::Settings::restore_millis);
         let resumed = self.vault.borrow().as_ref()
             .and_then(|vault| vault.resume(entry, vault::now_millis(), restore_millis).ok().flatten());
+        // 先把续上的会话挂回面板：思考按钮和「在完整窗口继续」都要立刻读到它。
+        self.result.session_id.replace(resumed.as_ref().map(|session| session.id.clone()));
+        if kind == design::PanelKind::Translate {
+            let latest_translation = resumed.as_ref().and_then(|session| {
+                session.messages.iter().rev().find_map(|message| {
+                    match &message.reply_kind {
+                        Some(vault::ReplyKind::Translation(_)) => message.run_id.clone(),
+                        _ => None,
+                    }
+                })
+            });
+            self.result.translation_round.replace(latest_translation);
+        }
         let direction = settings.as_ref().map(|settings| vault::TranslationDirection {
             source: settings.translation_source(&selection.text).to_owned(),
             target: settings.translation_target(&selection.text).to_owned(),
@@ -1070,12 +1087,19 @@ impl App {
     /// 小窗整页的 HTML：标题、原文、正文与追问框都按当前内容来。
     fn panel_html(&self, panel: &Panel, kind: design::PanelKind, conversation: &str) -> String {
         let settings = self.settings().unwrap_or_default();
-        design::panel_page(&design::PanelPage {
-            kind,
-            target: &settings.language,
-            pinned: panel.pinned.get(),
-            conversation,
-        })
+        let thinking = match panel.session_id.borrow().as_deref() {
+            Some(id) => self.load_session(id).and_then(|session| session.thinking).unwrap_or(false),
+            None => self.pending_thinking(panel.name).unwrap_or(false),
+        };
+        design::panel_page_with_thinking(
+            &design::PanelPage {
+                kind,
+                target: &settings.language,
+                pinned: panel.pinned.get(),
+                conversation,
+            },
+            thinking,
+        )
     }
 
     /// 拿着划到的文本发起一次真实生成，边收边画。
@@ -1097,6 +1121,53 @@ impl App {
         let existing = panel.session_id.borrow().clone();
         let round = panel.translation_round.borrow().clone();
         self.start(chat::Ask::Translate, vault::Entry::Translate, view, source, existing, round, Vec::new())
+    }
+
+    fn pending_thinking(&self, view: &str) -> Option<bool> {
+        self.thinking_pending.borrow().get(view).copied()
+    }
+
+    fn clear_pending_thinking(&self, view: &str) {
+        self.thinking_pending.borrow_mut().remove(view);
+    }
+
+    /// 页面上的「思考」按钮：有会话就写进会话，没有就记住这次窗口里的选择。
+    fn set_thinking(&self, view: &'static str, on: bool) -> bool {
+        let id = if view == "full" {
+            full::current_id(self)
+        } else {
+            self.view_panel(view).session_id.borrow().clone()
+        };
+        let Some(id) = id else {
+            self.thinking_pending.borrow_mut().insert(view, on);
+            return self.apply_thinking_script(view, on);
+        };
+        let saved = self.vault.borrow_mut().as_mut()
+            .map(|vault| vault.set_thinking(&id, on, vault::now_millis()));
+        match saved {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                selection::diagnostic(&format!("保存思考开关失败：{error}"));
+                return false;
+            }
+            None => return false,
+        }
+        if view == "full" {
+            if let Some(session) = self.full.session.borrow_mut().as_mut() {
+                session.thinking = Some(on);
+            }
+        }
+        self.apply_thinking_script(view, on)
+    }
+
+    fn apply_thinking_script(&self, view: &str, on: bool) -> bool {
+        let script = format!("window.setThinking({on});");
+        if view == "full" {
+            self.full.run_script(&script);
+        } else {
+            self.view_panel(view).run_script(&script);
+        }
+        true
     }
 
     /// 两种发起方式的共同部分：`existing` 有值就续指定会话，没有就按入口槽位走。
@@ -1132,6 +1203,9 @@ impl App {
         let id = self.run.get() + 1;
         let run_id = id.to_string();
         self.run.set(id);
+        let mode = vault::TurnMode::from(ask);
+        let full_window = view == "full";
+        let default_thinking = self.pending_thinking(view).unwrap_or(full_window);
         let session = if let (Some(session_id), Some(_)) = (&existing, &replacing) {
             let result = self.vault.borrow_mut().as_mut().map(|store| {
                 store.begin_run(session_id, &run_id, vault::now_millis())
@@ -1144,14 +1218,49 @@ impl App {
                 _ => None,
             }
         } else {
-            self.record_session(entry, view, &run_id, text, existing.as_deref(), settings.restore_millis())
+            self.record_session(entry, view, &run_id, text, existing.as_deref(), settings.restore_millis(), default_thinking)
         };
         if session.is_none() && (view == "full" || existing.is_some() || !uploads.is_empty()) {
             self.finish_error(view, action, "无法写入会话，请检查本地数据目录。");
             return false;
         }
+        if session.is_some() {
+            self.clear_pending_thinking(view);
+        }
         self.replacing.set(replacing.clone());
         let mut loaded = session.as_deref().and_then(|id| self.load_session(id));
+        let thinking = turn_thinking(
+            full_window,
+            loaded.as_ref().and_then(|session| session.thinking),
+            mode,
+        );
+        let anchor = mode.is_special().then(|| text.to_owned());
+        if replacing.is_none() {
+            if let Some(id) = session.as_deref() {
+                let turn = vault::Turn {
+                    run_id: run_id.clone(),
+                    mode,
+                    thinking,
+                    anchor: anchor.clone(),
+                    replaces_run_id: None,
+                };
+                let recorded = self.vault.borrow_mut().as_mut()
+                    .map(|store| store.record_turn(id, &turn, vault::now_millis()));
+                if let Some(Err(error)) = recorded {
+                    selection::diagnostic(&format!("保存本轮记录失败：{error}"));
+                    let _ = self.vault.borrow_mut().as_mut().map(|store| {
+                        store.finish_run(id, vault::RunPhase::Failed, Some("无法保存本轮记录"), vault::now_millis())
+                    });
+                    self.finish_error(view, action, "无法写入会话，请检查本地数据目录。");
+                    return false;
+                }
+                // 之后构建小窗正文要用到这一轮的元数据，否则新加的 User 会被当成聊天气泡画出来。
+                if let Some(session) = loaded.as_mut() {
+                    session.turns.retain(|existing| existing.run_id != turn.run_id);
+                    session.turns.push(turn);
+                }
+            }
+        }
         if !uploads.is_empty() {
             let stored = self.vault.borrow_mut().as_mut().zip(session.as_deref())
                 .map(|(vault, id)| vault.attach_to_run(id, &run_id, &uploads, vault::now_millis()));
@@ -1165,27 +1274,24 @@ impl App {
                 }
             }
         }
-        // 每次翻译独立处理选区，只有追问及其他动作需要前文。
-        let mut context = Vec::new();
-        if ask != chat::Ask::Translate {
-            if let Some(session) = &loaded {
-                context = turns_of(session);
-                if matches!(context.last(), Some((true, _))) {
-                    context.pop();
-                }
-            }
-        }
+        // 翻译和搜索各自独立处理本次选区；解释只带最少的前文，聊天带全部历史。
+        let context = loaded
+            .as_ref()
+            .map(|session| context_for_turn(ask, turns_of(session)))
+            .unwrap_or_default();
         let (sender, receiver) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let translation = (ask == chat::Ask::Translate).then(|| vault::TranslationDirection {
+        let direction = (ask == chat::Ask::Translate).then(|| vault::TranslationDirection {
             source: settings.translation_source(text).to_owned(),
             target: settings.translation_target(text).to_owned(),
         });
         let mut live = live::Live::start(id, ask, receiver, stop);
-        live.translation = translation.clone().map(|direction| {
-            (direction, replacing.as_deref().unwrap_or(&run_id).to_owned())
-        });
+        live.mode = mode;
+        live.thinking = thinking;
+        live.anchor = anchor.clone().unwrap_or_default();
+        live.direction = direction.clone();
+        live.replaces = replacing.clone();
         *self.live.borrow_mut() = Some(live);
         self.audience.borrow_mut().watch(view, id);
         if view == "full" {
@@ -1198,8 +1304,16 @@ impl App {
             if ask == chat::Ask::Translate && replacing.is_none() {
                 panel.translation_round.replace(Some(run_id.clone()));
             }
-            let transcript = if let Some(direction) = translation {
-                PanelTranscript::translating(loaded.as_ref(), replacing.as_deref().unwrap_or(&run_id), text, direction)
+            let transcript = if mode.is_special() || replacing.is_some() {
+                match loaded.as_ref() {
+                    Some(session) => PanelTranscript::for_live(
+                        session, mode, &run_id, text, direction.clone(), replacing.as_deref(),
+                    ),
+                    None => match direction.clone() {
+                        Some(direction) => PanelTranscript::translating(None, &run_id, text, direction),
+                        None => PanelTranscript::from_question(text),
+                    },
+                }
             } else {
                 loaded.as_ref().map_or_else(|| PanelTranscript::from_question(text), PanelTranscript::from_session)
             };
@@ -1208,12 +1322,11 @@ impl App {
             panel.show_answer(&reply, ask.placeholder(), true);
             panel.run_script("window.setRunning(true);");
         }
-        let origin = if view == "full" { chat::Origin::Full } else { chat::Origin::Quick };
         let question = text.to_owned();
         let vault_root = self.vault.borrow().as_ref().map(|vault| vault.root().to_owned());
         std::thread::spawn(move || {
             let outcome = model_attachments(ask, &context, loaded.as_ref(), vault_root.as_deref(), &run_id, &uploads)
-                .and_then(|files| chat::run(&settings, origin, ask, &question, &context, &files, id, &sender, &worker_stop));
+                .and_then(|files| chat::run(&settings, thinking, ask, &question, &context, &files, id, &sender, &worker_stop));
             let event = match outcome {
                 Ok((answer, note)) => chat::Event::Done(id, answer, note),
                 Err(reason) => chat::Event::Failed(id, reason),
@@ -1471,12 +1584,11 @@ impl App {
         let sources: Vec<_> = active.as_ref().into_iter().flat_map(|live| live.references()).collect();
         let reasoning = active.as_ref().map_or("", |live| live.reasoning());
         let run_id = run.to_string();
-        let display_id = active.as_ref().and_then(|live| live.translation.as_ref())
-            .map_or(run_id.as_str(), |(_, round)| round.as_str());
+        let show_reasoning = active.as_ref().is_some_and(|live| live.thinking);
         let plain = live::compose(text, status.unwrap_or_default(), note);
         let views = self.audience.borrow().listening(run);
         for view in views {
-            let html = reply_for_view(view, text, reasoning, &sources, display_id, status, note);
+            let html = reply_for_view(show_reasoning, text, reasoning, &sources, &run_id, status, note);
             match view {
                 "result" | "quick" => self.view_panel(view).show_answer(&html, &plain, false),
                 "full" => full::deliver(self, run, &html),
@@ -1499,6 +1611,7 @@ impl App {
         text: &str,
         existing: Option<&str>,
         restore_millis: u64,
+        default_thinking: bool,
     ) -> Option<String> {
         let mut slot = self.vault.borrow_mut();
         let Some(store) = slot.as_mut() else {
@@ -1508,9 +1621,9 @@ impl App {
         self.binding.replace(None);
         let resumed = match existing {
             Some(id) => session::continue_with(store, id, run_id, text, at),
-            None if view == "full" => store.create(entry, &session::title(text), at)
+            None if view == "full" => store.create_with_thinking(entry, &session::title(text), at, Some(default_thinking))
                 .and_then(|session| session::continue_with(store, &session.id, run_id, text, at)),
-            None => session::begin(store, entry, text, run_id, at, restore_millis).map(Some),
+            None => session::begin_with_thinking(store, entry, text, run_id, at, restore_millis, default_thinking).map(Some),
         };
         match resumed {
             Ok(Some(session)) => {
@@ -1565,7 +1678,7 @@ impl App {
             let active = self.live.borrow();
             let live = active.as_ref()?;
             (session.run.is_running() && session.run.run_id == live.id.to_string())
-                .then(|| (live.id, full::live_reply_without_reasoning(live)))
+                .then(|| (live.id, full::live_reply(live)))
         });
         if let Some((run, _)) = &running {
             self.audience.borrow_mut().watch("quick", *run);
@@ -1637,6 +1750,9 @@ impl App {
             }
             Some("pick-attachments") => self.pick_attachments(view, message),
             Some("pin") => panel.toggle_pin(),
+            Some("thinking") => {
+                self.set_thinking(view, message["on"].as_bool().unwrap_or(false));
+            }
             Some("stop") => self.cancel_from(view),
             Some("escape") => { self.escape_focused_panel(panel); }
             Some("close") => self.hide(panel.window),
@@ -1739,26 +1855,45 @@ impl App {
             return;
         };
         let replacing = self.replacing.take();
-        let mut slot = self.vault.borrow_mut();
-        let Some(store) = slot.as_mut() else {
-            return;
-        };
         let at = vault::now_millis();
-        let active = self.live.borrow();
-        let reasoning = active.as_ref().map_or("", |live| live.reasoning());
-        let direction = active.as_ref()
-            .and_then(|live| live.translation.as_ref()).map(|(direction, _)| direction.clone());
-        let outcome = match replacing {
-            // 换目标语言重译：上一版译文直接改写，历史里不会留下同一段的两种译文。
-            Some(round) => session::replace_translation(store, &binding.id, &round, answer, reasoning, direction, at)
-                .and_then(|()| store.finish_run(&binding.id, vault::RunPhase::Completed, note, at).map(|_| ())),
-            None => {
-                let kind = direction.map_or(vault::ReplyKind::FollowUp, vault::ReplyKind::Translation);
-                session::complete_with_note(store, &binding.id, answer, reasoning, note, Some(kind), at)
-            }
+        let (reasoning, direction, thinking, anchor, live_id) = {
+            let active = self.live.borrow();
+            (
+                active.as_ref().map_or("", |live| live.reasoning()).to_owned(),
+                active.as_ref().and_then(|live| live.direction.clone()),
+                active.as_ref().is_some_and(|live| live.thinking),
+                active.as_ref().map_or(String::new(), |live| live.anchor.clone()),
+                active.as_ref().map(|live| live.id),
+            )
         };
-        if let Err(error) = outcome {
-            selection::diagnostic(&format!("写入答复失败（{}）：{error}", binding.id));
+        {
+            let mut slot = self.vault.borrow_mut();
+            let Some(store) = slot.as_mut() else {
+                return;
+            };
+            let outcome = match &replacing {
+                // 换目标语言重译：上一版译文直接改写，历史里不会留下同一段的两种译文。
+                Some(round) => session::replace_translation(
+                    store, &binding.id, round, answer, &reasoning, direction, thinking, &anchor, at,
+                )
+                    .and_then(|()| store.finish_run(&binding.id, vault::RunPhase::Completed, note, at).map(|_| ())),
+                None => {
+                    let kind = direction.map_or(vault::ReplyKind::FollowUp, vault::ReplyKind::Translation);
+                    session::complete_with_note(store, &binding.id, answer, &reasoning, note, Some(kind), at)
+                }
+            };
+            if let Err(error) = outcome {
+                selection::diagnostic(&format!("写入答复失败（{}）：{error}", binding.id));
+            }
+        }
+        if let (Some(round), Some(new_id)) = (&replacing, live_id) {
+            let new_round = new_id.to_string();
+            for panel in [&self.result, &self.quick] {
+                let mut current = panel.translation_round.borrow_mut();
+                if current.as_deref() == Some(round.as_str()) {
+                    *current = Some(new_round.clone());
+                }
+            }
         }
         // 会话变了，WebDAV 配好时让同步尽快跑一轮。
         self.sync.local_changed();
@@ -1865,6 +2000,7 @@ impl App {
     unsafe fn new_conversation(&self, view: &'static str) {
         let panel = self.view_panel(view);
         let kind = panel.kind.get();
+        self.clear_pending_thinking(view);
         let id = panel.session_id.take();
         let started_here = self.binding.borrow().as_ref().is_some_and(|binding| {
             binding.view == view && id.as_deref().map_or(true, |id| binding.id == id)
@@ -2108,7 +2244,7 @@ fn allow_webview_navigation(url: &str, initial_document: &Cell<bool>) -> bool {
 }
 
 fn reply_for_view(
-    view: &str,
+    show_reasoning: bool,
     text: &str,
     reasoning: &str,
     sources: &[&vault::Reference],
@@ -2116,7 +2252,7 @@ fn reply_for_view(
     status: Option<&str>,
     note: Option<&str>,
 ) -> String {
-    if view == "full" {
+    if show_reasoning {
         full::reply_with_reasoning(text, reasoning, sources, run, status, note)
     } else {
         full::reply_without_reasoning(text, sources, run, status, note)
@@ -2128,14 +2264,12 @@ mod reply_view_tests {
     use super::*;
 
     #[test]
-    fn full_keeps_reasoning_while_small_windows_hide_it() {
-        let full = reply_for_view("full", "答案", "内部推理", &[], "7", Some("回答中…"), None);
-        let quick = reply_for_view("quick", "答案", "内部推理", &[], "7", Some("回答中…"), None);
-        let result = reply_for_view("result", "答案", "内部推理", &[], "7", Some("回答中…"), None);
-        assert!(full.contains("内部推理"));
-        assert!(!quick.contains("内部推理") && !result.contains("内部推理"));
-        assert!(quick.contains("答案") && quick.contains(r#"role="status">回答中…"#));
-        assert!(result.contains("答案") && result.contains(r#"role="status">回答中…"#));
+    fn reasoning_is_shown_only_when_the_turn_asked_for_thinking() {
+        let on = reply_for_view(true, "答案", "内部推理", &[], "7", Some("回答中…"), None);
+        let off = reply_for_view(false, "答案", "内部推理", &[], "7", Some("回答中…"), None);
+        assert!(on.contains("内部推理"));
+        assert!(!off.contains("内部推理"));
+        assert!(off.contains("答案") && off.contains(r#"role="status">回答中…"#));
     }
 }
 
@@ -2308,7 +2442,6 @@ mod webview_tests {
             endpoint: "https://example.invalid",
             api_key: "",
             model: "test-model",
-            quick_disable_thinking: true,
             language: "auto",
             source_language: "auto",
             quick_hotkey: "Ctrl+F1",
@@ -2341,8 +2474,6 @@ mod webview_tests {
                     setProbeStatus('model','wait','正在检测');
                     const independent=model.disabled&&!vision.disabled&&!search.disabled;
                     setProbeStatus('model','ok','检测成功');
-                    const thinking=document.querySelector('[role=switch]');
-                    thinking.checked=false;
                     vision.click();
                     document.querySelector('[data-setting=keys]').click();
                     const shortcut=document.querySelector('[data-field=quick_hotkey]');
@@ -2365,7 +2496,7 @@ mod webview_tests {
                     dialog.querySelector('[value=install]').click();
                     window.post=post;
                     const passed=independent&&shortcut.readOnly&&shortcut.value==='Ctrl+F2'&&
-                      sent.some(message=>message.kind==='probe'&&message.probe==='vision'&&message.quick_disable_thinking===false)&&
+                      sent.some(message=>message.kind==='probe'&&message.probe==='vision')&&
                       sent.some(message=>message.kind==='set-shortcut'&&message.quick_hotkey==='Ctrl+F2')&&
                       sent.some(message=>message.kind==='save'&&message.page==='keys'&&message.restore_minutes==='90')&&
                       prompted&&dismissed&&
@@ -2757,13 +2888,20 @@ impl Panel {
     }
 }
 
+struct CurrentTurn {
+    mode: vault::TurnMode,
+    anchor: String,
+    direction: Option<vault::TranslationDirection>,
+    run_id: String,
+}
+
 #[derive(Default)]
 struct PanelTranscript {
     before: String,
     after: String,
     plain_before: String,
     plain_after: String,
-    translation: Option<(String, vault::TranslationDirection, String)>,
+    current: Option<CurrentTurn>,
 }
 
 impl PanelTranscript {
@@ -2787,7 +2925,37 @@ impl PanelTranscript {
             }
         });
         transcript.plain_before.push_str(&format!("原文：{original}\n"));
-        transcript.translation = Some((original.to_owned(), direction, round.to_owned()));
+        transcript.current = Some(CurrentTurn {
+            mode: vault::TurnMode::Translate,
+            anchor: original.to_owned(),
+            direction: Some(direction),
+            run_id: round.to_owned(),
+        });
+        transcript
+    }
+
+    /// 正在生成的一轮（或替换中的重译轮）：旧回合要从历史里挖掉，当前回复单独放进卡片。
+    fn for_live(
+        session: &vault::Session,
+        mode: vault::TurnMode,
+        run_id: &str,
+        anchor: &str,
+        direction: Option<vault::TranslationDirection>,
+        replaces: Option<&str>,
+    ) -> Self {
+        let mut transcript = match replaces.and_then(|old| session::translation_turn(session, old)) {
+            Some((question, next)) => Self::from_parts(session, &session.messages[..question], &session.messages[next..]),
+            None => Self::from_parts(session, &session.messages, &[]),
+        };
+        if mode.is_special() {
+            transcript.plain_before.push_str(&format!("原文：{anchor}\n"));
+            transcript.current = Some(CurrentTurn {
+                mode,
+                anchor: anchor.to_owned(),
+                direction,
+                run_id: run_id.to_owned(),
+            });
+        }
         transcript
     }
 
@@ -2797,13 +2965,19 @@ impl PanelTranscript {
             after: full::session_messages_without_reasoning(session, after),
             plain_before: plain_messages(before),
             plain_after: plain_messages(after),
-            translation: None,
+            current: None,
         }
     }
 
     fn with_answer(&self, answer: &str) -> String {
-        if let Some((original, direction, round)) = &self.translation {
-            let turn = full::translation_turn(original, Some(direction), answer, round);
+        if let Some(current) = &self.current {
+            let turn = full::turn_card(
+                current.mode,
+                &current.anchor,
+                current.direction.as_ref(),
+                answer,
+                &current.run_id,
+            );
             return format!(r#"{}<div id="current-answer">{turn}</div>{}"#, self.before, self.after);
         }
         format!(r#"{}<div id="current-answer">{answer}</div>{}"#, self.before, self.after)
@@ -2868,6 +3042,33 @@ fn turns_of(session: &vault::Session) -> Vec<(bool, String)> {
             _ => None,
         })
         .collect()
+}
+
+/// 这一轮要不要请求思考。完整窗口的专门回合固定关闭；其余沿用会话自己的开关，
+/// 旧会话没有记录时按窗口默认（完整窗聊天开、小窗关）。
+fn turn_thinking(full_window: bool, session: Option<bool>, mode: vault::TurnMode) -> bool {
+    if full_window && mode.is_special() {
+        return false;
+    }
+    session.unwrap_or(full_window)
+}
+
+/// 这一轮带哪些历史：翻译、检索各自独立；解释只带最近一个问答回合；
+/// 聊天带全部（末尾当前的用户消息不算历史）。
+fn context_for_turn(ask: chat::Ask, mut turns: Vec<(bool, String)>) -> Vec<(bool, String)> {
+    if !matches!(ask, chat::Ask::Chat | chat::Ask::Explain) {
+        return Vec::new();
+    }
+    if matches!(turns.last(), Some((true, _))) {
+        turns.pop();
+    }
+    if ask == chat::Ask::Explain {
+        return match turns.as_slice() {
+            [.., (true, _), (false, _)] => turns[turns.len() - 2..].to_vec(),
+            _ => turns.last().cloned().into_iter().collect(),
+        };
+    }
+    turns
 }
 
 /// 纯文本兜底按会话顺序显示用户消息、回复与状态。
@@ -3309,4 +3510,59 @@ fn wide(text: &str) -> Vec<u16> {
         .map(|unit| if unit == 0 { 0xfffd } else { unit })
         .chain(Some(0))
         .collect()
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    #[test]
+    fn thinking_follows_the_session_and_full_window_special_turns_stay_off() {
+        use vault::TurnMode::{Chat, Explain, Search, Translate};
+
+        assert!(turn_thinking(true, None, Chat));
+        assert!(!turn_thinking(true, Some(false), Chat));
+        assert!(!turn_thinking(true, Some(true), Translate));
+        assert!(!turn_thinking(true, Some(true), Explain));
+
+        assert!(!turn_thinking(false, None, Chat));
+        assert!(!turn_thinking(false, None, Search));
+        assert!(turn_thinking(false, Some(true), Chat));
+        assert!(turn_thinking(false, Some(true), Search));
+    }
+
+    #[test]
+    fn each_mode_gets_the_promised_share_of_history() {
+        let turns = || {
+            vec![
+                (true, "第一问".to_owned()),
+                (false, "第一答".to_owned()),
+                (true, "第二问".to_owned()),
+                (false, "第二答".to_owned()),
+                (true, "第三问".to_owned()),
+            ]
+        };
+        assert!(context_for_turn(chat::Ask::Translate, turns()).is_empty());
+        assert!(context_for_turn(chat::Ask::Search, turns()).is_empty());
+        assert_eq!(context_for_turn(chat::Ask::Chat, turns()).len(), 4);
+        assert_eq!(
+            context_for_turn(chat::Ask::Explain, turns()),
+            vec![
+                (true, "第二问".to_owned()),
+                (false, "第二答".to_owned()),
+            ]
+        );
+        // 没有成对的问答时，解释最多带最后一条。
+        assert_eq!(
+            context_for_turn(
+                chat::Ask::Explain,
+                vec![(true, "问".to_owned()), (false, "答".to_owned()), (true, "当前".to_owned())],
+            ),
+            vec![(true, "问".to_owned()), (false, "答".to_owned())]
+        );
+        assert_eq!(
+            context_for_turn(chat::Ask::Explain, vec![(false, "孤立回答".to_owned())]),
+            vec![(false, "孤立回答".to_owned())]
+        );
+    }
 }

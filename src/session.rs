@@ -41,6 +41,20 @@ pub fn begin(
     at: u64,
     restore_millis: u64,
 ) -> vault::Result<Session> {
+    begin_with_thinking(vault, entry, text, run_id, at, restore_millis, false)
+}
+
+/// 与 `begin` 相同，但新建会话时可以带上窗口的默认思考开关。
+/// 续到旧会话时保持旧会话自己的设置，不用这次的窗口默认去改它。
+pub fn begin_with_thinking(
+    vault: &mut Vault,
+    entry: Entry,
+    text: &str,
+    run_id: &str,
+    at: u64,
+    restore_millis: u64,
+    default_thinking: bool,
+) -> vault::Result<Session> {
     let session = match vault.resume(entry, at, restore_millis)? {
         Some(session) => {
             if session.run.is_running() {
@@ -48,7 +62,7 @@ pub fn begin(
             }
             session
         }
-        None => vault.create(entry, &title(text), at)?,
+        None => vault.create_with_thinking(entry, &title(text), at, Some(default_thinking))?,
     };
     vault.begin_run(&session.id, run_id, at)?;
     vault.append(&session.id, Role::User, text, at)
@@ -64,32 +78,50 @@ pub fn begin(
 pub fn replace_translation(
     vault: &mut Vault,
     id: &str,
-    run_id: &str,
+    old_round: &str,
     text: &str,
     reasoning: &str,
     direction: Option<vault::TranslationDirection>,
+    thinking: bool,
+    anchor: &str,
     at: u64,
 ) -> vault::Result<()> {
     let Some(mut session) = vault.load(id)? else {
         return Ok(());
     };
-    let Some((question, next)) = translation_turn(&session, run_id) else {
+    let Some((question, next)) = translation_turn(&session, old_round) else {
         return Ok(());
     };
+    // 重译是新一轮生成（新的 run_id 已由 begin_run 定好）；旧回合里的
+    // 提问、答复和附注都归到新回合，这样历史里只留一张卡、一段连续标识。
+    let run_id = session.run.run_id.clone();
     let answer = question + 1;
     let message = vault::Message {
         role: Role::Assistant,
         text: text.to_owned(),
         at,
-        run_id: Some(run_id.to_owned()),
+        run_id: Some(run_id.clone()),
         reply_kind: direction.map(vault::ReplyKind::Translation),
         reasoning: reasoning.to_owned(),
     };
+    for message in &mut session.messages {
+        if message.run_id.as_deref() == Some(old_round) {
+            message.run_id = Some(run_id.clone());
+        }
+    }
     if next > answer {
         session.messages[answer] = message;
     } else {
         session.messages.insert(answer, message);
     }
+    session.turns.retain(|turn| turn.run_id != old_round && turn.run_id != run_id);
+    session.turns.push(vault::Turn {
+        run_id,
+        mode: vault::TurnMode::Translate,
+        thinking,
+        anchor: Some(anchor.to_owned()).filter(|value| !value.is_empty()),
+        replaces_run_id: Some(old_round.to_owned()),
+    });
     // 就地改写（或插到中间）不是追加，必须整段重写，否则新内容不会落盘。
     vault.rewrite(&mut session, at)
 }
@@ -142,7 +174,7 @@ pub fn complete_with_note(
     let Some(mut session) = vault.load(id)? else { return Ok(()); };
     session.messages.push(vault::Message {
         role: Role::Assistant, text: answer.to_owned(), at, run_id: Some(session.run.run_id.clone()),
-        reply_kind: reply_kind.filter(|_| session.entry == Entry::Translate),
+        reply_kind,
         reasoning: reasoning.to_owned(),
     });
     if let Some(note) = note {
@@ -241,7 +273,8 @@ mod tests {
         assert!(live.find("正在重译").unwrap() < live.find("这句怎么用？").unwrap());
         assert!(live.find("这句怎么用？").unwrap() < live.find("用来引出已知事实").unwrap());
         // 换目标语言重译：同一个提问只留一条答复。
-        replace_translation(&mut vault, &session.id, "1", "ご存知のとおり", "", Some(direction.clone()), at + 20)
+        vault.begin_run(&session.id, "3", at + 19).expect("重译开始");
+        replace_translation(&mut vault, &session.id, "1", "ご存知のとおり", "", Some(direction.clone()), false, "As you know", at + 20)
             .expect("重译回写");
         let reloaded = vault.load(&session.id).expect("读回").expect("会话还在");
         let replies = reloaded
@@ -251,7 +284,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(replies.len(), 2, "原文和追问各有一条答复");
         assert_eq!(replies[0].text, "ご存知のとおり");
-        assert_eq!(replies[0].run_id.as_deref(), Some("1"));
+        assert_eq!(replies[0].run_id.as_deref(), Some("3"));
         assert_eq!(replies[0].reply_kind, Some(vault::ReplyKind::Translation(direction)));
         assert_eq!(replies[1].text, "用来引出已知事实");
         let html = crate::PanelTranscript::from_session(&reloaded).before;
@@ -267,7 +300,8 @@ mod tests {
         let at = crate::vault::now_millis();
         let session = begin(&mut vault, Entry::Translate, "As you know", "1", at, 180_000).expect("开一轮");
         // 上一轮失败没有答复，重译得起一条新的。
-        replace_translation(&mut vault, &session.id, "1", "如你所知", "", None, at + 20).expect("补一条");
+        vault.begin_run(&session.id, "2", at + 19).expect("重译开始");
+        replace_translation(&mut vault, &session.id, "1", "如你所知", "", None, false, "As you know", at + 20).expect("补一条");
         let reloaded = vault.load(&session.id).expect("读回").expect("会话还在");
         assert_eq!(reloaded.messages.iter().filter(|m| m.role == Role::Assistant).count(), 1);
     }
@@ -338,6 +372,12 @@ mod tests {
             assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{entry:?}: {html}");
             if entry == Entry::Translate {
                 assert!(html.contains("class=\"translation-turn\""), "{html}");
+                assert_eq!(html.matches("class=\"user-row\"").count(), 1);
+            } else if entry == Entry::Explain {
+                assert!(html.contains("class=\"explain-turn\""), "{html}");
+                assert_eq!(html.matches("class=\"user-row\"").count(), 1);
+            } else if entry == Entry::Search {
+                assert!(html.contains("class=\"search-turn\""), "{html}");
                 assert_eq!(html.matches("class=\"user-row\"").count(), 1);
             } else {
                 assert_eq!(html.matches("class=\"user-row\"").count(), 2);
@@ -621,5 +661,85 @@ mod tests {
         assert_eq!(again.run.run_id, "3");
         assert_eq!(again.run.phase, RunPhase::Streaming);
         assert_eq!(again.messages.len(), 2);
+    }
+
+    #[test]
+    fn begin_with_thinking_seeds_only_new_sessions_and_resume_keeps_the_saved_choice() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let at = crate::vault::now_millis();
+        let first = begin_with_thinking(&mut vault, Entry::Quick, "问", "1", at, 180_000, false)
+            .expect("开始");
+        assert_eq!(first.thinking, Some(false), "新会话记住小窗默认");
+        assert!(vault.load(&first.id).unwrap().unwrap().turns.is_empty(), "回合元数据由调用方按真实一轮写入");
+
+        vault.set_thinking(&first.id, true, at + 1).unwrap();
+        close(&mut vault, Entry::Quick, &first.id, at + 2).unwrap();
+        let resumed = begin_with_thinking(&mut vault, Entry::Quick, "再问", "2", at + 3, 180_000, false)
+            .expect("续上");
+        assert_eq!(resumed.id, first.id);
+        assert_eq!(resumed.thinking, Some(true), "续到旧会话时以会话自己的开关为准");
+
+        let full = begin_with_thinking(&mut vault, Entry::Explain, "解释", "3", at + 4, 180_000, true)
+            .expect("新会话");
+        assert_eq!(full.thinking, Some(true), "新会话用窗口默认");
+    }
+
+    #[test]
+    fn retranslation_rewrites_the_turn_under_the_new_run_and_follow_ups_stay_chat() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let at = crate::vault::now_millis();
+        let session = begin(&mut vault, Entry::Translate, "As you know", "1", at, 180_000)
+            .expect("开始");
+        complete(&mut vault, &session.id, "如你所知", at + 10).expect("完成");
+        let direction = vault::TranslationDirection {
+            source: "auto".to_owned(),
+            target: "日本語".to_owned(),
+        };
+
+        vault.begin_run(&session.id, "2", at + 20).unwrap();
+        replace_translation(
+            &mut vault,
+            &session.id,
+            "1",
+            "ご存知のとおり",
+            "",
+            Some(direction.clone()),
+            true,
+            "As you know",
+            at + 21,
+        )
+        .expect("重译回写");
+
+        let reloaded = vault.load(&session.id).unwrap().unwrap();
+        assert_eq!(reloaded.messages[0].run_id.as_deref(), Some("2"), "提问跟着新回合走");
+        assert_eq!(reloaded.messages[1].run_id.as_deref(), Some("2"));
+        assert_eq!(reloaded.messages[1].reply_kind, Some(vault::ReplyKind::Translation(direction)));
+        assert_eq!(reloaded.mode_for("2"), vault::TurnMode::Translate);
+        assert!(reloaded.reasoning_visible("2", false), "重译这一轮开了思考");
+        let turn = reloaded.turn("2").expect("新回合有元数据");
+        assert_eq!(turn.mode, vault::TurnMode::Translate);
+        assert!(turn.thinking);
+        assert_eq!(turn.anchor.as_deref(), Some("As you know"));
+        assert_eq!(turn.replaces_run_id.as_deref(), Some("1"));
+        assert_eq!(reloaded.turns.len(), 1, "旧回合的元数据不留下");
+
+        vault.begin_run(&session.id, "3", at + 30).unwrap();
+        vault.append(&session.id, Role::User, "这句怎么用？", at + 30).unwrap();
+        complete_with_note(
+            &mut vault,
+            &session.id,
+            "用来引出已知事实",
+            "",
+            None,
+            Some(vault::ReplyKind::FollowUp),
+            at + 31,
+        )
+        .unwrap();
+        let again = vault.load(&session.id).unwrap().unwrap();
+        assert_eq!(again.mode_for("3"), vault::TurnMode::Chat, "翻译会话里的追问是聊天卡片");
+        assert_eq!(again.messages.last().unwrap().reply_kind, Some(vault::ReplyKind::FollowUp));
+        assert_eq!(again.messages.iter().filter(|m| m.role == Role::Assistant).count(), 2);
     }
 }
