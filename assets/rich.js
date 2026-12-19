@@ -119,6 +119,29 @@
             mainBkg:brandSoft
           }
         });
+        /* Mermaid 13 的 SVG 用 `--mermaid-*` 自定义属性控制着色（节点文字默认由
+         * 背景色公式推导，深色模式下会变成深色字）。把我们的令牌直接写进这些
+         * 属性，覆盖它按亮色背景推导出的文字和连线颜色。 */
+        var overrides={
+          fontFamily:'"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif',
+          fontSize:'14px',
+          mainBkg:brandSoft,
+          nodeBorder:brand,
+          nodeTextColor:ink,
+          primaryBorderColor:brand,
+          lineColor:lineStrong,
+          arrowheadColor:lineStrong,
+          edgeLabelBackground:surface,
+          flowchartEdgeLabelBackground:surface,
+          flowchartEdgeLabelColor:ink,
+          strokeWidth:'1px'
+        };
+        var rootStyle=document.documentElement.style;
+        for(var name in overrides){
+          if(Object.prototype.hasOwnProperty.call(overrides,name)){
+            rootStyle.setProperty('--mermaid-'+name,overrides[name]);
+          }
+        }
         window.__richMermaidTheme=dark;
       }catch(e){ return null; }
     }
