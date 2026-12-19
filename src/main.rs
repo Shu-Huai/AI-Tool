@@ -2970,7 +2970,11 @@ mod webview_tests {
     #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
     fn webview2_renders_a_fenced_chart_block() {
         let option = r#"{"xAxis":{"type":"category","data":["A","B"]},"yAxis":{"type":"value"},"series":[{"type":"bar","data":[1,2]}]}"#;
-        let md = render::cited_markdown(&format!("```chart\n{option}\n```"), &[]);
+        let styled = r##"{"textStyle":{"fontSize":12,"color":"#112233"},"color":["#ff0000"],"title":{"text":"T"},"tooltip":{"trigger":"axis"},"legend":{"data":["x"]},"xAxis":{"type":"category","data":["A","B"]},"yAxis":{"type":"value"},"series":[{"type":"bar","data":[1,2]}]}"##;
+        let md = render::cited_markdown(
+            &format!("```chart\n{option}\n```\n\n```chart\n{styled}\n```"),
+            &[],
+        );
         let conversation = full::reply(&md, &[], "chart-run", None, None);
         let html = design::chat_page(&design::ChatPage {
             model: "test",
@@ -2986,13 +2990,23 @@ mod webview_tests {
             ).expect("创建隐藏测试窗口");
             let view = build_view(window, &html, 760, 560, "full").expect("创建 WebView2");
             let probe = r#"(() => {
-              const block=document.querySelector('figure.rich-block');
+              const blocks=Array.from(document.querySelectorAll('figure.rich-block'));
               const ok=typeof (window.echarts && window.echarts.init)==='function' &&
                 typeof (window.hljs && window.hljs.highlightElement)==='function' &&
                 typeof (window.mermaid && window.mermaid.render)==='function' &&
                 typeof window.enhanceRich==='function';
               if(ok && !window.__chartTestStarted){
                 window.__chartTestStarted=true;
+                const init=window.echarts.init;
+                window.echarts.init=function(){
+                  const chart=init.apply(this,arguments);
+                  const setOption=chart.setOption;
+                  chart.setOption=function(option){
+                    window.__chartOptions=(window.__chartOptions||[]).concat([JSON.parse(JSON.stringify(option))]);
+                    return setOption.apply(this,arguments);
+                  };
+                  return chart;
+                };
                 window.enhanceRich(document.getElementById('content'));
               }
               return JSON.stringify({
@@ -3000,7 +3014,8 @@ mod webview_tests {
                 hljs: typeof (window.hljs && window.hljs.highlightElement),
                 mermaid: typeof (window.mermaid && window.mermaid.render),
                 rich: typeof window.enhanceRich,
-                state: block ? block.getAttribute('data-rich-state') : ''
+                states: blocks.map(block => block.getAttribute('data-rich-state')),
+                options: window.__chartOptions || []
               });
             })()"#;
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -3025,9 +3040,11 @@ mod webview_tests {
                 }
                 if result.contains("ready") {
                     let inner = serde_json::from_str::<String>(&result).unwrap_or_default();
-                    if serde_json::from_str::<serde_json::Value>(&inner)
-                        .is_ok_and(|value| value["state"] == "ready")
-                    {
+                    if serde_json::from_str::<serde_json::Value>(&inner).is_ok_and(|value| {
+                        value["states"].as_array().is_some_and(|states| {
+                            states.len() == 2 && states.iter().all(|state| state == "ready")
+                        })
+                    }) {
                         break;
                     }
                 }
@@ -3041,13 +3058,38 @@ mod webview_tests {
             assert_eq!(value["hljs"], "function", "highlight.js 没有初始化：{inner}");
             assert_eq!(value["mermaid"], "function", "Mermaid 没有初始化：{inner}");
             assert_eq!(value["rich"], "function", "rich.js 没有初始化：{inner}");
-            assert_eq!(value["state"], "ready", "chart 围栏块没有渲染成功：{inner}");
+            assert_eq!(value["states"], serde_json::json!(["ready", "ready"]), "chart 围栏块没有渲染成功：{inner}");
+            let options = value["options"].as_array().expect("没有捕获到传给 ECharts 的 option");
+            assert_eq!(options.len(), 2, "应当只给两个 chart 各传一次 option：{inner}");
+
+            // 模型没写的节/字段不能被凭空造出来；写了的值要保留。
+            let minimal = &options[0];
+            assert!(minimal.get("textStyle").is_none(), "缺省时不应创建顶层 textStyle：{inner}");
+            assert!(minimal.get("title").is_none(), "缺省时不应创建 title：{inner}");
+            assert!(minimal.get("tooltip").is_none(), "缺省时不应创建 tooltip：{inner}");
+            assert!(minimal.get("legend").is_none(), "缺省时不应创建 legend：{inner}");
+            assert_eq!(minimal["color"].as_array().map(|colors| colors.len()), Some(6), "缺省 color 应得到六令牌色板：{inner}");
+            assert!(minimal["color"].as_array().is_some_and(|colors| colors.iter().all(|color| color.as_str().is_some_and(|color| !color.is_empty()))), "色板应解析成具体色值：{inner}");
+            assert!(minimal["xAxis"]["axisLabel"]["color"].as_str().is_some_and(|color| !color.is_empty()), "已存在的轴要补 axisLabel 颜色：{inner}");
+            assert!(minimal["xAxis"]["axisLine"]["lineStyle"]["color"].as_str().is_some(), "已存在的轴要补轴线颜色：{inner}");
+            assert!(minimal["yAxis"]["splitLine"]["lineStyle"]["color"].as_str().is_some(), "已存在的轴要补分隔线颜色：{inner}");
+
+            let given = &options[1];
+            assert_eq!(given["color"], serde_json::json!(["#ff0000"]), "模型显式给的 color 不应被覆盖：{inner}");
+            assert_eq!(given["textStyle"]["color"], "#112233", "模型显式给的 textStyle.color 不应被覆盖：{inner}");
+            assert_eq!(given["textStyle"]["fontSize"], 12, "已存在 textStyle 的其它字段要保留：{inner}");
+            assert!(given["title"]["textStyle"]["color"].as_str().is_some(), "title 要补 textStyle 颜色：{inner}");
+            assert!(given["title"]["subtextStyle"]["color"].as_str().is_some(), "title 要补 subtextStyle 颜色：{inner}");
+            assert_eq!(given["tooltip"]["trigger"], "axis", "tooltip 已有字段要保留：{inner}");
+            assert!(given["tooltip"]["backgroundColor"].as_str().is_some(), "tooltip 要补背景色：{inner}");
+            assert!(given["tooltip"]["textStyle"]["color"].as_str().is_some(), "tooltip 要补文字色：{inner}");
+            assert!(given["legend"]["textStyle"]["color"].as_str().is_some(), "legend 要补文字色：{inner}");
         }
     }
 
     /// 提示块与三个 JSON 卡片走同一条本地渲染路径：合法块变 ready，坏 JSON
-    /// 回退原文，字段截断/类型规则由 rich.js 的单元测试覆盖，这里确认真实
-    /// WebView2 里 DOM 确实生成、回退文案确实可见。
+    /// 回退原文；边界样本在这里核对截断与类型规则，真实 WebView2 里
+    /// DOM 确实生成、回退文案确实可见。
     #[test]
     #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
     fn webview2_renders_callouts_and_cards() {

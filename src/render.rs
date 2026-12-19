@@ -182,7 +182,12 @@ fn callout_html(inner: &[pulldown_cmark::Event<'_>], depth: usize) -> Option<Str
 
 /// 把一段文字压成单空格并截到至多 `max` 个字符——标题与卡片的字段都守这个规则。
 fn compact_text(text: &str, max: usize) -> String {
-    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // 控制字符（C0/C1）按空白处理，和 rich.js 的字段清理保持一致。
+    let spaced: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let compact = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
     compact.chars().take(max).collect()
 }
 
@@ -608,6 +613,13 @@ mod tests {
         assert!(html.contains("<div class=\"callout-head\">参考 [1]</div>"), "{html}");
         assert!(html.contains("正文 <a class=\"citation\""), "{html}");
         assert_eq!(html.matches("class=\"citation\"").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn callout_fields_treat_control_characters_as_whitespace() {
+        let html = markdown("> [!TIP] 第一\u{1}第二\u{7}\n> 正文\n");
+        assert!(html.contains("<div class=\"callout-head\">第一 第二</div>"), "{html}");
+        assert!(!html.contains('\u{1}') && !html.contains('\u{7}'), "{html}");
     }
 
     #[test]

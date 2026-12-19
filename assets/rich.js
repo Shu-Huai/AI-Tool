@@ -87,7 +87,8 @@
   }
 
   function clipText(value,limit){
-    var cleaned=String(value).replace(/\s+/g,' ').trim();
+    /* 控制字符（C0/C1）按空白处理，与 Rust 字段的 split_whitespace 对齐。 */
+    var cleaned=String(value).replace(/[\u0000-\u001F\u007F-\u009F]/g,' ').replace(/\s+/g,' ').trim();
     return Array.from(cleaned).slice(0,limit).join('');
   }
 
@@ -121,7 +122,7 @@
       if(palette.length){ option.color=palette; }
     }
     if(option.backgroundColor===undefined||option.backgroundColor===null){ option.backgroundColor='transparent'; }
-    if(option.textStyle===undefined||option.textStyle===null){ option.textStyle={}; }
+    /* 同其它节：只在模型已经给出 textStyle 时补缺省色，不凭空创建该节。 */
     if(isObject(option.textStyle)){ mergeColors(option.textStyle,{color:tokenColor('--ink-muted')}); }
     eachObject(option.title,function(part){
       mergeColors(part,{
@@ -449,12 +450,20 @@
       var body=block.querySelector('.rich-body');
       var code=block.querySelector('.rich-fallback code');
       var source=code?code.textContent:'';
-      if(kind==='chart'){ renderChart(block,body,source); }
-      else if(kind==='mermaid'){ renderMermaid(block,body,source); }
-      else if(kind==='stats'){ renderStats(block,body,source); }
-      else if(kind==='steps'){ renderSteps(block,body,source); }
-      else if(kind==='compare'){ renderCompare(block,body,source); }
-      else{ fail(block); }
+      var failure={
+        stats:'数据卡片解析失败，已显示原文。',
+        steps:'步骤解析失败，已显示原文。',
+        compare:'对比卡片解析失败，已显示原文。'
+      }[kind];
+      /* 解析之后的 DOM 构建若抛异常也必须落到 failed，不能停在 pending。 */
+      try{
+        if(kind==='chart'){ renderChart(block,body,source); }
+        else if(kind==='mermaid'){ renderMermaid(block,body,source); }
+        else if(kind==='stats'){ renderStats(block,body,source); }
+        else if(kind==='steps'){ renderSteps(block,body,source); }
+        else if(kind==='compare'){ renderCompare(block,body,source); }
+        else{ fail(block); }
+      }catch(e){ fail(block,failure); }
     }
     if(stick){ pinBottom(root); }
   }
