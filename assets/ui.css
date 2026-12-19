@@ -874,12 +874,12 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 
 /* 工作链：一行一项，思考过程与工具调用按发生顺序排列，窄列紧凑。 */
 .work-chain {
-  width: fit-content;
-  min-width: 232px;
-  max-width: min(100%, 440px);
+  width: 100%;
+  min-width: 0;
+  max-width: 560px;
   margin: 2px 0 10px;
   border: 1px solid var(--glass-border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   background: var(--glass);
   box-shadow: var(--shadow-1);
   overflow: hidden;
@@ -889,12 +889,24 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 3px 9px 2px;
+  padding: 5px 12px 4px;
   color: var(--ink-muted);
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 650;
   letter-spacing: .07em;
   text-transform: uppercase;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--brand-soft) 26%, transparent), transparent);
+}
+.work-chain-head > span:first-child::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: linear-gradient(140deg, var(--brand), var(--data));
+  box-shadow: 0 0 0 2px var(--brand-soft);
+  vertical-align: 1px;
 }
 .work-chain-count { font-weight: 500; letter-spacing: 0; opacity: .85; }
 .work-item + .work-item { border-top: 1px solid color-mix(in srgb, var(--line) 55%, transparent); }
@@ -902,11 +914,11 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 .response .work-chain .work-thinking > summary {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: 22px;
-  padding: 2px 9px;
+  gap: 7px;
+  min-height: 24px;
+  padding: 3px 12px;
   color: var(--ink-muted);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
   line-height: 1.5;
   cursor: pointer;
@@ -915,6 +927,7 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 }
 .response .work-chain .work-thinking > summary::-webkit-details-marker { display: none; }
 .response .work-chain .work-thinking > summary:hover { color: var(--ink); background: color-mix(in srgb, var(--brand-soft) 36%, transparent); }
+.response .work-chain .work-thinking[open] > summary { color: var(--ink); }
 .response .work-chain .work-thinking > summary > span:nth-child(2) { flex: 1; }
 .response .work-chain .work-thinking > summary .ico { width: 13px; height: 13px; opacity: .7; transition: transform var(--dur-3) var(--ease-out); }
 .response .work-chain .work-thinking[open] > summary .ico { transform: rotate(180deg); }
@@ -942,20 +955,20 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 .response .work-chain .work-tool {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: 22px;
-  padding: 2px 9px;
+  gap: 7px;
+  min-height: 24px;
+  padding: 3px 12px;
   color: var(--ink-muted);
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.5;
 }
+.response .work-chain .work-tool.tool-running { background: color-mix(in srgb, var(--brand-soft) 26%, transparent); }
 .work-tool .work-icon { display: inline-grid; place-items: center; color: var(--brand-strong); }
-.work-tool .work-icon .ico { width: 13px; height: 13px; }
-.work-tool .work-label { flex: 1; }
+.work-tool .work-icon .ico { width: 14px; height: 14px; }
+.work-tool .work-label { flex: 1; color: var(--ink); font-weight: 500; }
 .work-tool .work-state { display: inline-grid; place-items: center; color: var(--ink-muted); }
-.work-tool .work-state .ico { width: 12px; height: 12px; }
-.work-tool.tool-running .work-label { color: var(--ink); }
-.work-tool.tool-done .work-state { color: var(--ok); }
+.work-tool .work-state .ico { width: 13px; height: 13px; }
+.work-tool.tool-done .work-state { color: var(--ok); opacity: .82; }
 .work-tool.tool-failed .work-state { color: var(--danger); }
 .work-spinner {
   display: block;
