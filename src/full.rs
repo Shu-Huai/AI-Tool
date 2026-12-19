@@ -610,7 +610,12 @@ fn messages_html_with(session: &Session, messages: &[vault::Message], legacy_sho
         let run = message.run_id.as_deref().unwrap_or_default();
         let mode = session.mode_for(run);
         if message.role == Role::User && mode.is_special() {
-            // 划词任务的原文放在卡片顶部，不再另画一个用户气泡。
+            // 卡片模式不再重复画「原文」气泡；但自然语言发起的回合要留下用户实际输入的那句话。
+            if let Some(input) = session.turn(run).and_then(|turn| turn.input.as_deref()) {
+                out.push_str(&user_with_attachments(input, session.attachments.iter().filter(|attachment| {
+                    message.run_id.as_deref() == Some(attachment.run_id.as_str())
+                })));
+            }
             continue;
         }
         let show_reasoning = session.reasoning_visible(run, legacy_show_reasoning);
@@ -1122,6 +1127,35 @@ mod tests {
     }
 
     #[test]
+    fn natural_language_turn_keeps_the_typed_input_above_its_card() {
+        let mut session = sample_session(Entry::Quick, RunPhase::Completed);
+        session.messages[0].text = "你是谁".to_owned();
+        session.messages[1].reply_kind = Some(vault::ReplyKind::Translation(vault::TranslationDirection {
+            source: "中文".into(),
+            target: "English".into(),
+        }));
+        session.turns.push(vault::Turn {
+            run_id: "7".into(),
+            mode: vault::TurnMode::Translate,
+            thinking: false,
+            anchor: Some("你是谁".into()),
+            replaces_run_id: None,
+            input: Some("翻译：你是谁".into()),
+        });
+
+        let html = transcript_html(&session, None);
+        let bubble = html.find("翻译：你是谁").expect("要显示用户实际输入的指令");
+        let card = html.find("class=\"translation-turn\"").expect("翻译卡片");
+        assert!(bubble < card, "指令气泡要在卡片上方：{html}");
+        assert!(html.contains("class=\"user-bubble\""), "{html}");
+        assert!(html.contains("<p class=\"translation-original\">你是谁</p>"), "{html}");
+
+        // 小窗复用同一渲染器，同样保留自然语言指令。
+        let small = session_messages_without_reasoning(&session, &session.messages);
+        assert!(small.contains("翻译：你是谁"), "{small}");
+    }
+
+    #[test]
     fn each_turn_mode_picks_its_card_and_thinking_controls_visibility() {
         let direction = vault::TranslationDirection {
             source: "auto".into(),
@@ -1137,6 +1171,7 @@ mod tests {
             thinking: false,
             anchor: Some("查一下".into()),
             replaces_run_id: None,
+            input: None,
         });
         let html = transcript_html(&search, None);
         assert!(html.contains("class=\"search-turn\""), "{html}");
@@ -1154,6 +1189,7 @@ mod tests {
             thinking: true,
             anchor: Some("解释一下".into()),
             replaces_run_id: None,
+            input: None,
         });
         let html = transcript_html(&explain, None);
         assert!(html.contains("class=\"explain-turn\""), "{html}");
@@ -1172,6 +1208,7 @@ mod tests {
             thinking: false,
             anchor: None,
             replaces_run_id: None,
+            input: None,
         });
         let html = transcript_html(&chat, None);
         assert!(html.contains("class=\"user-bubble\""), "{html}");

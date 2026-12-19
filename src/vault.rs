@@ -92,6 +92,9 @@ pub struct Turn {
     pub anchor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces_run_id: Option<String>,
+    /// 用户在输入框里实际打出的原话（自然语言路由的回合才有）；划词等显式入口没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2636,6 +2639,7 @@ mod tests {
             thinking: true,
             anchor: None,
             replaces_run_id: None,
+            input: None,
         };
         let second = Turn {
             run_id: "2".into(),
@@ -2643,6 +2647,7 @@ mod tests {
             thinking: false,
             anchor: Some("找资料".into()),
             replaces_run_id: None,
+            input: Some("搜一下找资料".into()),
         };
         scratch.vault.record_turn(&session.id, &first, 1_010).unwrap();
         scratch.vault.record_turn(&session.id, &second, 1_020).unwrap();

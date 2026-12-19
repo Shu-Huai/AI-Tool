@@ -1189,7 +1189,7 @@ impl App {
     /// 面板已经先显示占位文案再启动请求，所以用户点下按钮就有反馈，
     /// 不用等第一个字出来。
     unsafe fn ask(&self, ask: chat::Ask, entry: vault::Entry, view: &'static str, text: &str, uploads: Vec<attachments::Upload>) -> bool {
-        self.start(ask, entry, view, text, None, None, uploads, None)
+        self.start(ask, entry, view, text, None, None, uploads, None, None)
     }
 
     /// 换目标语言后重译：不新开会话消息，结果顶替上一版译文。
@@ -1197,7 +1197,7 @@ impl App {
         let panel = self.view_panel(view);
         let existing = panel.session_id.borrow().clone();
         let round = panel.translation_round.borrow().clone();
-        self.start(chat::Ask::Translate, vault::Entry::Translate, view, source, existing, round, Vec::new(), None)
+        self.start(chat::Ask::Translate, vault::Entry::Translate, view, source, existing, round, Vec::new(), None, None)
     }
 
     fn pending_thinking(&self, view: &str) -> Option<bool> {
@@ -1258,6 +1258,7 @@ impl App {
         replacing: Option<String>,
         uploads: Vec<attachments::Upload>,
         target: Option<String>,
+        input: Option<&str>,
     ) -> bool {
         let action = ask.verb();
         let Some(mut settings) = self.settings().filter(settings::Settings::is_configured) else {
@@ -1317,6 +1318,8 @@ impl App {
             mode,
         );
         let anchor = mode.is_special().then(|| text.to_owned());
+        // 自然语言发起的替换型指令按设计只改卡片、不加消息；新回合才留下用户原话。
+        let input = input.filter(|_| mode.is_special() && replacing.is_none());
         if replacing.is_none() {
             if let Some(id) = session.as_deref() {
                 let turn = vault::Turn {
@@ -1325,6 +1328,7 @@ impl App {
                     thinking,
                     anchor: anchor.clone(),
                     replaces_run_id: None,
+                    input: input.map(str::to_owned),
                 };
                 let recorded = self.vault.borrow_mut().as_mut()
                     .map(|store| store.record_turn(id, &turn, vault::now_millis()));
@@ -1599,6 +1603,7 @@ impl App {
                 reply.plan.replacing,
                 job.uploads,
                 reply.plan.target,
+                Some(job.text.as_str()),
             );
             self.finish_send(reply.view, accepted, &job.text);
         }
@@ -1632,7 +1637,7 @@ impl App {
         if let Some(settings) = self.settings().filter(settings::Settings::is_configured) {
             if let Some(plan) = intent::fast_path(text, session.as_ref(), settings.search_configured()) {
                 let accepted = self.start(
-                    plan.ask, entry, view, &plan.text, existing, plan.replacing, uploads, plan.target,
+                    plan.ask, entry, view, &plan.text, existing, plan.replacing, uploads, plan.target, Some(text),
                 );
                 self.finish_send(view, accepted, text);
                 return;
@@ -1664,7 +1669,7 @@ impl App {
             return;
         }
         // 没有可用配置：照旧走普通对话，由 start 给出「先配置」的提示。
-        let accepted = self.start(chat::Ask::Chat, entry, view, text, existing, None, uploads, None);
+        let accepted = self.start(chat::Ask::Chat, entry, view, text, existing, None, uploads, None, Some(text));
         self.finish_send(view, accepted, text);
     }
 

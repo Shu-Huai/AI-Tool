@@ -121,6 +121,7 @@ pub fn replace_translation(
         thinking,
         anchor: Some(anchor.to_owned()).filter(|value| !value.is_empty()),
         replaces_run_id: Some(old_round.to_owned()),
+        input: None,
     });
     // 就地改写（或插到中间）不是追加，必须整段重写，否则新内容不会落盘。
     vault.rewrite(&mut session, at)
