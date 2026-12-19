@@ -612,7 +612,7 @@ fn messages_html_with(session: &Session, messages: &[vault::Message], legacy_sho
         if message.role == Role::User && mode.is_special() {
             // 卡片模式不再重复画「原文」气泡；但自然语言发起的回合要留下用户实际输入的那句话。
             if let Some(input) = session.turn(run).and_then(|turn| turn.input.as_deref()) {
-                out.push_str(&user_with_attachments(input, session.attachments.iter().filter(|attachment| {
+                out.push_str(&user_with_attachments(run, input, session.attachments.iter().filter(|attachment| {
                     message.run_id.as_deref() == Some(attachment.run_id.as_str())
                 })));
             }
@@ -620,7 +620,7 @@ fn messages_html_with(session: &Session, messages: &[vault::Message], legacy_sho
         }
         let show_reasoning = session.reasoning_visible(run, legacy_show_reasoning);
         out.push_str(&match message.role {
-            Role::User => user_with_attachments(&message.text, session.attachments.iter().filter(|attachment| {
+            Role::User => user_with_attachments(run, &message.text, session.attachments.iter().filter(|attachment| {
                 message.run_id.as_deref() == Some(attachment.run_id.as_str())
             })),
             Role::Assistant => {
@@ -688,17 +688,18 @@ pub fn turn_card(
     run: &str,
 ) -> String {
     use crate::render::escape;
+    let run_attr = run_attr(run);
     match mode {
         TurnMode::Chat => reply_html.to_owned(),
         TurnMode::Translate => translation_turn(anchor, direction, reply_html, run),
         TurnMode::Search => format!(
-            "<article class=\"search-turn\" data-turn=\"{run}\">\
+            "<article class=\"search-turn\" data-turn=\"{run}\"{run_attr}>\
              <p class=\"turn-label search-label\">{icon}<span>检索摘要</span></p>\
              <p class=\"turn-anchor\">{anchor}</p>{reply_html}</article>",
             run = escape(run), icon = design::icon("find"), anchor = escape(anchor),
         ),
         TurnMode::Explain => format!(
-            "<article class=\"explain-turn\" data-turn=\"{run}\">\
+            "<article class=\"explain-turn\" data-turn=\"{run}\"{run_attr}>\
              <p class=\"turn-label explain-label\">{icon}<span>解释</span></p>\
              <p class=\"turn-anchor\">{anchor}</p>{reply_html}</article>",
             run = escape(run), icon = design::icon("book"), anchor = escape(anchor),
@@ -708,6 +709,7 @@ pub fn turn_card(
 
 pub fn translation_turn(original: &str, direction: Option<&vault::TranslationDirection>, reply: &str, round: &str) -> String {
     use crate::render::escape;
+    let run_attr = run_attr(round);
     let label = direction.map_or_else(|| "原文".to_owned(), |direction| {
         format!("{} <span class=\"sr-only\">译为</span>{} {}", escape(design::language_label(&direction.source)),
             design::icon("arrow"), escape(design::language_label(&direction.target)))
@@ -722,7 +724,7 @@ pub fn translation_turn(original: &str, direction: Option<&vault::TranslationDir
     } else {
         original_text
     };
-    format!("<article class=\"translation-turn\"><p class=\"translation-direction\">{label}</p>\
+    format!("<article class=\"translation-turn\"{run_attr}><p class=\"translation-direction\">{label}</p>\
              {original_html}{reply}</article>")
 }
 
@@ -784,7 +786,7 @@ fn transcript_for_live(session: &Session, reply_html: &str, live: &crate::live::
             let mut html = messages_html_with(session, &session.messages[..question], true);
             // 重译还是同一张翻译卡片，流式期间原来的用户消息也要留着。
             if let Some(input) = session.turn(old).and_then(|turn| turn.input.as_deref()) {
-                html.push_str(&user_message(input));
+                html.push_str(&user_message_for(old, input));
             }
             html.push_str(&card);
             html.push_str(&messages_html_with(session, &session.messages[next..], true));
@@ -797,10 +799,24 @@ fn transcript_for_live(session: &Session, reply_html: &str, live: &crate::live::
 }
 
 pub fn user_message(text: &str) -> String {
-    user_with_attachments(text, std::iter::empty())
+    user_with_attachments("", text, std::iter::empty())
+}
+
+fn user_message_for(run: &str, text: &str) -> String {
+    user_with_attachments(run, text, std::iter::empty())
+}
+
+/// 回合归属标记：空 run id（旧数据）不写属性，`COMMON_SCRIPT` 也不把它当回合。
+fn run_attr(run: &str) -> String {
+    if run.is_empty() {
+        String::new()
+    } else {
+        format!(" data-run=\"{}\"", crate::render::escape(run))
+    }
 }
 
 fn user_with_attachments<'a>(
+    run: &str,
     text: &str,
     files: impl Iterator<Item = &'a vault::Attachment>,
 ) -> String {
@@ -818,8 +834,9 @@ fn user_with_attachments<'a>(
     }).collect();
     let files = if files.is_empty() { files } else { format!("<div class=\"attachment-list\">{files}</div>") };
     format!(
-        "<div class=\"user-row\"><div class=\"user-bubble\">{}{files}</div></div>",
-        crate::render::escape(text)
+        "<div class=\"user-row\"{run_attr}><div class=\"user-bubble\">{text}{files}</div></div>",
+        run_attr = run_attr(run),
+        text = crate::render::escape(text)
     )
 }
 
@@ -929,9 +946,10 @@ fn reply_with(
         String::new()
     };
     format!(
-        "<div class=\"assistant-row\">{}\
+        "<div class=\"assistant-row\"{run_attr}>{}\
          <div class=\"response{style}\">{lookup}{progress}{reasoning}<div class=\"answer-text\">{answer}</div>{note}{toolbar}</div></div>",
-        design::mark()
+        design::mark(),
+        run_attr = run_attr(run)
     )
 }
 
@@ -1113,6 +1131,22 @@ mod tests {
         assert!(html.contains("assistant-row"), "{html}");
         assert!(html.contains("还在长"), "流式正文要出现在最后");
         assert!(html.contains("data-action=\"copy\""), "助手消息要能复制");
+        assert_eq!(html.matches("class=\"user-row\" data-run=\"7\"").count(), 1, "{html}");
+        assert_eq!(html.matches("class=\"assistant-row\" data-run=\"7\"").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn legacy_messages_without_a_run_id_omit_the_entrance_attribute() {
+        let mut session = sample_session(Entry::Quick, RunPhase::Completed);
+        for message in &mut session.messages {
+            message.run_id = None;
+        }
+
+        let html = transcript_html(&session, None);
+
+        assert!(html.contains("class=\"user-row\""), "{html}");
+        assert!(html.contains("class=\"assistant-row\""), "{html}");
+        assert!(!html.contains("data-run="), "{html}");
     }
 
     #[test]
