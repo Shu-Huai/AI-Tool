@@ -124,7 +124,7 @@ pub fn chat_page_with_thinking(page: &ChatPage<'_>, thinking: bool) -> String {
   <section class="conversation">
     <div class="topline">
       <div class="conversation-name"><h1 id="title">{title}</h1></div>
-      <div class="conversation-actions">{thinking}<span class="model" id="model" title="{model}">{model}</span>
+      <div class="conversation-actions"><span class="model" id="model" title="{model}">{model}</span>
         <button type="button" class="icon-btn delete-action" data-action="confirm-delete" aria-label="删除会话" title="删除会话" hidden>{trash}</button>
       </div>
     </div>
@@ -147,14 +147,13 @@ pub fn chat_page_with_thinking(page: &ChatPage<'_>, thinking: bool) -> String {
 </dialog>
 </article>"#,
         new = button("新建会话", "new", Some("plus"), "soft"),
-        thinking = thinking_button(thinking),
         find = format!(
             r#"<label class="find">{icon}<input id="find-history" placeholder="搜索会话" aria-label="搜索会话"></label>"#,
             icon = icon("find")
         ),
         gear = icon("gear"),
         trash = icon("trash"),
-        composer = composer("消息输入", ""),
+        composer = composer("消息输入", "", thinking),
         title = escape(page.title),
         model = escape(page.model),
         history = page.history,
@@ -167,7 +166,7 @@ fn thinking_button(on: bool) -> String {
     format!(
         r#"<button class="btn line-btn thinking-btn" type="button" data-action="thinking" aria-pressed="{pressed}" title="{title}" aria-label="{label}"><span>思考</span></button>"#,
         pressed = if on { "true" } else { "false" },
-        title = if on { "思考已开启：下一轮请求开启思考" } else { "思考已关闭：下一轮请求不发送思考参数" },
+        title = if on { "已开启思考：下一轮会请求并展示思考过程" } else { "已关闭思考：下一轮不请求思考过程" },
         label = if on { "思考已开启" } else { "思考已关闭" },
     )
 }
@@ -176,7 +175,7 @@ pub fn welcome() -> String {
     r#"<h2 class="welcome">想聊点什么？</h2>"#.to_owned()
 }
 
-fn composer(label: &str, hint: &str) -> String {
+fn composer(label: &str, hint: &str, thinking: bool) -> String {
     let placeholder = if hint.is_empty() {
         String::new()
     } else {
@@ -189,12 +188,14 @@ fn composer(label: &str, hint: &str) -> String {
   <textarea id="draft" aria-label="{label}"{placeholder} rows="1"></textarea>
   <div class="compose-actions"><div>
     <button class="icon-btn" type="button" id="pick-attachments" title="添加附件" aria-label="添加附件">{clip}</button>
+    {thinking}
   </div><div>
     <button class="btn line-btn" type="button" id="stop-run" hidden>停止</button>
     <button class="btn solid send" type="submit" disabled aria-label="发送" title="发送">{up}</button>
   </div></div>
 </form>"#,
-        clip = icon("clip"), up = icon("up"), close = icon("close")
+        clip = icon("clip"), up = icon("up"), close = icon("close"),
+        thinking = thinking_button(thinking),
     )
 }
 
@@ -389,7 +390,7 @@ window.setThinking=function(on){
   if(!button){ return; }
   button.setAttribute('aria-pressed', on?'true':'false');
   button.setAttribute('aria-label', on?'思考已开启':'思考已关闭');
-  button.title=on?'思考已开启：下一轮请求开启思考':'思考已关闭：下一轮请求不发送思考参数';
+  button.title=on?'已开启思考：下一轮会请求并展示思考过程':'已关闭思考：下一轮不请求思考过程';
 };
 "#;
 
@@ -660,7 +661,6 @@ pub fn panel_page_with_thinking(page: &PanelPage<'_>, thinking: bool) -> String 
   <div class="titlebar" id="titlebar">
     <div class="windowname">{mark}<span>{title}</span></div>
     <div class="controls">
-      {thinking}
       <button class="icon-btn" type="button" title="新对话" aria-label="新对话" data-action="new">{new}</button>
       <button class="icon-btn" type="button" title="固定窗口" aria-label="固定窗口" data-action="pin" aria-pressed="{pinned}">{pin}</button>
       <button class="icon-btn" type="button" title="关闭窗口" aria-label="关闭窗口" data-action="close">{close}</button>
@@ -688,14 +688,13 @@ pub fn panel_page_with_thinking(page: &PanelPage<'_>, thinking: bool) -> String 
         },
         title = page.kind.title(),
         new = icon("plus"),
-        thinking = thinking_button(thinking),
         pin = icon("pin"),
         open = icon("open"),
         close = icon("close"),
         composer = match page.kind {
-            PanelKind::Quick => composer("消息输入", ""),
-            PanelKind::Search => composer("追问", "继续追问…"),
-            _ => composer("追问", ""),
+            PanelKind::Quick => composer("消息输入", "", thinking),
+            PanelKind::Search => composer("追问", "继续追问…", thinking),
+            _ => composer("追问", "", thinking),
         },
         languages = languages,
         conversation = page.conversation,
@@ -1400,6 +1399,22 @@ mod tests {
         assert!(small.contains("name==='thinking'"), "小窗也要能点击切换：{small}");
         assert!(small_on.contains(r#"data-action="thinking" aria-pressed="true""#), "{small_on}");
         assert!(small_on.contains("window.setThinking"));
+        fn composer_part(page: &str) -> &str {
+            page.split("<form class=\"composer\" id=\"composer\">")
+                .nth(1)
+                .and_then(|rest| rest.split("</form>").next())
+                .unwrap_or("")
+        }
+        assert!(composer_part(&on).contains(r#"data-action="thinking""#), "完整窗口的思考按钮应放在输入框工具栏：{on}");
+        assert!(composer_part(&small_on).contains(r#"data-action="thinking""#), "小窗的思考按钮应放在输入框工具栏：{small_on}");
+        assert!(
+            !on[..on.find("<div class=\"feed\"").expect("完整窗口缺少正文容器")].contains(r#"data-action="thinking""#),
+            "完整窗口的思考按钮不应留在顶栏：{on}"
+        );
+        assert!(
+            !small[..small.find("id=\"float-body\"").expect("小窗缺少正文容器")].contains(r#"data-action="thinking""#),
+            "小窗的思考按钮不应留在标题栏：{small}"
+        );
         // 设置页不再有「禁用思考」：思考跟着会话与窗口走。
         let settings = SettingsPage {
             endpoint: "https://example.com".into(),

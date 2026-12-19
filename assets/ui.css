@@ -106,7 +106,7 @@ h1, h2, h3, p, ul { margin: 0; }
 .conversation-name { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
 .conversation-kind { flex: none; padding: 3px 7px; border-radius: 6px; background: var(--accent-surface); color: var(--primary-strong); font-size: 11px; font-weight: 600; }
 .topline h1 { min-width: 0; font-size: 15px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.model { flex: 0 0 auto; font-size: 11px; color: var(--muted); max-width: min(37%, 220px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model { flex: 0 0 auto; font-size: 11px; color: var(--muted); max-width: min(37vw, 220px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .feed { flex: 1; overflow-y: auto; min-height: 0; scrollbar-gutter: stable both-edges; }
 .transcript { width: min(100% - 32px, var(--reading-width)); margin-inline: auto; padding-block: 20px 10px; }
 .conversation:has(> .feed .welcome) {
@@ -308,15 +308,16 @@ h1, h2, h3, p, ul { margin: 0; }
 :is(.conversation, .panel-page) :is(.translation-turn, .search-turn, .explain-turn) .assistant-row {
   padding: 8px 0 0; margin-top: 8px; border-top: 1px solid var(--line);
 }
-:is(.translation-turn, .search-turn, .explain-turn) .response:has(> .response-toolbar) {
+/* 带来源的工具栏占满整行；只有单独的复制按钮才在卡片里贴右上角。 */
+:is(.translation-turn, .search-turn, .explain-turn) .response:has(> .response-toolbar:not(.response-toolbar-sources)) {
   display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px; align-items: start;
 }
 :is(.translation-turn, .search-turn, .explain-turn) .answer-text { min-width: 0; }
-:is(.translation-turn, .search-turn, .explain-turn) .response-toolbar {
+:is(.translation-turn, .search-turn, .explain-turn) .response:has(> .response-toolbar:not(.response-toolbar-sources)) > .response-toolbar {
   grid-column: 2; grid-row: 1; margin: -2px -3px 0 0;
 }
 :is(.translation-turn, .search-turn, .explain-turn) .response:has(> .reasoning) > .reasoning { grid-column: 1 / -1; }
-:is(.translation-turn, .search-turn, .explain-turn) .response:has(> .reasoning) > .response-toolbar { grid-row: 2; }
+:is(.translation-turn, .search-turn, .explain-turn) .response:has(> .reasoning):has(> .response-toolbar:not(.response-toolbar-sources)) > .response-toolbar { grid-row: 2; }
 :is(.translation-turn, .search-turn, .explain-turn) .reply-note { grid-column: 1 / -1; }
 
 /* 设置。 */

@@ -2594,6 +2594,9 @@ mod webview_tests {
           const remove=document.querySelector('[data-action=confirm-delete]');
           const dialog=document.getElementById('delete-dialog');
           const model=document.getElementById('model');
+          const think=composer.querySelector('[data-action=thinking]');
+          const thinkingInComposer=!!think && !document.querySelector('.topline [data-action=thinking]');
+          const modelFits=model.scrollWidth<=model.clientWidth+1;
           if(!composer || typeof setConversation!=='function') return false;
           const opening=composer.getBoundingClientRect();
           const prompt=document.querySelector('.welcome').getBoundingClientRect();
@@ -2646,7 +2649,7 @@ mod webview_tests {
           window.post=post;
           setConversation('新建会话',{welcome},null);
           return startedCentered && docked && translationShown && searchShown && thoughtShown && confirmation && remove.hidden &&
-            deletion?.kind==='delete-session' && deletion.id==='lookup' &&
+            deletion?.kind==='delete-session' && deletion.id==='lookup' && thinkingInComposer && modelFits &&
             composer===document.getElementById('composer');
         }})()"#);
         for size in [(760, 520), (520, 420)] {
@@ -2756,8 +2759,9 @@ mod webview_tests {
                   escape();
                   close.click();
                   window.post=post;
-                  return stayedOpen && canClickClose && !close.hidden &&
-                    sent.join(',')==='escape,close,pin,close,pin,escape,close';
+                  const passed=stayedOpen && canClickClose && !close.hidden &&
+                    sent.join(',')==='escape,close,pin,escape,close,pin,escape,close';
+                  return passed || JSON.stringify({stayedOpen,canClickClose,hidden:close.hidden,sent});
                 })()"#),
         ] {
             assert_page_ready(name, &html, ready, (480, 320));
@@ -2768,12 +2772,20 @@ mod webview_tests {
             run_id: "search-test".to_owned(),
         };
         let sources = [&first];
-        let conversation = full::reply("回答第一段 [1]。", &sources, "search-test", Some("正在搜索…"), None);
+        let conversation = full::turn_card(
+            vault::TurnMode::Search, "选区原文", None,
+            &full::reply("回答第一段 [1]。", &sources, "search-test", Some("正在搜索…"), None),
+            "search-test",
+        );
         let search_page = design::panel_page(&design::PanelPage {
             kind: design::PanelKind::Search, target: "auto",
             pinned: false, conversation: &conversation,
         });
-        let updated = serde_json::json!(full::reply("回答第一段 [1]。\n\n回答第二段。", &sources, "search-test", None, None));
+        let updated = serde_json::json!(full::turn_card(
+            vault::TurnMode::Search, "选区原文", None,
+            &full::reply("回答第一段 [1]。\n\n回答第二段。", &sources, "search-test", None, None),
+            "search-test",
+        ));
         let ready = format!(r#"(() => {{
           const details=document.querySelector('details.references');
           const citation=document.querySelector('a.citation');
@@ -2786,6 +2798,8 @@ mod webview_tests {
           const feed=document.getElementById('float-body');
           const summary=next.querySelector('summary');
           const copy=document.querySelector('[data-action=copy]');
+          const response=next.closest('.response');
+          const toolbar=next.closest('.response-toolbar');
           const lead=document.querySelector('.answer-text > p');
           const detail=document.querySelector('.answer-text > p + p');
           const composer=document.getElementById('composer').getBoundingClientRect();
@@ -2794,7 +2808,8 @@ mod webview_tests {
             next.querySelector('small').textContent==='example.invalid' &&
             !!next.querySelector('.source-external svg[aria-hidden=true]') &&
             !!summary.querySelector('.disclosure svg[aria-hidden=true]') &&
-            feed.scrollWidth<=feed.clientWidth+1 && copy && lead && detail &&
+            feed.scrollWidth<=feed.clientWidth+1 && copy && lead && detail && response && toolbar &&
+            !!next.closest('.search-turn') && getComputedStyle(response).display==='block' &&
             Math.abs(summary.getBoundingClientRect().top-copy.getBoundingClientRect().top)<=2 &&
             summary.getBoundingClientRect().right<=copy.getBoundingClientRect().left &&
             composer.bottom<=footer.top && footer.bottom<=window.innerHeight &&
