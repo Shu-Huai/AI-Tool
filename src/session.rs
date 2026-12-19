@@ -92,6 +92,8 @@ pub fn replace_translation(
     let Some((question, next)) = translation_turn(&session, old_round) else {
         return Ok(());
     };
+    // 重译是同一张翻译卡片换了语言，卡片上方那条用户消息保持不变。
+    let input = session.turn(old_round).and_then(|turn| turn.input.clone());
     // 重译是新一轮生成（新的 run_id 已由 begin_run 定好）；旧回合里的
     // 提问、答复和附注都归到新回合，这样历史里只留一张卡、一段连续标识。
     let run_id = session.run.run_id.clone();
@@ -121,7 +123,7 @@ pub fn replace_translation(
         thinking,
         anchor: Some(anchor.to_owned()).filter(|value| !value.is_empty()),
         replaces_run_id: Some(old_round.to_owned()),
-        input: None,
+        input,
     });
     // 就地改写（或插到中间）不是追加，必须整段重写，否则新内容不会落盘。
     vault.rewrite(&mut session, at)
@@ -694,6 +696,15 @@ mod tests {
         let session = begin(&mut vault, Entry::Translate, "As you know", "1", at, 180_000)
             .expect("开始");
         complete(&mut vault, &session.id, "如你所知", at + 10).expect("完成");
+        let original_turn = vault::Turn {
+            run_id: "1".into(),
+            mode: vault::TurnMode::Translate,
+            thinking: false,
+            anchor: Some("As you know".into()),
+            replaces_run_id: None,
+            input: Some("翻译：As you know".into()),
+        };
+        vault.record_turn(&session.id, &original_turn, at + 11).unwrap();
         let direction = vault::TranslationDirection {
             source: "auto".to_owned(),
             target: "日本語".to_owned(),
@@ -724,6 +735,7 @@ mod tests {
         assert!(turn.thinking);
         assert_eq!(turn.anchor.as_deref(), Some("As you know"));
         assert_eq!(turn.replaces_run_id.as_deref(), Some("1"));
+        assert_eq!(turn.input.as_deref(), Some("翻译：As you know"), "重译沿用原来的用户消息");
         assert_eq!(reloaded.turns.len(), 1, "旧回合的元数据不留下");
 
         vault.begin_run(&session.id, "3", at + 30).unwrap();

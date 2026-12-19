@@ -782,6 +782,10 @@ fn transcript_for_live(session: &Session, reply_html: &str, live: &crate::live::
     if let Some(old) = live.replaces.as_deref() {
         if let Some((question, next)) = crate::session::translation_turn(session, old) {
             let mut html = messages_html_with(session, &session.messages[..question], true);
+            // 重译还是同一张翻译卡片，流式期间原来的用户消息也要留着。
+            if let Some(input) = session.turn(old).and_then(|turn| turn.input.as_deref()) {
+                html.push_str(&user_message(input));
+            }
             html.push_str(&card);
             html.push_str(&messages_html_with(session, &session.messages[next..], true));
             return html;
@@ -1218,7 +1222,7 @@ mod tests {
 
     #[test]
     fn live_retranslation_uses_the_original_turn_when_opened_in_full_window() {
-        let session = sample_session(Entry::Translate, RunPhase::Streaming);
+        let mut session = sample_session(Entry::Translate, RunPhase::Streaming);
         let (_, receiver) = std::sync::mpsc::channel();
         let mut live = crate::live::Live::start(8, crate::chat::Ask::Translate, receiver, Default::default());
         live.mode = TurnMode::Translate;
@@ -1230,6 +1234,20 @@ mod tests {
         assert_eq!(html.matches("class=\"translation-turn\"").count(), 1);
         assert!(html.contains("Neue Übersetzung"));
         assert!(!html.contains("<strong>这样</strong>"), "{html}");
+
+        // 划词发起时记下的「翻译：原文」在重译流式期间同样保留。
+        session.turns.push(vault::Turn {
+            run_id: "7".into(),
+            mode: vault::TurnMode::Translate,
+            thinking: false,
+            anchor: Some("一段原文".into()),
+            replaces_run_id: None,
+            input: Some("翻译：一段原文".into()),
+        });
+        let html = transcript_for_live(&session, &reply("Neue Übersetzung", &[], "8", Some("正在翻译…"), None), &live);
+        assert_eq!(html.matches("class=\"user-bubble\"").count(), 1, "{html}");
+        assert!(html.contains("翻译：一段原文"), "{html}");
+        assert!(html.find("翻译：一段原文").unwrap() < html.find("Neue Übersetzung").unwrap());
     }
 
     #[test]

@@ -1137,14 +1137,17 @@ impl App {
             source: settings.translation_source(&selection.text).to_owned(),
             target: settings.translation_target(&selection.text).to_owned(),
         });
+        // 划词入口在发起时就显示默认的用户消息（「翻译：xxx」「搜索：xxx」「解释：xxx」），
+        // 这样初画和忙时不开新请求都不会缺这条输入。
+        let input = turn_input(ask, &selection.text, None).unwrap_or_default();
         let transcript = if let Some(direction) = direction.filter(|_| kind == design::PanelKind::Translate) {
             // 翻译窗初画只放原文，译文等 ask 之后随流式一起进来。
-            PanelTranscript::translating(resumed.as_ref(), "", &selection.text, direction)
+            PanelTranscript::translating(resumed.as_ref(), "", &selection.text, direction).with_input(&input)
         } else {
-            resumed.as_ref().map_or_else(
-                || PanelTranscript::from_question(&selection.text),
-                PanelTranscript::from_session,
-            )
+            match resumed.as_ref() {
+                Some(session) => PanelTranscript::from_session(session).with_input(&input),
+                None => PanelTranscript::from_question(&input),
+            }
         };
         // 正在生成时窗照开，只是不抢着发新请求：规则只管开关，不管有没有未完成的会话。
         let busy = self.live.borrow().is_some();
@@ -1318,8 +1321,8 @@ impl App {
             mode,
         );
         let anchor = mode.is_special().then(|| text.to_owned());
-        // 自然语言发起的替换型指令按设计只改卡片、不加消息；新回合才留下用户原话。
-        let input = input.filter(|_| mode.is_special() && replacing.is_none());
+        // 卡片上方那条用户消息：自然语言回合保留原话，划词等显式入口按动作补默认指令。
+        let input = turn_input(ask, text, input);
         if replacing.is_none() {
             if let Some(id) = session.as_deref() {
                 let turn = vault::Turn {
@@ -1328,7 +1331,7 @@ impl App {
                     thinking,
                     anchor: anchor.clone(),
                     replaces_run_id: None,
-                    input: input.map(str::to_owned),
+                    input,
                 };
                 let recorded = self.vault.borrow_mut().as_mut()
                     .map(|store| store.record_turn(id, &turn, vault::now_millis()));
@@ -3164,6 +3167,13 @@ impl PanelTranscript {
         Self::from_parts(session, &session.messages, &[])
     }
 
+    /// 显式入口（划词等）在发起时补一条默认的用户消息，如「翻译：xxx」。
+    fn with_input(mut self, input: &str) -> Self {
+        self.before.push_str(&full::user_message(input));
+        self.plain_before.push_str(&format!("用户：{input}\n"));
+        self
+    }
+
     fn translating(session: Option<&vault::Session>, round: &str, original: &str, direction: vault::TranslationDirection) -> Self {
         let mut transcript = session.map_or_else(Self::default, |session| {
             match session::translation_turn(session, round) {
@@ -3191,7 +3201,17 @@ impl PanelTranscript {
         replaces: Option<&str>,
     ) -> Self {
         let mut transcript = match replaces.and_then(|old| session::translation_turn(session, old)) {
-            Some((question, next)) => Self::from_parts(session, &session.messages[..question], &session.messages[next..]),
+            Some((question, next)) => {
+                let mut transcript = Self::from_parts(session, &session.messages[..question], &session.messages[next..]);
+                // 重译还是同一张卡片，流式期间保留原来的用户消息（如「翻译：xxx」）。
+                if let Some(input) = replaces.and_then(|old| session.turn(old))
+                    .and_then(|turn| turn.input.as_deref())
+                {
+                    transcript.before.push_str(&full::user_message(input));
+                    transcript.plain_before.push_str(&format!("用户：{input}\n"));
+                }
+                transcript
+            }
             None => Self::from_parts(session, &session.messages, &[]),
         };
         if mode.is_special() {
@@ -3295,6 +3315,15 @@ fn turn_thinking(full_window: bool, session: Option<bool>, mode: vault::TurnMode
         return false;
     }
     session.unwrap_or(full_window)
+}
+
+/// 卡片上方那条用户消息：自然语言回合保留用户原话；划词浮条等显式入口没有输入，
+/// 按动作生成默认指令（如「翻译：xxx」「搜索：xxx」「解释：xxx」）。
+fn turn_input(ask: chat::Ask, text: &str, typed: Option<&str>) -> Option<String> {
+    if !vault::TurnMode::from(ask).is_special() {
+        return None;
+    }
+    Some(typed.map(str::to_owned).unwrap_or_else(|| format!("{}：{}", ask.verb(), text)))
 }
 
 /// 这一轮带哪些历史：翻译、检索各自独立；解释只带最近一个问答回合；
@@ -3773,6 +3802,28 @@ mod turn_tests {
         assert!(!turn_thinking(false, None, Search));
         assert!(turn_thinking(false, Some(true), Chat));
         assert!(turn_thinking(false, Some(true), Search));
+    }
+
+    #[test]
+    fn user_message_keeps_typed_text_and_defaults_for_selection_entries() {
+        assert_eq!(
+            turn_input(chat::Ask::Translate, "一段原文", None).as_deref(),
+            Some("翻译：一段原文")
+        );
+        assert_eq!(
+            turn_input(chat::Ask::Search, "某个问题", None).as_deref(),
+            Some("搜索：某个问题")
+        );
+        assert_eq!(
+            turn_input(chat::Ask::Explain, "这句话", None).as_deref(),
+            Some("解释：这句话")
+        );
+        assert_eq!(
+            turn_input(chat::Ask::Translate, "一段原文", Some("翻译：一段原文")).as_deref(),
+            Some("翻译：一段原文"),
+            "自然语言回合照录用户原话"
+        );
+        assert_eq!(turn_input(chat::Ask::Chat, "你是谁", Some("你是谁")), None);
     }
 
     #[test]
