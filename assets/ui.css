@@ -872,9 +872,12 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 .reasoning-text:focus-visible { outline-offset: -2px; }
 .reasoning[open] > .reasoning-text { animation: fade-in var(--dur-3) var(--ease-out) both; }
 
-/* 工作链：一行一项，思考过程与工具调用按发生顺序排列。 */
+/* 工作链：一行一项，思考过程与工具调用按发生顺序排列，窄列紧凑。 */
 .work-chain {
-  margin: 0 0 10px;
+  width: fit-content;
+  min-width: 232px;
+  max-width: min(100%, 440px);
+  margin: 2px 0 10px;
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-md);
   background: var(--glass);
@@ -885,76 +888,80 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 12px;
+  gap: 10px;
+  padding: 3px 9px 2px;
   color: var(--ink-muted);
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 650;
   letter-spacing: .07em;
   text-transform: uppercase;
 }
 .work-chain-count { font-weight: 500; letter-spacing: 0; opacity: .85; }
-.work-item + .work-item { border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent); }
-.work-thinking { margin: 0; }
-.work-thinking > summary {
+.work-item + .work-item { border-top: 1px solid color-mix(in srgb, var(--line) 55%, transparent); }
+.response .work-chain .work-thinking { margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; }
+.response .work-chain .work-thinking > summary {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 12px;
+  gap: 6px;
+  min-height: 22px;
+  padding: 2px 9px;
   color: var(--ink-muted);
   font-size: 12px;
   font-weight: 500;
+  line-height: 1.5;
   cursor: pointer;
   list-style: none;
   transition: color var(--dur-2) var(--ease-out), background var(--dur-2) var(--ease-out);
 }
-.work-thinking > summary::-webkit-details-marker { display: none; }
-.work-thinking > summary:hover { color: var(--ink); background: color-mix(in srgb, var(--brand-soft) 45%, transparent); }
-.work-thinking > summary > span:nth-child(2) { flex: 1; }
-.work-thinking > summary .ico { width: 14px; height: 14px; opacity: .7; transition: transform var(--dur-3) var(--ease-out); }
-.work-thinking[open] > summary .ico { transform: rotate(180deg); }
+.response .work-chain .work-thinking > summary::-webkit-details-marker { display: none; }
+.response .work-chain .work-thinking > summary:hover { color: var(--ink); background: color-mix(in srgb, var(--brand-soft) 36%, transparent); }
+.response .work-chain .work-thinking > summary > span:nth-child(2) { flex: 1; }
+.response .work-chain .work-thinking > summary .ico { width: 13px; height: 13px; opacity: .7; transition: transform var(--dur-3) var(--ease-out); }
+.response .work-chain .work-thinking[open] > summary .ico { transform: rotate(180deg); }
 .work-dot {
   flex: none;
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: linear-gradient(140deg, var(--brand), var(--data));
-  box-shadow: 0 0 0 3px var(--brand-soft);
+  box-shadow: 0 0 0 2px var(--brand-soft);
 }
-.work-thinking .reasoning-text {
-  max-height: min(42vh, 240px);
+.response .work-chain .work-thinking .reasoning-text {
+  max-height: min(34vh, 190px);
   overflow: auto;
-  margin: 0 12px 2px;
-  padding: 8px 0 10px 15px;
-  border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  margin: 0 9px 3px 19px;
+  padding: 5px 0 6px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
   color: var(--ink-muted);
   font-size: 12px;
-  line-height: 1.65;
+  line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.work-thinking[open] > .reasoning-text { animation: fade-in var(--dur-3) var(--ease-out) both; }
-.work-tool {
+.response .work-chain .work-thinking[open] > .reasoning-text { animation: fade-in var(--dur-3) var(--ease-out) both; }
+.response .work-chain .work-tool {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 12px;
+  gap: 6px;
+  min-height: 22px;
+  padding: 2px 9px;
   color: var(--ink-muted);
   font-size: 12px;
+  line-height: 1.5;
 }
 .work-tool .work-icon { display: inline-grid; place-items: center; color: var(--brand-strong); }
-.work-tool .work-icon .ico { width: 15px; height: 15px; }
+.work-tool .work-icon .ico { width: 13px; height: 13px; }
 .work-tool .work-label { flex: 1; }
 .work-tool .work-state { display: inline-grid; place-items: center; color: var(--ink-muted); }
-.work-tool .work-state .ico { width: 14px; height: 14px; }
+.work-tool .work-state .ico { width: 12px; height: 12px; }
 .work-tool.tool-running .work-label { color: var(--ink); }
 .work-tool.tool-done .work-state { color: var(--ok); }
 .work-tool.tool-failed .work-state { color: var(--danger); }
 .work-spinner {
   display: block;
-  width: 12px;
-  height: 12px;
-  border: 2px solid color-mix(in srgb, var(--brand) 25%, transparent);
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid color-mix(in srgb, var(--brand) 25%, transparent);
   border-top-color: var(--brand);
   border-radius: 50%;
   animation: work-spin .9s linear infinite;
