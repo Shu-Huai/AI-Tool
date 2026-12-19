@@ -83,7 +83,7 @@ pub fn web_url(url: &str) -> bool {
 }
 
 /// 正文里的图片只接受 https：加载的是外部资源，链接相反可以放宽到 http。
-fn image_url(url: &str) -> bool {
+pub fn image_url(url: &str) -> bool {
     web_url(url) && reqwest::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https")
 }
 

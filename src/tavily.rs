@@ -10,6 +10,10 @@ const ENDPOINT: &str = "https://mcp.tavily.com/mcp/";
 const VERSION: &str = "2025-06-18";
 const LIMIT: usize = 512 * 1024;
 const MAX_RESULTS: usize = 20;
+const MAX_IMAGES: usize = 8;
+const MAX_QUERY_CHARS: usize = 400;
+const IMAGE_TITLE_CHARS: usize = 200;
+const IMAGE_DESCRIPTION_CHARS: usize = 300;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Source {
@@ -22,9 +26,24 @@ pub struct Source {
     pub published_date: Option<String>,
 }
 
+/// Tavily 随搜索结果返回的一张网络图片。只保留展示所需的字段。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Image {
+    #[serde(default)]
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 pub async fn search(key: &str, query: &str) -> Result<Vec<Source>, String> {
     let client = client().build().map_err(|_| "无法建立 Tavily 连接。")?;
     search_at(client, ENDPOINT, key, query).await
+}
+
+pub async fn search_images(key: &str, query: &str) -> Result<Vec<Image>, String> {
+    let client = client().build().map_err(|_| "无法建立 Tavily 连接。")?;
+    images_at(client, ENDPOINT, key, query).await
 }
 
 fn client() -> reqwest::ClientBuilder {
@@ -34,6 +53,30 @@ fn client() -> reqwest::ClientBuilder {
 }
 
 async fn search_at(client: Client, endpoint: &str, key: &str, query: &str) -> Result<Vec<Source>, String> {
+    let result = call_at(client, endpoint, key, json!({
+        "query": query.chars().take(MAX_QUERY_CHARS).collect::<String>(),
+        "max_results": MAX_RESULTS,
+        "search_depth": "advanced",
+        "include_images": false,
+        "include_raw_content": false
+    })).await?;
+    sources(result)
+}
+
+async fn images_at(client: Client, endpoint: &str, key: &str, query: &str) -> Result<Vec<Image>, String> {
+    let result = call_at(client, endpoint, key, json!({
+        "query": query.chars().take(MAX_QUERY_CHARS).collect::<String>(),
+        "max_results": 5,
+        "search_depth": "basic",
+        "include_images": true,
+        "include_image_descriptions": true,
+        "include_raw_content": false
+    })).await?;
+    images(result)
+}
+
+/// 一次 MCP 握手 + 一次 `tavily_search` 工具调用，返回工具结果的 JSON。
+async fn call_at(client: Client, endpoint: &str, key: &str, arguments: Value) -> Result<Value, String> {
     if key.trim().is_empty() {
         return Err("请先在模型与搜索中填写 Tavily API Key。".to_owned());
     }
@@ -51,10 +94,7 @@ async fn search_at(client: Client, endpoint: &str, key: &str, query: &str) -> Re
     session.post(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
     let response = session.post(json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"tavily_search","arguments":{
-            "query":query.chars().take(400).collect::<String>(),
-            "max_results":MAX_RESULTS,"search_depth":"advanced","include_images":false,"include_raw_content":false
-        }}
+        "params":{"name":"tavily_search","arguments":arguments}
     })).await?;
     let result = read_reply(response, 2).await;
     if let Some(id) = &session.id {
@@ -62,7 +102,7 @@ async fn search_at(client: Client, endpoint: &str, key: &str, query: &str) -> Re
             .header("Mcp-Session-Id", id).header("MCP-Protocol-Version", &session.version)
             .timeout(Duration::from_secs(1)).send().await;
     }
-    sources(result?)
+    result
 }
 
 struct Session<'a> {
@@ -167,6 +207,60 @@ fn sources(result: Value) -> Result<Vec<Source>, String> {
         return Err("Tavily 没有返回可引用的搜索结果。".to_owned());
     }
     Ok(found)
+}
+
+fn images(result: Value) -> Result<Vec<Image>, String> {
+    if result["isError"] == true {
+        return Err("Tavily 图片搜索未成功，请检查密钥、额度和搜索词。".to_owned());
+    }
+    let mut found = Vec::new();
+    collect_images(&result["structuredContent"], &mut found);
+    if found.is_empty() {
+        if let Some(content) = result["content"].as_array() {
+            for text in content.iter().filter_map(|item| item["text"].as_str()) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(text) {
+                    collect_images(&parsed, &mut found);
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|image| crate::render::image_url(&image.url) && seen.insert(image.url.clone()));
+    found.truncate(MAX_IMAGES);
+    for image in &mut found {
+        image.title = compact_text(&image.title).chars().take(IMAGE_TITLE_CHARS).collect();
+        image.description = compact_text(&image.description).chars().take(IMAGE_DESCRIPTION_CHARS).collect();
+    }
+    if found.is_empty() {
+        return Err("Tavily 没有返回可用的图片。".to_owned());
+    }
+    Ok(found)
+}
+
+fn collect_images(value: &Value, found: &mut Vec<Image>) {
+    if let Some(items) = value["images"].as_array() {
+        for item in items {
+            let parsed = if let Some(url) = item.as_str() {
+                Some(Image { title: String::new(), url: url.to_owned(), description: String::new() })
+            } else {
+                serde_json::from_value::<Image>(item.clone()).ok()
+            };
+            if let Some(image) = parsed {
+                if !image.url.trim().is_empty() {
+                    found.push(image);
+                }
+            }
+        }
+    }
+    if let Some(results) = value["results"].as_array() {
+        for result in results {
+            collect_images(result, found);
+        }
+    }
+}
+
+fn compact_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn parse_text(text: &str) -> Vec<Source> {
@@ -274,5 +368,58 @@ mod tests {
         let found = runtime.block_on(search_at(test_client, &endpoint, "fake-test-key", "synthetic query")).unwrap();
         server.join().unwrap();
         assert_eq!(found[0].url, "https://example.com/one");
+    }
+
+    #[test]
+    fn image_results_come_from_structured_or_json_text_and_only_keep_https_urls() {
+        let found = images(json!({"structuredContent":{"images":[
+            {"url":"https://example.com/a.png","title":"  A   title ","description":" desc "},
+            {"url":"http://example.com/plain.png","title":"http"},
+            {"url":"javascript:alert(1)","title":"bad"},
+            {"url":"https://example.com/a.png","title":"repeat"}
+        ]}})).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].url, "https://example.com/a.png");
+        assert_eq!(found[0].title, "A title");
+        assert_eq!(found[0].description, "desc");
+
+        let text = json!({"images":[{"url":"https://example.com/b.png"}, "https://example.com/c.png"]}).to_string();
+        let found = images(json!({"content":[{"type":"text","text":text}]})).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[1].title, "");
+    }
+
+    #[test]
+    fn images_keep_at_most_eight_usable_links() {
+        let list: Vec<_> = (1..=12).map(|index| json!({
+            "url": format!("https://example.com/{index}.png"), "title": "x"
+        })).collect();
+        let found = images(json!({"structuredContent":{"images":list}})).unwrap();
+        assert_eq!(found.len(), MAX_IMAGES);
+        assert_eq!(found[7].url, "https://example.com/8.png");
+        let error = images(json!({"structuredContent":{"images":[{"url":"http://example.com/bad.png"}]}})).unwrap_err();
+        assert!(error.contains("没有返回可用的图片"));
+        assert!(images(json!({"isError":true,"images":[]})).is_err());
+    }
+
+    #[test]
+    #[ignore = "需要真实密钥与网络"]
+    fn live_image_search_returns_usable_image_links() {
+        let settings = crate::settings::Settings::load_or_create().expect("应能读到配置");
+        assert!(
+            settings.search_configured(),
+            "先在 {} 里填 tavily_api_key",
+            crate::settings::Settings::path().display()
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let found = runtime.block_on(search_images(&settings.tavily_api_key, "Rust 吉祥物 Ferris"))
+            .expect("真实图片搜索应当成功");
+        assert!(!found.is_empty());
+        for image in &found {
+            assert!(crate::render::image_url(&image.url), "图片地址必须是 https：{}", image.url);
+        }
+        for (index, image) in found.iter().enumerate() {
+            eprintln!("{}. {} — {}", index + 1, image.title, image.url);
+        }
     }
 }

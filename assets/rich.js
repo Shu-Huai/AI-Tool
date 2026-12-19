@@ -45,20 +45,81 @@
     charts=live;
   }
 
+  function cssColor(token){
+    var probe=document.createElement('span');
+    probe.style.cssText='position:absolute;visibility:hidden;pointer-events:none;color:var('+token+')';
+    if(document.body){ document.body.appendChild(probe); }
+    var value=probe?getComputedStyle(probe).color:'';
+    if(probe&&probe.parentNode){ probe.parentNode.removeChild(probe); }
+    return value||'';
+  }
+
   function ensureMermaid(){
     if(!window.mermaid||typeof window.mermaid.render!=='function'){ return null; }
-    var theme=isDark()?'dark':'default';
-    if(window.__richMermaidTheme!==theme){
+    var dark=isDark();
+    if(window.__richMermaidTheme!==dark){
       try{
+        /* 用 Aurora Glass 的令牌给 Mermaid 的 base 主题配色；令牌是 light-dark()，
+         * 必须借助探针元素让浏览器解析成当前主题的具体颜色。 */
+        var brand=cssColor('--brand');
+        var brandStrong=cssColor('--brand-strong');
+        var brandSoft=cssColor('--brand-soft');
+        var surface=cssColor('--surface');
+        var raised=cssColor('--surface-raised');
+        var ink=cssColor('--ink');
+        var muted=cssColor('--ink-muted');
+        var line=cssColor('--line');
+        var lineStrong=cssColor('--line-strong');
+        var data=cssColor('--data');
+        var dataSoft=cssColor('--data-soft');
         window.mermaid.initialize({
           startOnLoad:false,
           securityLevel:'strict',
-          theme:theme,
+          theme:'base',
           htmlLabels:false,
-          flowchart:{htmlLabels:false},
-          fontFamily:'"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif'
+          fontFamily:'"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif',
+          flowchart:{htmlLabels:false,useMaxWidth:true,padding:14,nodeSpacing:44,rankSpacing:52},
+          sequence:{useMaxWidth:true,actorMargin:36,messageMargin:32},
+          themeVariables:{
+            darkMode:dark,
+            background:surface,
+            fontFamily:'"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif',
+            fontSize:'14px',
+            primaryColor:brandSoft,
+            primaryTextColor:ink,
+            primaryBorderColor:brand,
+            secondaryColor:raised,
+            secondaryTextColor:ink,
+            secondaryBorderColor:lineStrong,
+            tertiaryColor:dataSoft,
+            tertiaryTextColor:ink,
+            tertiaryBorderColor:data,
+            lineColor:lineStrong,
+            textColor:ink,
+            clusterBkg:raised,
+            clusterBorder:line,
+            edgeLabelBackground:surface,
+            noteBkgColor:raised,
+            noteTextColor:ink,
+            noteBorderColor:lineStrong,
+            actorBkg:brandSoft,
+            actorBorder:brand,
+            actorTextColor:ink,
+            actorLineColor:lineStrong,
+            signalColor:muted,
+            signalTextColor:ink,
+            labelBoxBkgColor:raised,
+            labelBoxBorderColor:lineStrong,
+            labelTextColor:ink,
+            loopTextColor:ink,
+            activationBkgColor:brandSoft,
+            activationBorderColor:brand,
+            sequenceNumberColor:ink,
+            titleColor:brandStrong,
+            mainBkg:brandSoft
+          }
         });
-        window.__richMermaidTheme=theme;
+        window.__richMermaidTheme=dark;
       }catch(e){ return null; }
     }
     return window.mermaid;
