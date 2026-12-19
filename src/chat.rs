@@ -85,6 +85,12 @@ const RICH_MEDIA: &str = "可以用图文并茂的方式回答：\
     需要流程、结构、关系、时间线等示意图时，用 ```mermaid 围栏给出 Mermaid 源码（如 flowchart TD、sequenceDiagram、timeline），节点文字尽量加引号。\
     图片用 Markdown 的 ![说明](https://…) 展示，只写真实可访问的 https 地址，不要编造地址。\
     普通代码仍用带语言名的围栏；只在内容确实需要时使用图表、示意图或图片。\
+    需要突出重点或更清楚地组织回答时，可以少量使用这些结构（普通段落仍是主体，不要每段都套）：\
+    - 提示块：> [!NOTE]（说明）、> [!TIP]（提示）、> [!IMPORTANT]（重要）、> [!WARNING]（注意）、> [!DANGER]（警示），下一行起每行前加 > 写正文；同一个回答里建议不要超过 2 个。\
+    - 关键数字卡：```stats 围栏，JSON 为 {\"items\":[{\"label\":\"…\",\"value\":\"…\",\"note\":\"…\",\"tone\":\"brand|positive|warning|negative\"}]}，1–6 项；label/value 不超过 20 个字，note 可省略，tone 可省略。\
+    - 步骤：```steps 围栏，JSON 为 {\"steps\":[{\"title\":\"…\",\"body\":\"…\",\"state\":\"done|current|todo\"}]}，1–8 步；title 必填，body/state 可省略。\
+    - 对比：```compare 围栏，JSON 为 {\"left\":{\"title\":\"…\",\"points\":[\"…\"]},\"right\":{\"title\":\"…\",\"points\":[\"…\"]},\"verdict\":\"…\"}，每侧 1–6 个要点，verdict 可省略。\
+    这些围栏内只写合法 JSON（用双引号，不要注释、尾逗号或 Markdown），字段里不要写 HTML 或 Markdown；只使用上面出现过的字段和取值。结构块渲染失败时会自动显示原文，不需要在正文里再解释一遍。\
     不要输出可执行脚本、内联事件或上述围栏之外的原始 HTML。";
 const IMAGE_GUIDANCE: &str = "你可以用 image_search 工具查找公开图片。用户要配图，或图片能明显帮助理解时，\
     先用该工具搜索具体主题；从返回结果中选 1–4 张最合适的，用 Markdown 图片 ![说明](url) 放到回答中，\
@@ -1433,6 +1439,9 @@ mod tests {
             assert!(system.contains("```chart"), "{ask:?}: {system}");
             assert!(system.contains("```mermaid"), "{ask:?}: {system}");
             assert!(system.contains("![说明](https://"), "{ask:?}: {system}");
+            for marker in ["[!NOTE]", "```stats", "```steps", "```compare"] {
+                assert!(system.contains(marker), "{ask:?}: missing {marker}");
+            }
         }
         let (system, _) = messages(Ask::Translate, "x", &settings);
         assert!(!system.contains("```chart"));

@@ -3044,6 +3044,186 @@ mod webview_tests {
             assert_eq!(value["state"], "ready", "chart 围栏块没有渲染成功：{inner}");
         }
     }
+
+    /// 提示块与三个 JSON 卡片走同一条本地渲染路径：合法块变 ready，坏 JSON
+    /// 回退原文，字段截断/类型规则由 rich.js 的单元测试覆盖，这里确认真实
+    /// WebView2 里 DOM 确实生成、回退文案确实可见。
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_renders_callouts_and_cards() {
+        let markdown = r#"> [!TIP] 自定义标题
+> 正文有 **加粗** 与 `code`。
+
+```stats
+{"items":[{"label":"延迟","value":42,"note":"毫秒","tone":"positive"},{"label":"错误率","value":"0.2%","tone":"warning","note":"<script>window.__richXss=1</script>"}]}
+```
+
+```stats
+{"items":[null,{"label":"甲","value":"1","note":5,"tone":"purple"},{"label":"乙","value":"2"},{"label":"丙","value":"3"},{"label":"丁","value":"4"},{"label":"戊","value":"5"},{"label":"己","value":"6"},{"label":"庚","value":"7"}]}
+```
+
+```steps
+{"steps":[{"title":"读取配置","state":"done"},{"title":"发送请求","body":"携带鉴权","state":"current"},{"title":"保存结果"}]}
+```
+
+```steps
+{"steps":[{"title":""},{"title":"一"},{"title":"二","state":"bogus"},{"title":"三"},{"title":"四"},{"title":"五"},{"title":"六"},{"title":"七"},{"title":"八"},{"title":"九"},{"title":"十"}]}
+```
+
+```compare
+{"left":{"title":"方案 A","points":["简单","快速"]},"right":{"title":"方案 B","points":["灵活"]},"verdict":"按需选择"}
+```
+
+```compare
+{"left":{"title":"方案 A","points":"简单"},"right":{"title":"方案 B","points":["灵活"]}}
+```
+
+```stats
+{"items":[{"label":"坏"}]}
+```
+"#;
+        let md = render::cited_markdown(markdown, &[]);
+        let conversation = full::reply(&md, &[], "rich-run", None, None);
+        let html = design::chat_page(&design::ChatPage {
+            model: "test",
+            history: "",
+            title: "样式测试",
+            conversation: &conversation,
+            hint: "",
+        });
+        unsafe {
+            let window = create_window(
+                WS_EX_TOOLWINDOW, w!("STATIC"), "AI Tool rich blocks test", WS_POPUP,
+                [0, 0, 760, 900], null_mut(),
+            ).expect("创建隐藏测试窗口");
+            let view = build_view(window, &html, 760, 900, "full").expect("创建 WebView2");
+            let probe = r#"(() => {
+              const figures=[...document.querySelectorAll('figure.rich-block')];
+              const ready=figures.filter(f=>f.getAttribute('data-rich-state')==='ready').length;
+              const failed=figures.filter(f=>f.getAttribute('data-rich-state')==='failed').length;
+              const root=document.getElementById('content');
+              if(!window.__richTestStarted && document.readyState!=='loading' && figures.length===7 && root &&
+                 typeof window.enhanceRich==='function' &&
+                 typeof (window.hljs && window.hljs.highlightElement)==='function'){
+                window.__richTestStarted=true;
+                window.enhanceRich(root);
+              }
+              const callout=document.querySelector('.callout');
+              return JSON.stringify({
+                ready: ready,
+                failed: failed,
+                callout: !!callout && callout.classList.contains('callout-tip'),
+                calloutTitle: callout ? callout.querySelector('.callout-head').textContent : '',
+                calloutBody: callout ? callout.querySelector('.callout-body').textContent : '',
+                xss: !!window.__richXss,
+                scriptInside: document.querySelectorAll('.stat-card script').length,
+                blocks: figures.map(f=>({
+                  kind: f.getAttribute('data-rich'),
+                  state: f.getAttribute('data-rich-state'),
+                  labels: [...f.querySelectorAll('.stat-label')].map(e=>e.textContent),
+                  values: [...f.querySelectorAll('.stat-value')].map(e=>e.textContent),
+                  tones: [...f.querySelectorAll('.stat-card')].map(e=>e.getAttribute('data-tone')),
+                  notes: [...f.querySelectorAll('.stat-note')].map(e=>e.textContent),
+                  steps: [...f.querySelectorAll('.step-item')].map(e=>e.getAttribute('data-state')),
+                  titles: [...f.querySelectorAll('.step-title')].map(e=>e.textContent),
+                  sides: f.querySelectorAll('.compare-side').length,
+                  verdict: f.querySelector('.compare-verdict') ? f.querySelector('.compare-verdict').textContent : '',
+                  fallback: f.querySelector('.rich-fallback') ? f.querySelector('.rich-fallback').textContent : ''
+                }))
+              });
+            })()"#;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut result = String::new();
+            while Instant::now() < deadline {
+                let (send, receive) = mpsc::channel();
+                view.evaluate_script_with_callback(probe, move |value| {
+                    let _ = send.send(value);
+                }).expect("读取实际 WebView2 DOM");
+                let next_poll = Instant::now() + Duration::from_millis(100);
+                while Instant::now() < next_poll {
+                    let mut message: MSG = zeroed();
+                    while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                    if let Ok(value) = receive.try_recv() {
+                        result = value;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if !result.is_empty() {
+                    let inner = serde_json::from_str::<String>(&result).unwrap_or_default();
+                    if serde_json::from_str::<serde_json::Value>(&inner).is_ok_and(|value| {
+                        value["ready"] == 5 && value["failed"] == 2
+                    }) {
+                        break;
+                    }
+                }
+            }
+            drop(view);
+            DestroyWindow(window);
+            let inner = serde_json::from_str::<String>(&result).unwrap_or_default();
+            let value: serde_json::Value =
+                serde_json::from_str(&inner).unwrap_or(serde_json::Value::Null);
+            assert_eq!(value["ready"], 5, "合法卡片没有全部渲染成功：{inner}");
+            assert_eq!(value["failed"], 2, "坏 JSON 没有进入回退状态：{inner}");
+            assert_eq!(value["callout"], true, "提示块没有生成：{inner}");
+            assert_eq!(value["calloutTitle"], "自定义标题", "提示块标题不对：{inner}");
+            assert_eq!(value["xss"], false, "字段文本被当成脚本执行了：{inner}");
+            assert_eq!(value["scriptInside"], 0, "字段文本被当成 HTML 插入了：{inner}");
+            assert!(
+                value["calloutBody"].as_str().unwrap_or_default().contains("正文有 加粗 与 code。"),
+                "提示块正文丢失：{inner}"
+            );
+            let blocks = value["blocks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let kinds: Vec<&str> = blocks.iter().map(|b| b["kind"].as_str().unwrap_or("")).collect();
+            assert_eq!(
+                kinds,
+                vec!["stats", "stats", "steps", "steps", "compare", "compare", "stats"],
+                "富内容块没有按顺序渲染：{inner}"
+            );
+            let none = blocks.len() != 7;
+            assert!(!none, "富内容块数量不对：{inner}");
+            if none { return; }
+            assert_eq!(blocks[0]["values"], serde_json::json!(["42", "0.2%"]), "{inner}");
+            assert_eq!(blocks[0]["tones"], serde_json::json!(["positive", "warning"]), "{inner}");
+            assert_eq!(
+                blocks[0]["notes"],
+                serde_json::json!(["毫秒", "<script>window.__richXss=1</script>"]),
+                "字段文本应按字面展示：{inner}"
+            );
+            // 过滤无效项后再取上限 6；note 类型错误忽略、未知 tone 退回 brand。
+            assert_eq!(blocks[1]["labels"], serde_json::json!(["甲", "乙", "丙", "丁", "戊", "己"]), "{inner}");
+            assert_eq!(
+                blocks[1]["tones"],
+                serde_json::json!(["brand", "brand", "brand", "brand", "brand", "brand"]),
+                "{inner}"
+            );
+            assert_eq!(
+                blocks[2]["titles"],
+                serde_json::json!(["读取配置", "发送请求", "保存结果"]),
+                "{inner}"
+            );
+            assert_eq!(blocks[2]["steps"], serde_json::json!(["done", "current", "todo"]), "{inner}");
+            // 空标题与必填项无效先跳过；未知 state 退回 todo；有效项超过 8 才截断。
+            assert_eq!(blocks[3]["titles"].as_array().map(Vec::len), Some(8), "{inner}");
+            assert_eq!(
+                blocks[3]["steps"],
+                serde_json::json!(["todo", "todo", "todo", "todo", "todo", "todo", "todo", "todo"]),
+                "{inner}"
+            );
+            assert_eq!(blocks[4]["sides"], 2, "对比卡片缺少两侧：{inner}");
+            assert_eq!(blocks[4]["verdict"], "按需选择", "对比结论没有生成：{inner}");
+            assert_eq!(blocks[5]["state"], "failed", "points 非数组的对比卡应回退：{inner}");
+            assert_eq!(blocks[5]["sides"], 0, "无效对比卡不应留下半张卡：{inner}");
+            assert_eq!(blocks[6]["state"], "failed", "坏 JSON 的 stats 应回退：{inner}");
+            assert!(
+                blocks[6]["fallback"].as_str().unwrap_or_default().contains("坏"),
+                "坏 JSON 的原文没有作为回退留下：{inner}"
+            );
+        }
+    }
 }
 
 impl Panel {
