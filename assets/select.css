@@ -1,4 +1,5 @@
-/* Shared by the desktop WebView and the interactive prototype. */
+/* Shared by the desktop WebView and the interactive prototype.
+   Aurora Glass：只引用 ui.css 的令牌，不再有裸色。 */
 .select-wrap {
   position: relative;
   display: inline-grid;
@@ -9,30 +10,44 @@
 .field .select-wrap { display: grid; }
 .select-wrap > select {
   appearance: none;
+  -webkit-appearance: none;
   inline-size: 100%;
   min-inline-size: 0;
-  min-block-size: 32px;
-  padding: 4px 30px 4px 10px;
-  border: 1px solid var(--field, var(--line));
-  border-radius: 7px;
-  background: var(--surface);
+  min-block-size: 36px;
+  padding: 7px 32px 7px 11px;
+  border: 1px solid var(--field-border);
+  border-radius: var(--radius-md);
+  background: var(--field-bg);
   color: var(--ink);
   font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
   text-overflow: ellipsis;
   cursor: pointer;
+  caret-color: var(--brand);
+  transition: border-color var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out),
+    background var(--dur-2) var(--ease-out);
+}
+.select-wrap > select:hover { border-color: var(--field-border-hover); }
+.select-wrap > select:focus-visible {
+  outline: none;
+  border-color: color-mix(in srgb, var(--brand) 55%, var(--field-border));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 14%, transparent);
 }
 .select-wrap > select:disabled {
-  background: var(--sidebar);
-  color: var(--muted);
-  cursor: default;
+  background: var(--surface-sunken);
+  color: var(--ink-muted);
+  opacity: .6;
+  cursor: not-allowed;
 }
 .select-wrap > .ico {
   position: absolute;
-  inline-size: 14px;
-  block-size: 14px;
-  inset-inline-end: 9px;
-  color: var(--muted);
+  inline-size: 13px;
+  block-size: 13px;
+  inset-inline-end: 10px;
+  color: var(--ink-muted);
   pointer-events: none;
+  transition: transform var(--dur-3) var(--ease-out), color var(--dur-2) var(--ease-out);
 }
 .select-wrap > select:disabled + .ico { opacity: .6; }
 
@@ -40,10 +55,11 @@
   .select-wrap > select, .select-wrap > select::picker(select) { appearance: base-select; }
   .select-wrap > select::picker-icon { display: none; }
   .select-wrap > select:open {
-    border-color: var(--primary);
+    border-color: color-mix(in srgb, var(--brand) 45%, var(--field-border));
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 14%, transparent);
   }
   .select-wrap > select:open + .ico {
-    color: var(--primary-strong);
+    color: var(--brand-strong);
     transform: rotate(180deg);
   }
   .select-wrap > select::picker(select) {
@@ -52,46 +68,45 @@
     min-inline-size: 0;
     max-inline-size: calc(100dvw - 16px);
     max-block-size: min(264px, 48dvh);
-    margin-block: 5px;
-    padding: 4px;
+    margin-block: 6px;
+    padding: 6px;
     overflow: auto;
     overscroll-behavior: contain;
-    scrollbar-width: thin;
-    scrollbar-color: var(--scroll-thumb, var(--field)) transparent;
-    border: 1px solid var(--field, var(--line));
-    border-radius: 10px;
-    background: var(--glass, var(--surface));
-    backdrop-filter: blur(16px);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-lg);
+    background: var(--glass-strong);
+    backdrop-filter: blur(24px) saturate(130%);
     color: var(--ink);
-    box-shadow: var(--elevation-popup, 0 6px 22px color-mix(in srgb, var(--ink) 14%, transparent));
+    box-shadow: var(--shadow-3), inset 0 1px 0 var(--glass-highlight);
   }
   .select-wrap option {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 7px;
-    min-block-size: 30px;
-    padding: 4px 8px;
-    border-radius: 6px;
+    gap: 8px;
+    min-block-size: 32px;
+    padding: 6px 9px;
+    border-radius: var(--radius-xs);
+    font-size: 12.5px;
     overflow-wrap: anywhere;
+    transition: background var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
   }
   .select-wrap option:enabled:hover, .select-wrap option:focus-visible {
-    background: var(--accent-surface, var(--sidebar));
+    background: var(--field-bg);
+    outline: none;
   }
   .select-wrap option:focus-visible {
-    outline: 1px solid var(--primary);
-    outline-offset: -1px;
+    background: var(--field-bg);
+    color: var(--ink);
+    box-shadow: 0 0 0 2px var(--focus) inset;
   }
   .select-wrap option:checked {
-    background: var(--primary-soft);
-    color: var(--primary-strong);
+    background: var(--brand-soft);
+    color: var(--brand-strong);
+    font-weight: 600;
   }
-  .select-wrap option:disabled {
-    color: var(--muted);
-    cursor: default;
-  }
-  .select-wrap option::checkmark { display: none; }
-  .select-wrap option:checked::checkmark {
+  .select-wrap option:disabled { color: var(--ink-faint); cursor: not-allowed; }
+  .select-wrap option::checkmark {
     content: "";
     display: block;
     order: 1;
@@ -101,6 +116,8 @@
     background-color: currentColor;
     mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='m5 12 4 4L19 6' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
   }
+  .select-wrap option:not(:checked)::checkmark { display: none; }
+
   @media (forced-colors: active) {
     .select-wrap option:checked {
       border: 1px solid Highlight;
@@ -110,4 +127,12 @@
       forced-color-adjust: none;
     }
   }
+}
+
+@media (forced-colors: active) {
+  .select-wrap > select {
+    appearance: auto !important;
+    -webkit-appearance: auto !important;
+  }
+  .select-wrap > .ico { display: none; }
 }
