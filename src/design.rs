@@ -201,6 +201,52 @@ fn composer(label: &str, hint: &str, thinking: bool) -> String {
 
 const COMMON_SCRIPT: &str = r#"
 function post(value){ ipc.postMessage(JSON.stringify(value)); }
+(function(){
+  var seen=new Set();
+  function collect(root,mode){
+    if(!root||!root.querySelectorAll){ return; }
+    var fresh=new Set(), nodes=[];
+    root.querySelectorAll('[data-run]').forEach(function(node){
+      var run=node.getAttribute('data-run');
+      if(!run){ return; }
+      if(!seen.has(run)){ fresh.add(run); }
+      seen.add(run);
+      nodes.push(node);
+    });
+    if(mode==='new'&&fresh.size){
+      nodes.forEach(function(node){
+        if(!fresh.has(node.getAttribute('data-run'))){ return; }
+        node.classList.add('is-new');
+        node.addEventListener('animationend',function(){ node.classList.remove('is-new'); },{once:true});
+      });
+    }
+  }
+  window.markNewRuns=function(root){ collect(root,'new'); };
+  window.rememberRuns=function(root){ collect(root,'seen'); };
+  collect(document,'seen');
+  var reduced=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if(!reduced&&window.matchMedia&&window.matchMedia('(hover: hover)').matches){
+    var raf=0, gx=0, gy=0, lit=false, root=document.documentElement;
+    function show(){
+      raf=0;
+      root.style.setProperty('--px',gx+'px');
+      root.style.setProperty('--py',gy+'px');
+      root.classList.toggle('pointer-glow',lit);
+    }
+    function schedule(){
+      if(!raf){ raf=window.requestAnimationFrame(show); }
+    }
+    document.addEventListener('pointermove',function(event){
+      if(event.pointerType!=='mouse'){ return; }
+      gx=event.clientX;
+      gy=event.clientY;
+      lit=true;
+      schedule();
+    },{passive:true});
+    document.documentElement.addEventListener('mouseleave',function(){ lit=false; schedule(); });
+    window.addEventListener('blur',function(){ lit=false; schedule(); });
+  }
+})();
 function bindComposer(){
   var draft=document.getElementById('draft');
   var composer=document.getElementById('composer');
@@ -344,6 +390,7 @@ function followUpdate(scroller,content,html,force,resetSources){
     });
   }
   content.innerHTML=html;
+  if(resetSources){ window.rememberRuns(content); } else { window.markNewRuns(content); }
   if(expanded.size||focusedRun!==null){
     content.querySelectorAll('details[data-source-run]').forEach(function(details){
       if(expanded.has(details.dataset.sourceRun)){ details.open=expanded.get(details.dataset.sourceRun); }
@@ -525,6 +572,7 @@ const CHAT_SCRIPT: &str = r#"(function(){
     var template=document.createElement('template');
     template.innerHTML=html;
     content.insertBefore(template.content,content.firstChild);
+    window.rememberRuns(content);
     if(window.enhanceRich){ window.enhanceRich(content); }
     feed.scrollTop=content.scrollHeight-distance;
     olderPending=false;
