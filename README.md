@@ -25,7 +25,8 @@
 | [技术设计](docs/技术设计.md) | 当前 Rust 代码结构、会话与模型流的目标架构 |
 | [WebDAV 同步设计](docs/WebDAV同步设计.md) | 版本、离线改动、冲突合并和条件写入 |
 | [开发交接](docs/开发交接.md) | 构建、复测、代码入口和后续开发顺序 |
-| [界面原型](docs/ui-prototype/README.md) | 可点击的桌面原型、11 张界面图和实现参考 |
+| [界面原型（旧版）](docs/ui-prototype/README.md) | 改版前的可点击桌面原型、11 张界面图和实现参考 |
+| [Aurora Glass 视觉规范](docs/superpowers/specs/2026-12-20-aurora-glass-design.md) | 现行界面的配色、玻璃层级、动效与组件规格 |
 | [历史实验记录](原型验证.md) | 测试过程、证据以及已撤销的试验 |
 
 ## 从源码构建
