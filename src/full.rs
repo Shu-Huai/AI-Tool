@@ -958,7 +958,8 @@ fn work_chain(
     }
     format!(
         "<div class=\"work-chain\" data-work-run=\"{run}\">\
-         <div class=\"work-chain-head\"><span>工作链</span><span class=\"work-chain-count\">{count} 项</span></div>{rows}</div>",
+         <div class=\"work-chain-head\"><span>工作链</span><span class=\"work-chain-count\">{count} 项</span></div>\
+         <div class=\"work-chain-body\">{rows}</div></div>",
         run = escape(run),
     )
 }
