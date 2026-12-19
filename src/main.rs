@@ -1392,6 +1392,8 @@ impl App {
             panel.session_id.replace(session.clone());
             if ask == chat::Ask::Translate && replacing.is_none() {
                 panel.translation_round.replace(Some(run_id.clone()));
+                // 小窗里新发起的翻译会成为最新那张卡；下拉框和换语言指令都跟着它走。
+                panel.source.replace(text.to_owned());
             }
             let transcript = if mode.is_special() || replacing.is_some() {
                 match loaded.as_ref() {
@@ -1932,8 +1934,13 @@ impl App {
                     return;
                 };
                 let entry = panel.kind.get().entry();
-                // 划词结果窗里的整句换语言指令仍直接重译，不用等分类。
+                // 划词结果窗里的整句换语言指令只在上一轮就是翻译时直接重译；中间聊过别的，
+                // 就交给主模型按普通对话回答，不去改写更早的卡片。
+                let previous_is_translate = panel.session_id.borrow().as_deref()
+                    .and_then(|id| self.load_session(id))
+                    .is_some_and(|session| intent::previous_turn_is_translate(Some(&session)));
                 if entry == vault::Entry::Translate && uploads.is_empty()
+                    && previous_is_translate
                     && !panel.source.borrow().trim().is_empty()
                 {
                     if let Some(language) = settings::requested_translation_language(text) {
