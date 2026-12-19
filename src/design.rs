@@ -389,7 +389,28 @@ function followUpdate(scroller,content,html,force,resetSources){
       }
     });
   }
+  /* 流式期间这整段 innerHTML 每来一批增量就换一次。已经画好的富内容块不能跟着
+     被丢掉：同一类富内容、fallback 原文相同的块，把旧的已渲染节点搬到新位置复用
+     （ECharts 实例挂在节点上，搬走后仍有效）。切会话等整页切换不沿用。 */
+  var reused=new Map();
+  if(!force){
+    content.querySelectorAll('figure.rich-block[data-rich-state="ready"]').forEach(function(block){
+      var code=block.querySelector('.rich-fallback code');
+      var key=(block.getAttribute('data-rich')||'')+'\u0000'+(code?code.textContent:'');
+      var list=reused.get(key);
+      if(!list){ list=[]; reused.set(key,list); }
+      list.push(block);
+    });
+  }
   content.innerHTML=html;
+  if(reused.size){
+    content.querySelectorAll('figure.rich-block').forEach(function(block){
+      var code=block.querySelector('.rich-fallback code');
+      var key=(block.getAttribute('data-rich')||'')+'\u0000'+(code?code.textContent:'');
+      var list=reused.get(key);
+      if(list&&list.length&&block.parentNode){ block.parentNode.replaceChild(list.shift(),block); }
+    });
+  }
   if(resetSources){ window.rememberRuns(content); } else { window.markNewRuns(content); }
   if(expanded.size||focusedRun!==null){
     content.querySelectorAll('details[data-source-run]').forEach(function(details){

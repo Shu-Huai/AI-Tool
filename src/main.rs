@@ -3087,6 +3087,118 @@ mod webview_tests {
         }
     }
 
+    /// 流式输出期间不应等整轮结束才画富内容：已完整的 JSON 块在新增量到达时立刻
+    /// 渲染；之后每批增量用节点复用保住已渲染的图表，ECharts 实例不能被重建。
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_renders_rich_blocks_while_a_response_is_still_streaming() {
+        let chart = r#"{"xAxis":{"type":"category","data":["A","B"]},"yAxis":{"type":"value"},"series":[{"type":"bar","data":[1,2]}]}"#;
+        let stats = r#"{"items":[{"label":"延迟","value":"42 ms","tone":"positive"}]}"#;
+        let head = format!("```chart\n{chart}\n```\n\n第一段后续文字。");
+        let with_stats = format!("{head}\n\n```stats\n{stats}\n```\n\n第二段后续文字。");
+        let tail = format!("{head}\n\n```stats\n{stats}\n```\n\n第二段后续文字，还在继续输出……");
+        let reply = |markdown: &str| {
+            full::reply(&render::cited_markdown(markdown, &[]), &[], "stream-run", None, None)
+        };
+        let html = design::chat_page(&design::ChatPage {
+            model: "test",
+            history: "",
+            title: "流式富内容测试",
+            conversation: &reply(&format!("```chart\n{chart}\n```")),
+            hint: "",
+        });
+        let second = serde_json::json!(reply(&head));
+        let third = serde_json::json!(reply(&with_stats));
+        let fourth = serde_json::json!(reply(&tail));
+        let probe = r#"(() => {
+  const content=document.getElementById('content');
+  const libs=typeof (window.echarts && window.echarts.init)==='function' &&
+    typeof window.enhanceRich==='function' && typeof window.setTranscript==='function';
+  if(!libs) return JSON.stringify({ready:false});
+  if(window.__streamTestResult) return JSON.stringify(window.__streamTestResult);
+  window.enhanceRich(content);
+  const figure=() => content.querySelector('figure.rich-block[data-rich="chart"]');
+  const body=() => { const node=figure(); return node?node.querySelector('.rich-body'):null; };
+  const state=() => { const node=figure(); return node?node.getAttribute('data-rich-state'):''; };
+  const stats=() => content.querySelector('figure.rich-block[data-rich="stats"]');
+  const instance=window.echarts.getInstanceByDom(body());
+  const initial={state:state(),instance:!!instance};
+  const same=() => !!instance && window.echarts.getInstanceByDom(body())===instance;
+  window.setTranscript(__SECOND__);
+  const afterText={state:state(),same:same()};
+  window.setTranscript(__THIRD__);
+  const afterStats={
+    stats:stats()?stats().getAttribute('data-rich-state'):'',
+    value:stats()&&stats().querySelector('.stat-value')?stats().querySelector('.stat-value').textContent:'',
+    chart:state(),
+    same:same()
+  };
+  window.setTranscript(__FOURTH__);
+  const last={
+    stats:stats()?stats().getAttribute('data-rich-state'):'',
+    chart:state(),
+    same:same()
+  };
+  window.__streamTestResult={initial:initial,afterText:afterText,afterStats:afterStats,last:last};
+  return JSON.stringify(window.__streamTestResult);
+})()"#
+            .replace("__SECOND__", &second.to_string())
+            .replace("__THIRD__", &third.to_string())
+            .replace("__FOURTH__", &fourth.to_string());
+        unsafe {
+            let window = create_window(
+                WS_EX_TOOLWINDOW, w!("STATIC"), "AI Tool streaming rich test", WS_POPUP,
+                [0, 0, 760, 760], null_mut(),
+            ).expect("创建隐藏测试窗口");
+            let view = build_view(window, &html, 760, 760, "full").expect("创建 WebView2");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut result = String::new();
+            while Instant::now() < deadline {
+                let (send, receive) = mpsc::channel();
+                view.evaluate_script_with_callback(&probe, move |value| {
+                    let _ = send.send(value);
+                }).expect("读取实际 WebView2 DOM");
+                let next_poll = Instant::now() + Duration::from_millis(100);
+                while Instant::now() < next_poll {
+                    let mut message: MSG = zeroed();
+                    while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                    if let Ok(value) = receive.try_recv() {
+                        result = value;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if result.contains("afterStats") {
+                    let inner = serde_json::from_str::<String>(&result).unwrap_or_default();
+                    if serde_json::from_str::<serde_json::Value>(&inner)
+                        .is_ok_and(|value| value["last"].is_object())
+                    {
+                        break;
+                    }
+                }
+            }
+            drop(view);
+            DestroyWindow(window);
+            let inner = serde_json::from_str::<String>(&result).unwrap_or_default();
+            let value: serde_json::Value =
+                serde_json::from_str(&inner).unwrap_or(serde_json::Value::Null);
+            assert_eq!(value["initial"]["state"], "ready", "初始图表没有就绪：{inner}");
+            assert_eq!(value["initial"]["instance"], true, "图表没有 ECharts 实例：{inner}");
+            assert_eq!(value["afterText"]["state"], "ready", "后续增量到达后已渲染的图表不能被换回 pending：{inner}");
+            assert_eq!(value["afterText"]["same"], true, "后续增量不应销毁并重建已经画好的 ECharts 实例：{inner}");
+            assert_eq!(value["afterStats"]["stats"], "ready", "流式期间新完成的 stats 块应立即渲染，而不是等整轮结束：{inner}");
+            assert_eq!(value["afterStats"]["value"], "42 ms", "stats 卡片应已产生实际 DOM：{inner}");
+            assert_eq!(value["afterStats"]["chart"], "ready", "已有图表在新增块到达后仍应保持已渲染：{inner}");
+            assert_eq!(value["afterStats"]["same"], true, "复用节点后图表实例应保持不变：{inner}");
+            assert_eq!(value["last"]["stats"], "ready", "继续流式输出时 stats 卡片不应闪回 pending：{inner}");
+            assert_eq!(value["last"]["chart"], "ready", "{inner}");
+            assert_eq!(value["last"]["same"], true, "继续流式输出不应重建图表：{inner}");
+        }
+    }
+
     /// 提示块与三个 JSON 卡片走同一条本地渲染路径：合法块变 ready，坏 JSON
     /// 回退原文；边界样本在这里核对截断与类型规则，真实 WebView2 里
     /// DOM 确实生成、回退文案确实可见。

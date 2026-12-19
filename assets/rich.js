@@ -7,6 +7,7 @@
 (function(){
   'use strict';
   var charts=[], seq=0, timer=0, queued=null, resizeTimer=0;
+  var mermaidCache={}, mermaidRenders={};
 
   function isDark(){
     var root=document.documentElement;
@@ -90,6 +91,40 @@
     /* 控制字符（C0/C1）按空白处理，与 Rust 字段的 split_whitespace 对齐。 */
     var cleaned=String(value).replace(/[\u0000-\u001F\u007F-\u009F]/g,' ').replace(/\s+/g,' ').trim();
     return Array.from(cleaned).slice(0,limit).join('');
+  }
+
+  function richSource(block){
+    var code=block.querySelector('.rich-fallback code');
+    return code?code.textContent:'';
+  }
+
+  function completeJson(source){
+    try{ JSON.parse(source); return true; }catch(e){ return false; }
+  }
+
+  function hasFollowingContent(block){
+    var current=block;
+    while(current&&current.parentElement&&!current.parentElement.classList.contains('answer-text')){
+      if(current.nextElementSibling){ return true; }
+      current=current.parentElement;
+    }
+    return !!(current&&current.nextElementSibling);
+  }
+
+  /* 流式期间可安全渲染的条件：JSON 块必须已能完整解析（合法 JSON 的结尾就是它的
+   * 结尾）；mermaid 没有可靠的结束标记，只在它后面已经出现内容时认为围栏闭合。
+   * 未满足时保持 pending，继续显示原文，不标记失败。 */
+  function blockIsComplete(block){
+    var kind=block.getAttribute('data-rich');
+    if(kind==='chart'||kind==='stats'||kind==='steps'||kind==='compare'){ return completeJson(richSource(block)); }
+    if(kind==='mermaid'){ return hasFollowingContent(block); }
+    return false;
+  }
+
+  function hasCompleteCandidate(root){
+    var blocks=root.querySelectorAll('figure.rich-block[data-rich-state="pending"]');
+    for(var i=0;i<blocks.length;i++){ if(blockIsComplete(blocks[i])){ return true; } }
+    return false;
   }
 
   function mergeColors(target,defaults){
@@ -283,30 +318,55 @@
     }
   }
 
+  function showMermaid(block,svg,bind){
+    var body=block.querySelector('.rich-body');
+    if(!body){ return; }
+    body.innerHTML=svg;
+    block.setAttribute('data-rich-state','ready');
+    if(typeof bind==='function'){ try{ bind(body); }catch(e){} }
+  }
+
+  function mermaidTargets(source){
+    var list=[];
+    var blocks=document.querySelectorAll('figure.rich-block[data-rich="mermaid"][data-rich-state="pending"]');
+    for(var i=0;i<blocks.length;i++){ if(richSource(blocks[i])===source){ list.push(blocks[i]); } }
+    return list;
+  }
+
+  /* Mermaid 渲染是异步的，而流式增量随时会把 DOM 换掉。用原文做缓存/在途标记：
+   * 一次渲染完成后把结果填进当前所有同源 pending 块，避免每批增量都重画一张图。 */
   function renderMermaid(block,body,source){
     if(!body||!source.trim()){ fail(block); return; }
+    if(Object.prototype.hasOwnProperty.call(mermaidCache,source)){
+      body.innerHTML=mermaidCache[source];
+      block.setAttribute('data-rich-state','ready');
+      return;
+    }
+    if(mermaidRenders[source]){ return; }
     var mermaid=ensureMermaid();
     if(!mermaid){ fail(block); return; }
+    mermaidRenders[source]=true;
     var id='rich-mermaid-'+(++seq);
     var stick=nearBottom(block);
     var pending;
     try{ pending=mermaid.render(id,source); }
-    catch(e){ removeScratch(id); fail(block); return; }
+    catch(e){ delete mermaidRenders[source]; removeScratch(id); fail(block); return; }
     Promise.resolve(pending).then(function(result){
-      if(!block.isConnected){ return; }
       var svg=result&&typeof result==='object'?result.svg:result;
       if(typeof svg!=='string'||svg.indexOf('<svg')<0){ throw new Error('empty diagram'); }
-      body.innerHTML=svg;
-      block.setAttribute('data-rich-state','ready');
-      if(result&&typeof result.bindFunctions==='function'){
-        try{ result.bindFunctions(body); }catch(e){}
-      }
-      if(stick){ pinBottom(block); }
+      delete mermaidRenders[source];
+      mermaidCache[source]=svg;
+      var bind=result&&typeof result.bindFunctions==='function'?result.bindFunctions:null;
+      var targets=mermaidTargets(source);
+      if(block.isConnected&&targets.indexOf(block)<0){ targets.push(block); }
+      for(var i=0;i<targets.length;i++){ showMermaid(targets[i],svg,bind); }
+      if(block.isConnected&&stick){ pinBottom(block); }
     }).catch(function(){
+      delete mermaidRenders[source];
       removeScratch(id);
-      if(!block.isConnected){ return; }
-      body.innerHTML='';
-      fail(block);
+      var targets=mermaidTargets(source);
+      if(block.isConnected&&targets.indexOf(block)<0){ targets.push(block); }
+      for(var i=0;i<targets.length;i++){ fail(targets[i]); }
     });
   }
 
@@ -438,7 +498,7 @@
     }
   }
 
-  function render(root){
+  function render(root, immediate){
     if(!root||!root.isConnected){ return; }
     forgetCharts();
     highlightCode(root);
@@ -446,6 +506,7 @@
     var blocks=root.querySelectorAll('figure.rich-block[data-rich-state="pending"]');
     for(var i=0;i<blocks.length;i++){
       var block=blocks[i];
+      if(immediate&&!blockIsComplete(block)){ continue; }
       var kind=block.getAttribute('data-rich');
       var body=block.querySelector('.rich-body');
       var code=block.querySelector('.rich-fallback code');
@@ -468,13 +529,19 @@
     if(stick){ pinBottom(root); }
   }
 
-  /* followUpdate 每 30ms 会把整段 innerHTML 换掉；流式期间不跟它抢，
-   * 停下来 200ms 后才高亮和绘图。等待期间 .rich-fallback 一直显示原文。 */
+  /* followUpdate 会把已经完成的富内容节点搬回来复用；这里只要发现有块已经完整
+   * （JSON 能解析 / mermaid 后面已有正文）就立刻画，不必等整轮结束。其余 pending
+   * 块维持原文；停下来 200ms 后再做一次严格渲染，真正的坏块才标失败。 */
   window.enhanceRich=function(root){
     if(!root){ return; }
     queued=root;
+    if(hasCompleteCandidate(root)){
+      if(timer){ clearTimeout(timer); timer=0; }
+      render(root,true);
+      return;
+    }
     if(timer){ clearTimeout(timer); }
-    timer=setTimeout(function(){ timer=0; render(queued); },200);
+    timer=setTimeout(function(){ timer=0; render(queued,false); },200);
   };
 
   window.addEventListener('resize',function(){
