@@ -2397,9 +2397,21 @@ unsafe fn build_view_at(
     if matches!(view, "result" | "quick" | "full") {
         // 富内容渲染库与页面脚本都在本地打包：不联网取库，也不让模型内容
         // 变成可执行的页面脚本。初始化脚本在页面第一次导航之前注册。
+        //
+        // ECharts 在顶层读 document.documentElement.style；WebView2 有可能在
+        // <html> 还没出现时就执行初始化脚本（实测在 159 运行时里
+        // document.documentElement 为 null），它抛错后只留下空的
+        // window.echarts，所有图表就都回退了。这里把它包进函数，等 DOM 根
+        // 节点就绪再执行；highlight.js / Mermaid / rich.js 在此时可以正常工作。
+        let echarts = [
+            "(function(){var run=function(){",
+            include_str!("../assets/vendor/echarts.min.js"),
+            "};if(document.documentElement){run();}else{document.addEventListener('DOMContentLoaded',run,{once:true});}})();",
+        ]
+        .concat();
         builder = builder
             .with_initialization_script(include_str!("../assets/vendor/highlight.min.js"))
-            .with_initialization_script(include_str!("../assets/vendor/echarts.min.js"))
+            .with_initialization_script(echarts)
             .with_initialization_script(include_str!("../assets/vendor/mermaid.min.js"))
             .with_initialization_script(include_str!("../assets/rich.js"));
     }
@@ -2947,6 +2959,89 @@ mod webview_tests {
             drop(view);
             DestroyWindow(window);
             assert_eq!(result, "true", "{name} 的 WebView2 初始页面没有挂载");
+        }
+    }
+
+    /// WebView2 会在 `<html>` 出现之前执行初始化脚本。ECharts 在顶层读
+    /// `document.documentElement.style`，那时为 null 会抛错，只剩空的
+    /// `window.echarts`，图表就一直是「渲染失败」。这里在真实 WebView2 里
+    /// 确认打包的库都完成初始化，并且一个 chart 围栏块能真的画出来。
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_renders_a_fenced_chart_block() {
+        let option = r#"{"xAxis":{"type":"category","data":["A","B"]},"yAxis":{"type":"value"},"series":[{"type":"bar","data":[1,2]}]}"#;
+        let md = render::cited_markdown(&format!("```chart\n{option}\n```"), &[]);
+        let conversation = full::reply(&md, &[], "chart-run", None, None);
+        let html = design::chat_page(&design::ChatPage {
+            model: "test",
+            history: "",
+            title: "图表测试",
+            conversation: &conversation,
+            hint: "",
+        });
+        unsafe {
+            let window = create_window(
+                WS_EX_TOOLWINDOW, w!("STATIC"), "AI Tool chart test", WS_POPUP,
+                [0, 0, 760, 560], null_mut(),
+            ).expect("创建隐藏测试窗口");
+            let view = build_view(window, &html, 760, 560, "full").expect("创建 WebView2");
+            let probe = r#"(() => {
+              const block=document.querySelector('figure.rich-block');
+              const ok=typeof (window.echarts && window.echarts.init)==='function' &&
+                typeof (window.hljs && window.hljs.highlightElement)==='function' &&
+                typeof (window.mermaid && window.mermaid.render)==='function' &&
+                typeof window.enhanceRich==='function';
+              if(ok && !window.__chartTestStarted){
+                window.__chartTestStarted=true;
+                window.enhanceRich(document.getElementById('content'));
+              }
+              return JSON.stringify({
+                echarts: typeof (window.echarts && window.echarts.init),
+                hljs: typeof (window.hljs && window.hljs.highlightElement),
+                mermaid: typeof (window.mermaid && window.mermaid.render),
+                rich: typeof window.enhanceRich,
+                state: block ? block.getAttribute('data-rich-state') : ''
+              });
+            })()"#;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut result = String::new();
+            while Instant::now() < deadline {
+                let (send, receive) = mpsc::channel();
+                view.evaluate_script_with_callback(probe, move |value| {
+                    let _ = send.send(value);
+                }).expect("读取实际 WebView2 DOM");
+                let next_poll = Instant::now() + Duration::from_millis(100);
+                while Instant::now() < next_poll {
+                    let mut message: MSG = zeroed();
+                    while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                    if let Ok(value) = receive.try_recv() {
+                        result = value;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if result.contains("ready") {
+                    let inner = serde_json::from_str::<String>(&result).unwrap_or_default();
+                    if serde_json::from_str::<serde_json::Value>(&inner)
+                        .is_ok_and(|value| value["state"] == "ready")
+                    {
+                        break;
+                    }
+                }
+            }
+            drop(view);
+            DestroyWindow(window);
+            let inner = serde_json::from_str::<String>(&result).unwrap_or_default();
+            let value: serde_json::Value =
+                serde_json::from_str(&inner).unwrap_or(serde_json::Value::Null);
+            assert_eq!(value["echarts"], "function", "ECharts 没有完成初始化：{inner}");
+            assert_eq!(value["hljs"], "function", "highlight.js 没有初始化：{inner}");
+            assert_eq!(value["mermaid"], "function", "Mermaid 没有初始化：{inner}");
+            assert_eq!(value["rich"], "function", "rich.js 没有初始化：{inner}");
+            assert_eq!(value["state"], "ready", "chart 围栏块没有渲染成功：{inner}");
         }
     }
 }
