@@ -3296,12 +3296,31 @@ fn model_attachments(
 }
 
 /// 会话里的用户/助手轮次；系统提示与通知不参与小窗的历史。
+///
+/// 用户一侧用用户能看到的那条气泡文本：自然语言发起时是原话，划词入口是
+/// 「翻译：xxx」这类默认指令。旧数据没有 `input` 时给特殊回合补上动作前缀，
+/// 不能把被翻译、检索或解释的原文当成用户自己的发言喂给模型。
 fn turns_of(session: &vault::Session) -> Vec<(bool, String)> {
     session
         .messages
         .iter()
         .filter_map(|message| match message.role {
-            vault::Role::User => Some((true, message.text.clone())),
+            vault::Role::User => {
+                let run = message.run_id.as_deref().unwrap_or_default();
+                let mode = session.mode_for(run);
+                let text = session.turn(run).and_then(|turn| turn.input.clone())
+                    .unwrap_or_else(|| {
+                        if mode.is_special() {
+                            let anchor = session.turn(run)
+                                .and_then(|turn| turn.anchor.as_deref())
+                                .unwrap_or(message.text.as_str());
+                            format!("{}：{}", intent::ask_for(mode).verb(), anchor)
+                        } else {
+                            message.text.clone()
+                        }
+                    });
+                Some((true, text))
+            }
             vault::Role::Assistant => Some((false, message.text.clone())),
             _ => None,
         })
@@ -3824,6 +3843,92 @@ mod turn_tests {
             "自然语言回合照录用户原话"
         );
         assert_eq!(turn_input(chat::Ask::Chat, "你是谁", Some("你是谁")), None);
+    }
+
+    fn history_session() -> vault::Session {
+        use vault::{Message, ReplyKind, Role, Run, RunPhase, TranslationDirection, Turn, TurnMode};
+        let message = |role: Role, text: &str, run: &str, reply_kind| Message {
+            role,
+            text: text.to_owned(),
+            at: 1_000,
+            run_id: Some(run.to_owned()),
+            reply_kind,
+            reasoning: String::new(),
+        };
+        vault::Session {
+            schema: vault::SCHEMA,
+            id: "0000000001-00".to_owned(),
+            entry: vault::Entry::Quick,
+            title: "在说什么".to_owned(),
+            revision: 1,
+            created_at: 1_000,
+            updated_at: 2_000,
+            run: Run {
+                phase: RunPhase::Streaming,
+                run_id: "3".to_owned(),
+                reason: None,
+                partial: String::new(),
+                reasoning: String::new(),
+            },
+            messages: vec![
+                message(Role::User, "你是妈妈", "1", None),
+                message(
+                    Role::Assistant,
+                    "Ты — мама.",
+                    "1",
+                    Some(ReplyKind::Translation(TranslationDirection {
+                        source: "中文".into(),
+                        target: "俄语".into(),
+                    })),
+                ),
+                message(Role::User, "那我呢", "3", None),
+            ],
+            references: Vec::new(),
+            attachments: Vec::new(),
+            thinking: Some(true),
+            turns: vec![
+                Turn {
+                    run_id: "1".into(),
+                    mode: TurnMode::Translate,
+                    thinking: false,
+                    anchor: Some("你是妈妈".into()),
+                    replaces_run_id: None,
+                    input: Some("翻译：你是妈妈".into()),
+                },
+                Turn {
+                    run_id: "3".into(),
+                    mode: TurnMode::Chat,
+                    thinking: true,
+                    anchor: None,
+                    replaces_run_id: None,
+                    input: None,
+                },
+            ],
+            written: 0,
+        }
+    }
+
+    #[test]
+    fn chat_history_uses_the_visible_user_message_not_the_translation_source() {
+        let session = history_session();
+        let turns = turns_of(&session);
+        assert_eq!(turns[0], (true, "翻译：你是妈妈".to_owned()));
+        assert_eq!(turns[1], (false, "Ты — мама.".to_owned()));
+        let history = context_for_turn(chat::Ask::Chat, turns);
+        assert_eq!(
+            history,
+            vec![
+                (true, "翻译：你是妈妈".to_owned()),
+                (false, "Ты — мама.".to_owned()),
+            ],
+            "当前问题不进历史，历史里也不能出现没有指令的「你是妈妈」"
+        );
+
+        // 旧数据没有 input：特殊回合按锚点补「翻译：xxx」，仍不会冒充用户的直接发言。
+        let mut legacy = history_session();
+        legacy.turns.retain(|turn| turn.run_id != "1");
+        let turns = turns_of(&legacy);
+        assert_eq!(turns[0], (true, "翻译：你是妈妈".to_owned()));
     }
 
     #[test]
