@@ -3,7 +3,7 @@
 //! 和完整窗口一样，首次打开才建；关掉只是隐藏。保存写回
 //! `%APPDATA%\AI Tool\settings.json`，界面里显示的都是这份文件的真值。
 
-use super::{build_view, create_window, place_process_window, App, CLASS};
+use super::{build_view, create_window, place_process_window, App, ViewScripts, CLASS};
 use crate::design::{self, SettingsPage};
 use crate::selection;
 use crate::settings::Settings;
@@ -70,6 +70,8 @@ pub fn take_probes() -> Vec<ProbeResult> {
 pub struct Preferences {
     window: Cell<HWND>,
     view: RefCell<Option<wry::WebView>>,
+    /// 页面文档加载完成前排队的脚本。
+    scripts: ViewScripts,
     testing: [Cell<bool>; 4],
     capturing_shortcut: Cell<bool>,
 }
@@ -79,6 +81,7 @@ impl Preferences {
         Self {
             window: Cell::new(null_mut()),
             view: RefCell::new(None),
+            scripts: ViewScripts::default(),
             testing: Default::default(),
             capturing_shortcut: Cell::new(false),
         }
@@ -90,6 +93,7 @@ impl Preferences {
 
     pub(super) fn release_view(&self) {
         drop(self.view.take());
+        self.scripts.reset();
     }
 
     pub fn capturing_shortcut(&self) -> bool {
@@ -97,14 +101,31 @@ impl Preferences {
     }
 
     fn run_script(&self, script: &str) {
-        if let Some(view) = self.view.borrow().as_ref() {
+        let slot = self.view.borrow();
+        let Some(view) = slot.as_ref() else {
+            return;
+        };
+        if self.scripts.push(script.to_owned()) {
             let _ = view.evaluate_script(script);
+        }
+    }
+
+    /// 页面文档就绪（首次导航完成）：把加载完成前攒下的脚本按顺序补上。
+    pub(super) fn scripts_ready(&self) {
+        let pending = self.scripts.loaded();
+        let slot = self.view.borrow();
+        let Some(view) = slot.as_ref() else {
+            return;
+        };
+        for script in pending {
+            let _ = view.evaluate_script(&script);
         }
     }
 
     fn reload(&self, html: &str) {
         // 设置页每次打开都按当前配置重画：换掉整层渲染比逐字段对齐省事。
         *self.view.borrow_mut() = None;
+        self.scripts.reset();
         self.capturing_shortcut.set(false);
         let Some(window) = Some(self.window.get()).filter(|window| !window.is_null()) else {
             return;

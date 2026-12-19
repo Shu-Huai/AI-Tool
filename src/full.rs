@@ -6,7 +6,7 @@
 //! 与两个小窗的差别：完整窗口是正常激活的普通窗口，关闭只隐藏；
 //! 从历史点开一个会话只建立订阅，不重新发起生成；继续输入续在同一个会话上。
 
-use super::{build_view, create_window, place_process_window, App, CLASS};
+use super::{build_view, create_window, place_process_window, App, ViewScripts, CLASS};
 use crate::design::{self, ChatPage};
 use crate::selection;
 use crate::vault::{self, Entry, Role, RunPhase, Session, SessionSummary, TurnMode};
@@ -24,6 +24,8 @@ const SIZE: (i32, i32) = (1120, 760);
 pub struct Full {
     window: Cell<HWND>,
     view: RefCell<Option<wry::WebView>>,
+    /// 页面文档加载完成前排队的脚本。
+    scripts: ViewScripts,
     /// 右侧当前打开的是哪个会话。
     current: RefCell<Option<String>>,
     /// 当前会话已经读进内存的内容：流式增量到达时整段重画，不必每个节拍读一次盘。
@@ -37,6 +39,7 @@ impl Full {
         Self {
             window: Cell::new(null_mut()),
             view: RefCell::new(None),
+            scripts: ViewScripts::default(),
             current: RefCell::new(None),
             session: RefCell::new(None),
             before: RefCell::new(None),
@@ -49,11 +52,28 @@ impl Full {
 
     pub(super) fn release_view(&self) {
         drop(self.view.take());
+        self.scripts.reset();
     }
 
     pub(super) fn run_script(&self, script: &str) {
-        if let Some(view) = self.view.borrow().as_ref() {
+        let slot = self.view.borrow();
+        let Some(view) = slot.as_ref() else {
+            return;
+        };
+        if self.scripts.push(script.to_owned()) {
             let _ = view.evaluate_script(script);
+        }
+    }
+
+    /// 页面文档就绪（首次导航完成）：把加载完成前攒下的脚本按顺序补上。
+    pub(super) fn scripts_ready(&self) {
+        let pending = self.scripts.loaded();
+        let slot = self.view.borrow();
+        let Some(view) = slot.as_ref() else {
+            return;
+        };
+        for script in pending {
+            let _ = view.evaluate_script(&script);
         }
     }
 }
@@ -424,6 +444,7 @@ unsafe fn create(app: &App) -> bool {
         conversation: &design::welcome(),
         hint: &hint,
     });
+    app.full.scripts.reset();
     match build_view(window, &html, client.right, client.bottom, "full") {
         Ok(view) => {
             *app.full.view.borrow_mut() = Some(view);

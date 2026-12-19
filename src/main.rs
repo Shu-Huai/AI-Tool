@@ -273,12 +273,67 @@ mod gesture_tests {
     }
 }
 
+/// 刚建好的 WebView 文档还没加载完；这时候发进去的脚本会执行在空白文档上然后丢失。
+/// 加载完成前先把脚本攒着，由页面加载事件统一补发。
+#[derive(Default)]
+struct ViewScripts {
+    ready: Cell<bool>,
+    pending: RefCell<Vec<String>>,
+}
+
+impl ViewScripts {
+    /// 换了一页新文档：重新等它加载完成，旧页面的待办也一并丢掉。
+    fn reset(&self) {
+        self.ready.set(false);
+        self.pending.borrow_mut().clear();
+    }
+
+    /// 页面已经就绪就返回 true（调用方直接执行）；否则先排队，等加载完成后按顺序取走。
+    fn push(&self, script: String) -> bool {
+        if self.ready.get() {
+            return true;
+        }
+        self.pending.borrow_mut().push(script);
+        false
+    }
+
+    /// 页面加载完成：只在第一次调用时返回此前排队的脚本。
+    fn loaded(&self) -> Vec<String> {
+        if self.ready.replace(true) {
+            return Vec::new();
+        }
+        std::mem::take(&mut *self.pending.borrow_mut())
+    }
+}
+
+#[cfg(test)]
+mod view_scripts_tests {
+    use super::ViewScripts;
+
+    #[test]
+    fn scripts_sent_before_a_page_loads_wait_in_order_and_replay_once() {
+        let scripts = ViewScripts::default();
+        assert!(!scripts.push("first".to_owned()));
+        assert!(!scripts.push("second".to_owned()));
+        assert_eq!(scripts.loaded(), vec!["first".to_owned(), "second".to_owned()]);
+        // 就绪后再发的脚本直接执行；重复的加载完成事件不会重放。
+        assert!(scripts.push("third".to_owned()));
+        assert!(scripts.loaded().is_empty());
+        // reload 换了一页后要重新排队。
+        scripts.reset();
+        assert!(!scripts.push("next page".to_owned()));
+        assert_eq!(scripts.loaded(), vec!["next page".to_owned()]);
+    }
+}
+
 struct Panel {
     window: HWND,
     /// 渲染层起不来时的纯文本兜底。
     body: HWND,
     /// 渲染层。起不来时为 None，正文退回 `body` 里的原生 `EDIT`。
     view: RefCell<Option<wry::WebView>>,
+    /// 页面文档加载完成前排队的脚本。
+    scripts: ViewScripts,
     /// 置顶时只认 Esc 与关闭按钮；未置顶时失去焦点也收起。
     pinned: Cell<bool>,
     /// 打开时刻：刚出现的一小段时间前台还没切过来，不能算「失去焦点」。
@@ -2374,7 +2429,23 @@ unsafe fn build_view_at(
                 height.max(1) as u32,
             )),
         })
+        .with_on_page_load_handler(move |event, _| {
+            if matches!(event, wry::PageLoadEvent::Finished) {
+                view_loaded(view);
+            }
+        })
         .build_as_child(&handle)
+}
+
+/// 页面首次加载完成：把对应视图中等待文档就绪的脚本补发掉。
+/// 单独成函数是为了让 `build_view_at` 只关心接线；测试环境没有安装 App 时直接忽略。
+fn view_loaded(view: &'static str) {
+    App::with(|app| match view {
+        "result" | "quick" => app.view_panel(view).scripts_ready(),
+        "full" => app.full.scripts_ready(),
+        "settings" => app.preferences.scripts_ready(),
+        _ => {}
+    });
 }
 
 fn allow_webview_navigation(url: &str, initial_document: &Cell<bool>) -> bool {
@@ -2901,6 +2972,7 @@ impl Panel {
             window,
             body,
             view: RefCell::new(None),
+            scripts: ViewScripts::default(),
             pinned: Cell::new(true),
             opened: Cell::new(None),
             size: Cell::new(design::PANEL_SIZE),
@@ -2918,6 +2990,7 @@ impl Panel {
         if self.view.borrow().is_some() {
             return true;
         }
+        self.scripts.reset();
         let mut client = RECT::default();
         GetClientRect(self.window, &mut client);
         let Ok(render) = build_view(self.window, html, client.right, client.bottom, self.name)
@@ -2940,8 +3013,8 @@ impl Panel {
 
     /// 把正文换掉：有渲染层就走 HTML，没有就退回纯文本。
     unsafe fn show(&self, html: &str, plain: &str, reveal: &str) {
-        if let Some(view) = self.view.borrow().as_ref() {
-            let _ = view.evaluate_script(&render::update_script(html, reveal));
+        if self.view.borrow().is_some() {
+            self.run_script(&render::update_script(html, reveal));
             return;
         }
         set_text(self.body, plain);
@@ -2970,13 +3043,10 @@ impl Panel {
         self.opened.set(Some(Instant::now()));
         let _ = SetForegroundWindow(self.window);
         // 输入框在页面里，原生 `SetFocus` 够不着，得让页面自己聚焦。
-        match self.view.borrow().as_ref() {
-            Some(view) => {
-                let _ = view.evaluate_script(&render::focus_script("draft"));
-            }
-            None => {
-                SetFocus(self.body);
-            }
+        if self.view.borrow().is_some() {
+            self.run_script(&render::focus_script("draft"));
+        } else {
+            SetFocus(self.body);
         }
     }
 
@@ -2998,11 +3068,9 @@ impl Panel {
     fn toggle_pin(&self) {
         let pinned = !self.pinned.get();
         self.pinned.set(pinned);
-        if let Some(view) = self.view.borrow().as_ref() {
-            let _ = view.evaluate_script(&format!(
-                "window.setPinned && window.setPinned({pinned});"
-            ));
-        }
+        self.run_script(&format!(
+            "window.setPinned && window.setPinned({pinned});"
+        ));
     }
 
     /// 记下这一窗显示的是什么内容与哪段原文，重画时要用。
@@ -3013,8 +3081,24 @@ impl Panel {
     }
 
     fn run_script(&self, script: &str) {
-        if let Some(view) = self.view.borrow().as_ref() {
+        let slot = self.view.borrow();
+        let Some(view) = slot.as_ref() else {
+            return;
+        };
+        if self.scripts.push(script.to_owned()) {
             let _ = view.evaluate_script(script);
+        }
+    }
+
+    /// 页面文档就绪（首次导航完成）：把加载完成前攒下的脚本按顺序补上。
+    fn scripts_ready(&self) {
+        let pending = self.scripts.loaded();
+        let slot = self.view.borrow();
+        let Some(view) = slot.as_ref() else {
+            return;
+        };
+        for script in pending {
+            let _ = view.evaluate_script(&script);
         }
     }
 
