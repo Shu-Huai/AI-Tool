@@ -27,7 +27,7 @@ pub fn cited_markdown(source: &str, references: &[&crate::vault::Reference]) -> 
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
                 let language = info.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                if matches!(language.as_str(), "chart" | "mermaid") {
+                if matches!(language.as_str(), "chart" | "mermaid" | "stats" | "steps" | "compare") {
                     let mut body = String::new();
                     for inner in parser.by_ref() {
                         match inner {
@@ -51,26 +51,139 @@ pub fn cited_markdown(source: &str, references: &[&crate::vault::Reference]) -> 
         }
     }
 
+    let events = transform_callouts(events, 0);
     let mut output = String::new();
     html::push_html(&mut output, events.into_iter());
     if needs_filter { safe_html(&output, references) } else { output }
 }
 
-/// 约定的围栏块：`chart` 的正文是 ECharts option JSON，`mermaid` 的正文是流程图源码。
+/// 约定的围栏块：`chart` 的正文是 ECharts option JSON，`mermaid` 的正文是流程图源码，
+/// `stats`/`steps`/`compare` 的正文是本地卡片 JSON。
 /// 原文放进 `rich-fallback`；脚本没跑、库加载失败或内容坏了时，用户仍然能读到原文。
 fn rich_block(language: &str, source: &str) -> String {
-    let (fallback_language, label) = if language == "chart" {
-        ("json", "图表")
-    } else {
-        ("mermaid", "流程图")
+    let (fallback_language, status) = match language {
+        "chart" => ("json", "图表渲染失败，已显示原文。"),
+        "mermaid" => ("mermaid", "流程图渲染失败，已显示原文。"),
+        "stats" => ("json", "数据卡片解析失败，已显示原文。"),
+        "steps" => ("json", "步骤解析失败，已显示原文。"),
+        _ => ("json", "对比卡片解析失败，已显示原文。"),
     };
     format!(
         "<figure class=\"rich-block\" data-rich=\"{language}\" data-rich-state=\"pending\">\
          <div class=\"rich-body\"></div>\
          <pre class=\"rich-fallback\"><code class=\"language-{fallback_language}\">{}</code></pre>\
-         <figcaption class=\"rich-status\">{label}渲染失败，已显示原文。</figcaption></figure>",
+         <figcaption class=\"rich-status\">{status}</figcaption></figure>",
         escape(source),
     )
+}
+
+const CALLOUT_TYPES: [(&str, &str); 5] = [
+    ("note", "说明"),
+    ("tip", "提示"),
+    ("important", "重要"),
+    ("warning", "注意"),
+    ("danger", "警示"),
+];
+
+const MAX_CALLOUT_DEPTH: usize = 8;
+
+/// 把 blockquote 里以 `[!NOTE]` 这类标记开头的段子换成 callout。
+///
+/// 只认 blockquote 的第一个段落的第一行；正文是首行之后还留在引用里的全部
+/// 内容（包括同段换行后的文字与后面的块），继续走同一套事件渲染，所以引用角标、
+/// 列表和围栏块在 callout 里一样能用。超过嵌套深度的引用按普通引用处理。
+fn transform_callouts<'a>(events: Vec<pulldown_cmark::Event<'a>>, depth: usize) -> Vec<pulldown_cmark::Event<'a>> {
+    use pulldown_cmark::{CowStr, Event, Tag, TagEnd};
+
+    if depth >= MAX_CALLOUT_DEPTH {
+        return events;
+    }
+    let mut output = Vec::with_capacity(events.len());
+    let mut index = 0;
+    while index < events.len() {
+        if matches!(&events[index], Event::Start(Tag::BlockQuote(_))) {
+            let mut nested = 0usize;
+            let mut end = None;
+            for (position, event) in events.iter().enumerate().skip(index + 1) {
+                match event {
+                    Event::Start(Tag::BlockQuote(_)) => nested += 1,
+                    Event::End(TagEnd::BlockQuote(_)) if nested == 0 => {
+                        end = Some(position);
+                        break;
+                    }
+                    Event::End(TagEnd::BlockQuote(_)) => nested -= 1,
+                    _ => {}
+                }
+            }
+            if let Some(end) = end {
+                let inner = events[index + 1..end].to_vec();
+                if let Some(html) = callout_html(&inner, depth) {
+                    output.push(Event::Html(CowStr::from(html)));
+                } else {
+                    output.push(events[index].clone());
+                    output.extend(transform_callouts(inner, depth + 1));
+                    output.push(events[end].clone());
+                }
+                index = end + 1;
+                continue;
+            }
+        }
+        output.push(events[index].clone());
+        index += 1;
+    }
+    output
+}
+
+fn callout_html(inner: &[pulldown_cmark::Event<'_>], depth: usize) -> Option<String> {
+    use pulldown_cmark::{html, Event, Tag, TagEnd};
+
+    let first = inner.first()?;
+    if !matches!(first, Event::Start(Tag::Paragraph)) {
+        return None;
+    }
+    let paragraph_end = inner[1..].iter().position(|event| matches!(event, Event::End(TagEnd::Paragraph)))? + 1;
+    let paragraph = &inner[1..paragraph_end];
+    let line_break = paragraph.iter().position(|event| matches!(event, Event::SoftBreak | Event::HardBreak));
+    let first_line = &paragraph[..line_break.unwrap_or(paragraph.len())];
+
+    let mut plain = String::new();
+    for event in first_line {
+        match event {
+            Event::Text(text) | Event::Code(text) => plain.push_str(text),
+            _ => {}
+        }
+    }
+    let marker = plain.trim_start();
+    let rest = marker.strip_prefix("[!")?;
+    let close = rest.find(']')?;
+    let kind = rest[..close].to_ascii_lowercase();
+    let (kind, default_title) = CALLOUT_TYPES.iter().find(|(name, _)| *name == kind)?;
+    let title = compact_text(rest[close + 1..].trim(), 60);
+    let title = if title.is_empty() { (*default_title).to_owned() } else { title };
+
+    let mut body: Vec<Event<'_>> = Vec::new();
+    if let Some(line_break) = line_break {
+        let inline = &paragraph[line_break + 1..];
+        if !inline.is_empty() {
+            body.push(Event::Start(Tag::Paragraph));
+            body.extend(inline.iter().cloned());
+            body.push(Event::End(TagEnd::Paragraph));
+        }
+    }
+    body.extend(inner[paragraph_end + 1..].iter().cloned());
+
+    let mut body_html = String::new();
+    html::push_html(&mut body_html, transform_callouts(body, depth + 1).into_iter());
+    Some(format!(
+        "<div class=\"callout callout-{kind}\" data-callout=\"{kind}\"><div class=\"callout-head\">{}</div><div class=\"callout-body\">{body_html}</div></div>",
+        escape(&title),
+    ))
+}
+
+/// 把一段文字压成单空格并截到至多 `max` 个字符——标题与卡片的字段都守这个规则。
+fn compact_text(text: &str, max: usize) -> String {
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    compact.chars().take(max).collect()
 }
 
 pub fn web_url(url: &str) -> bool {
@@ -90,7 +203,7 @@ pub fn image_url(url: &str) -> bool {
 #[derive(Default)]
 struct HtmlFilter<'a> {
     output: RefCell<String>,
-    open: RefCell<Vec<String>>,
+    open: RefCell<Vec<(String, bool)>>,
     ignored: Cell<Option<&'static str>>,
     references: &'a [&'a crate::vault::Reference],
 }
@@ -113,7 +226,9 @@ impl TokenSink for HtmlFilter<'_> {
         match token {
             Token::CharacterTokens(text) => {
                 let open = self.open.borrow();
-                if self.references.is_empty() || open.iter().any(|tag| matches!(tag.as_str(), "a" | "code" | "pre")) {
+                let plain = self.references.is_empty()
+                    || open.iter().any(|(tag, plain)| *plain || matches!(tag.as_str(), "a" | "code" | "pre"));
+                if plain {
                     output.push_str(&escape(&text));
                 } else {
                     append_citations(&mut output, &text, self.references);
@@ -148,8 +263,8 @@ impl TokenSink for HtmlFilter<'_> {
                 if !allowed { return TokenSinkResult::Continue; }
                 let mut open = self.open.borrow_mut();
                 if tag.kind == TagKind::EndTag {
-                    if let Some(index) = open.iter().rposition(|element| element == name) {
-                        for element in open.drain(index..).rev() {
+                    if let Some(index) = open.iter().rposition(|(element, _)| element == name) {
+                        for (element, _) in open.drain(index..).rev() {
                             output.push_str(&format!("</{element}>"));
                         }
                     }
@@ -181,9 +296,13 @@ impl TokenSink for HtmlFilter<'_> {
                         // 围栏块生成器会发出的固定标记；状态只允许 pending，
                         // 模型原文里的 HTML 不能借这些类名冒充已经渲染好的富内容。
                         ("figure", "class") => value == "rich-block",
-                        ("figure", "data-rich") => matches!(value, "chart" | "mermaid"),
+                        ("figure", "data-rich") => matches!(value, "chart" | "mermaid" | "stats" | "steps" | "compare"),
                         ("figure", "data-rich-state") => value == "pending",
-                        ("div", "class") => value == "rich-body",
+                        ("div", "class") => matches!(value,
+                            "rich-body" | "callout-head" | "callout-body"
+                            | "callout callout-note" | "callout callout-tip" | "callout callout-important"
+                            | "callout callout-warning" | "callout callout-danger"),
+                        ("div", "data-callout") => matches!(value, "note" | "tip" | "important" | "warning" | "danger"),
                         ("pre", "class") => value == "rich-fallback",
                         ("figcaption", "class") => value == "rich-status",
                         _ => false,
@@ -196,7 +315,11 @@ impl TokenSink for HtmlFilter<'_> {
                 output.push('>');
                 if !void {
                     if tag.self_closing { output.push_str(&format!("</{name}>")); }
-                    else { open.push(name.to_owned()); }
+                    else {
+                        // callout 的标题来自模型原文，是纯文本；引用角标只处理正文。
+                        let plain = name == "div" && attr("class") == Some("callout-head");
+                        open.push((name.to_owned(), plain));
+                    }
                 }
             }
             _ => {}
@@ -212,7 +335,7 @@ fn safe_html(html: &str, references: &[&crate::vault::Reference]) -> String {
     let _ = tokenizer.feed(&input);
     tokenizer.end();
     let mut result = tokenizer.sink.output.into_inner();
-    for element in tokenizer.sink.open.into_inner().iter().rev() {
+    for (element, _) in tokenizer.sink.open.into_inner().iter().rev() {
         result.push_str(&format!("</{element}>"));
     }
     result
@@ -458,6 +581,107 @@ mod tests {
         let raw = markdown("<img src=\"http://example.com/c.png\" alt=\"raw\">");
         assert!(!raw.contains("http://example.com/c.png"), "{raw}");
         assert!(raw.contains("raw"), "{raw}");
+    }
+
+    #[test]
+    fn callout_note_becomes_a_styled_card() {
+        let html = markdown("> [!TIP] 先保住任务\n> **正文** 与 [1]\n");
+        assert!(html.contains("<div class=\"callout callout-tip\" data-callout=\"tip\">"), "{html}");
+        assert!(html.contains("<div class=\"callout-head\">先保住任务</div>"), "{html}");
+        assert!(html.contains("<div class=\"callout-body\"><p><strong>正文</strong> 与 [1]</p>"), "{html}");
+        assert!(!html.contains("[!TIP]"), "{html}");
+
+        let styled = markdown("> [!NOTE] 读 **Rust**\n> 正文\n");
+        assert!(styled.contains("<div class=\"callout-head\">读 Rust</div>"), "{styled}");
+        let default = markdown("> [!NOTE]\n> 正文\n");
+        assert!(default.contains("<div class=\"callout-head\">说明</div>"), "{default}");
+    }
+
+    #[test]
+    fn callout_titles_are_plain_text_and_never_become_citations() {
+        let source = crate::vault::Reference {
+            title: "来源".to_owned(),
+            url: "https://example.com".to_owned(),
+            run_id: "run".to_owned(),
+        };
+        let html = cited_markdown("> [!NOTE] 参考 [1]\n> 正文 [1]", &[&source]);
+        assert!(html.contains("<div class=\"callout-head\">参考 [1]</div>"), "{html}");
+        assert!(html.contains("正文 <a class=\"citation\""), "{html}");
+        assert_eq!(html.matches("class=\"citation\"").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn callout_falls_back_for_unknown_kind_and_plain_quotes() {
+        for source in ["> [!UNKNOWN]\n> 正文\n", "> 正文\n"] {
+            let html = markdown(source);
+            assert!(!html.contains("class=\"callout "), "{html}");
+            assert!(html.contains("正文"), "{html}");
+        }
+        assert!(markdown("> [!UNKNOWN]\n> 正文\n").contains("[!UNKNOWN]"));
+        let code = markdown("```\n> [!NOTE]\n```\n");
+        assert!(!code.contains("class=\"callout "), "{code}");
+    }
+
+    #[test]
+    fn callout_keeps_body_in_the_same_paragraph_and_nested_blocks() {
+        let html = markdown("> [!WARNING]\n> 正文第一行\n> 第二行\n");
+        assert!(html.contains("callout-warning"), "{html}");
+        assert!(html.contains("正文第一行<br />\n第二行"), "{html}");
+        assert!(!html.contains("[!WARNING]"), "{html}");
+
+        let list = markdown("> [!TIP]\n> - a\n> - b\n");
+        assert!(list.contains("<div class=\"callout-body\"><ul>"), "{list}");
+        assert_eq!(list.matches("<li>").count(), 2, "{list}");
+
+        let nested = markdown("> [!TIP]\n> 外层\n>\n> > [!NOTE]\n> > 内层\n");
+        assert_eq!(nested.matches("class=\"callout ").count(), 2, "{nested}");
+        assert!(nested.contains("callout-tip") && nested.contains("callout-note"), "{nested}");
+
+        let rich = markdown("> [!TIP]\n> 看这张图：\n>\n> ```stats\n> {\"items\":[]}\n> ```\n");
+        assert!(rich.contains("data-rich=\"stats\""), "{rich}");
+        assert!(rich.contains("class=\"callout-body\""), "{rich}");
+    }
+
+    #[test]
+    fn rich_cards_are_figure_blocks_and_escape_their_fallback() {
+        let html = markdown(
+            "```stats\n{\"items\":[{\"label\":\"<script>x</script>\",\"value\":1}]}\n```\n\n\
+             ```Steps\n{\"steps\":[{\"title\":\"a\"}]}\n```\n\n\
+             ```compare\n{\"left\":{\"title\":\"L\",\"points\":[\"a\"]},\"right\":{\"title\":\"R\",\"points\":[\"b\"]}}\n```\n",
+        );
+        assert_eq!(html.matches("<figure class=\"rich-block\"").count(), 3, "{html}");
+        for kind in ["stats", "steps", "compare"] {
+            assert!(html.contains(&format!("data-rich=\"{kind}\"")), "{html}");
+        }
+        assert!(html.contains("data-rich-state=\"pending\""), "{html}");
+        assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"), "{html}");
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(html.contains("数据卡片解析失败，已显示原文。"), "{html}");
+        assert!(html.contains("步骤解析失败，已显示原文。"), "{html}");
+        assert!(html.contains("对比卡片解析失败，已显示原文。"), "{html}");
+    }
+
+    #[test]
+    fn callout_markup_and_rich_cards_survive_the_filter() {
+        let source = crate::vault::Reference {
+            title: "来源".to_owned(),
+            url: "https://example.com".to_owned(),
+            run_id: "run".to_owned(),
+        };
+        let html = cited_markdown(
+            "> [!TIP] 参考 [1]\n> 正文 [1]\n\n```stats\n{\"items\":[{\"label\":\"延迟\",\"value\":\"12 ms\"}]}\n```\n\n\
+             <script>alert(1)</script><div data-rich=\"stats\" data-rich-state=\"ready\" onclick=\"x\">伪造</div>",
+            &[&source],
+        );
+        assert!(html.contains("class=\"callout callout-tip\""), "{html}");
+        assert!(html.contains("data-callout=\"tip\""), "{html}");
+        assert!(html.contains("class=\"callout-head\""), "{html}");
+        assert!(html.contains("class=\"callout-body\""), "{html}");
+        assert!(html.contains("data-rich=\"stats\""), "{html}");
+        assert!(!html.contains("<script"), "{html}");
+        assert!(!html.contains("onclick"), "{html}");
+        assert!(!html.contains("data-rich-state=\"ready\""), "{html}");
+        assert!(html.contains("伪造"), "{html}");
     }
 
 }
