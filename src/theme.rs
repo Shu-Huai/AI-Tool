@@ -3,11 +3,11 @@
 //! 这一层只负责「颜色是什么、对不对」，不碰任何窗口句柄。界面取色一律走
 //! [`Theme::color`]，不要在绘制处硬编码 RGB，否则换肤和对比度校验都会失效。
 //!
-//! 配色来自设计系统的紫粉基调，但做了三处按需修正：
-//! - 强调色原值 `#EC4899` 在白底上只有 3.53:1，正文不可用，因而定义了两个变体：
-//!   用作文字时取 [`Theme::accent_text`]，用作填充块时取 `accent`；
+//! 配色来自 Aurora Glass 视觉系统：紫蓝品牌色 + 青蓝数据色（用于强调、检索与
+//! 选中态）。取色以 `ui.css` 的令牌为同一口径，原生层用合成后的不透明色：
+//! - 强调色是数据色，文字与填充共用 `accent` / `accent_text`（同值）；
 //! - 深色模式另立一套令牌，而不是把浅色值取反；
-//! - 边框在白底上对比度天然很低（1.2:1 左右），它只用于装饰性分隔，
+//! - 边框在白底上对比度天然很低，它只用于装饰性分隔，
 //!   任何需要被「看见」的边界应改用带足够对比的 `border_strong`。
 
 #![allow(dead_code)]
@@ -185,50 +185,49 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// 浅色模式。`accent` 保留设计系统原值用于填充，
-    /// `accent_text` 是加深后的文字变体（#BE185D，对白底 6.04:1）。
+    /// 浅色模式。`accent` / `accent_text` 同为数据色（青蓝，对白底 5.83:1）。
     pub const LIGHT: Palette = Palette {
-        background: Rgb::new(0xFA, 0xF5, 0xFF),
+        background: Rgb::new(0xF3, 0xF5, 0xFC),
         surface: Rgb::new(0xFF, 0xFF, 0xFF),
-        surface_raised: Rgb::new(0xFF, 0xFF, 0xFF),
-        foreground: Rgb::new(0x0F, 0x17, 0x2A),
-        foreground_muted: Rgb::new(0x47, 0x55, 0x69),
-        border: Rgb::new(0xEF, 0xE7, 0xFC),
-        border_strong: Rgb::new(0x8E, 0x7B, 0xC0),
-        primary: Rgb::new(0x7C, 0x3A, 0xED),
-        primary_text: Rgb::new(0x6D, 0x28, 0xD9),
+        surface_raised: Rgb::new(0xFB, 0xFC, 0xFF),
+        foreground: Rgb::new(0x19, 0x18, 0x28),
+        foreground_muted: Rgb::new(0x5B, 0x5B, 0x77),
+        border: Rgb::new(0xE4, 0xE6, 0xF3),
+        border_strong: Rgb::new(0x7F, 0x7E, 0x9B),
+        primary: Rgb::new(0x5B, 0x3F, 0xE8),
+        primary_text: Rgb::new(0x45, 0x27, 0xC9),
         on_primary: Rgb::new(0xFF, 0xFF, 0xFF),
-        accent: Rgb::new(0xEC, 0x48, 0x99),
-        accent_text: Rgb::new(0xBE, 0x18, 0x5D),
-        on_accent: Rgb::new(0x0F, 0x17, 0x2A),
-        selection: Rgb::new(0xF3, 0xE8, 0xFF),
-        focus_ring: Rgb::new(0x7C, 0x3A, 0xED),
-        destructive: Rgb::new(0xDC, 0x26, 0x26),
+        accent: Rgb::new(0x0B, 0x6E, 0x88),
+        accent_text: Rgb::new(0x0B, 0x6E, 0x88),
+        on_accent: Rgb::new(0xFF, 0xFF, 0xFF),
+        selection: Rgb::new(0xE1, 0xDC, 0xFB),
+        focus_ring: Rgb::new(0x5B, 0x3F, 0xE8),
+        destructive: Rgb::new(0xBD, 0x2B, 0x68),
         on_destructive: Rgb::new(0xFF, 0xFF, 0xFF),
-        code_background: Rgb::new(0xF7, 0xF3, 0xFD),
+        code_background: Rgb::new(0xF6, 0xF7, 0xFD),
     };
 
-    /// 深色模式。不是浅色取反：正文用略带紫的冷白，强调色整体提亮，
+    /// 深色模式。不是浅色取反：正文用略带紫的冷白，品牌与数据色整体提亮，
     /// 否则在近黑底上会糊成一片。
     pub const DARK: Palette = Palette {
-        background: Rgb::new(0x0B, 0x0A, 0x12),
-        surface: Rgb::new(0x14, 0x12, 0x1F),
-        surface_raised: Rgb::new(0x1C, 0x19, 0x29),
-        foreground: Rgb::new(0xED, 0xE9, 0xFE),
-        foreground_muted: Rgb::new(0xA5, 0xA3, 0xB8),
-        border: Rgb::new(0x2E, 0x2A, 0x42),
-        border_strong: Rgb::new(0x7A, 0x71, 0x99),
-        primary: Rgb::new(0x7C, 0x3A, 0xED),
-        primary_text: Rgb::new(0xA7, 0x8B, 0xFA),
-        on_primary: Rgb::new(0xFF, 0xFF, 0xFF),
-        accent: Rgb::new(0xEC, 0x48, 0x99),
-        accent_text: Rgb::new(0xF4, 0x72, 0xB6),
-        on_accent: Rgb::new(0x0B, 0x0A, 0x12),
-        selection: Rgb::new(0x2A, 0x24, 0x45),
-        focus_ring: Rgb::new(0xA7, 0x8B, 0xFA),
-        destructive: Rgb::new(0xF8, 0x71, 0x71),
-        on_destructive: Rgb::new(0x0B, 0x0A, 0x12),
-        code_background: Rgb::new(0x1C, 0x19, 0x29),
+        background: Rgb::new(0x09, 0x0B, 0x17),
+        surface: Rgb::new(0x13, 0x15, 0x28),
+        surface_raised: Rgb::new(0x1A, 0x1D, 0x35),
+        foreground: Rgb::new(0xF0, 0xF1, 0xFB),
+        foreground_muted: Rgb::new(0xA7, 0xAB, 0xC9),
+        border: Rgb::new(0x22, 0x25, 0x3F),
+        border_strong: Rgb::new(0x76, 0x7B, 0xA3),
+        primary: Rgb::new(0x8D, 0x78, 0xFF),
+        primary_text: Rgb::new(0xCB, 0xC2, 0xFF),
+        on_primary: Rgb::new(0x0B, 0x0D, 0x1B),
+        accent: Rgb::new(0x6C, 0xD8, 0xF0),
+        accent_text: Rgb::new(0x6C, 0xD8, 0xF0),
+        on_accent: Rgb::new(0x0B, 0x0D, 0x1B),
+        selection: Rgb::new(0x38, 0x33, 0x69),
+        focus_ring: Rgb::new(0xA9, 0x98, 0xFF),
+        destructive: Rgb::new(0xFF, 0x92, 0xBD),
+        on_destructive: Rgb::new(0x0B, 0x0D, 0x1B),
+        code_background: Rgb::new(0x0E, 0x10, 0x22),
     };
 
     pub fn get(&self, token: Token) -> Rgb {
@@ -508,19 +507,6 @@ mod tests {
     fn dark_theme_meets_contrast_requirements() {
         let failures = Theme::new(Mode::Dark).contrast_failures();
         assert!(failures.is_empty(), "深色令牌不达标：{failures:?}");
-    }
-
-    #[test]
-    fn filled_accent_is_too_light_for_body_text_which_is_why_a_text_variant_exists() {
-        let theme = Theme::new(Mode::Light);
-        let filled = contrast(theme.color(Token::Accent), theme.color(Token::Surface));
-        let text = contrast(theme.color(Token::AccentText), theme.color(Token::Surface));
-
-        assert!(
-            filled < 4.5,
-            "填充色若已达 4.5:1，文字变体就没有存在理由（实测 {filled:.2}:1）"
-        );
-        assert!(text >= 4.5, "文字变体必须达标（实测 {text:.2}:1）");
     }
 
     #[test]
