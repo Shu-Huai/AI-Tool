@@ -4,7 +4,7 @@
 //! 这里只放纯逻辑（拼文本、判终态），不碰任何窗口句柄，方便单测。
 
 use crate::chat::{Ask, Event, Stage};
-use crate::vault::{Reference, TranslationDirection, TurnMode};
+use crate::vault::{Reference, TranslationDirection, TurnMode, WorkItem, WorkState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
@@ -54,6 +54,7 @@ pub struct Live {
     stop: Arc<AtomicBool>,
     answer: String,
     reasoning: String,
+    work: Vec<WorkItem>,
     finished: bool,
     last_checkpoint: Option<Instant>,
     references: Vec<Reference>,
@@ -75,6 +76,7 @@ impl Live {
             stop,
             answer: String::new(),
             reasoning: String::new(),
+            work: Vec::new(),
             finished: false,
             last_checkpoint: None,
             references: Vec::new(),
@@ -96,16 +98,31 @@ impl Live {
         if self.finished {
             return None;
         }
-        if let Some(stage) = self.stage {
-            return Some(stage.label());
-        }
-        if !self.answer.is_empty() {
-            return Some("");
-        }
-        if self.references.is_empty() {
-            Some(self.ask.placeholder())
-        } else {
-            Some("思考中…")
+        match self.stage {
+            Some(Stage::Searching) => {
+                if matches!(self.work.last(), Some(WorkItem::Tool { state: WorkState::Running, .. })) {
+                    None
+                } else {
+                    Some(Stage::Searching.label())
+                }
+            }
+            Some(Stage::Thinking) => {
+                if matches!(self.work.last(), Some(WorkItem::Thinking { .. })) {
+                    None
+                } else {
+                    Some(Stage::Thinking.label())
+                }
+            }
+            Some(Stage::Answering) => Some(Stage::Answering.label()),
+            None => {
+                if !self.answer.is_empty() || !self.work.is_empty() {
+                    Some("")
+                } else if self.references.is_empty() {
+                    Some(self.ask.placeholder())
+                } else {
+                    Some("思考中…")
+                }
+            }
         }
     }
 
@@ -117,6 +134,10 @@ impl Live {
         &self.reasoning
     }
 
+    pub fn work(&self) -> &[WorkItem] {
+        &self.work
+    }
+
     pub fn changed_references(&mut self) -> Option<&[Reference]> {
         std::mem::take(&mut self.references_changed).then_some(self.references.as_slice())
     }
@@ -126,7 +147,7 @@ impl Live {
     }
 
     pub fn checkpoint_due(&mut self) -> bool {
-        if (self.answer.is_empty() && self.reasoning.is_empty()) ||
+        if (self.answer.is_empty() && self.reasoning.is_empty() && self.work.is_empty()) ||
             self.last_checkpoint.is_some_and(|at| at.elapsed() < Duration::from_millis(700)) {
             return false;
         }
@@ -145,6 +166,7 @@ impl Live {
                 Ok(event) => event,
                 Err(TryRecvError::Disconnected) if !self.finished => {
                     self.finished = true;
+                    self.settle_work(WorkState::Failed);
                     return Some(Step::Failed("模型连接中断。".to_owned()));
                 }
                 Err(_) => break,
@@ -161,11 +183,37 @@ impl Live {
                     step = Some(Step::Repaint);
                 }
                 Event::Stage(_, _) => {},
+                Event::ToolStarted(id, name) if id == self.id && !self.finished => {
+                    self.work.push(WorkItem::Tool { name, state: WorkState::Running });
+                    if step.is_none() {
+                        step = Some(Step::Repaint);
+                    }
+                }
+                Event::ToolStarted(_, _) => {},
+                Event::ToolFinished(id, name, ok) if id == self.id && !self.finished => {
+                    for item in self.work.iter_mut().rev() {
+                        if let WorkItem::Tool { name: tool, state } = item {
+                            if tool == &name && *state == WorkState::Running {
+                                *state = if ok { WorkState::Done } else { WorkState::Failed };
+                                break;
+                            }
+                        }
+                    }
+                    if step.is_none() {
+                        step = Some(Step::Repaint);
+                    }
+                }
+                Event::ToolFinished(_, _, _) => {},
                 Event::ReasoningDelta(id, text) => {
                     if id != self.id || self.finished {
                         continue;
                     }
                     self.reasoning.push_str(&text);
+                    if let Some(WorkItem::Thinking { text: last }) = self.work.last_mut() {
+                        last.push_str(&text);
+                    } else {
+                        self.work.push(WorkItem::Thinking { text: text.clone() });
+                    }
                     if step.is_none() {
                         step = Some(Step::Repaint);
                     }
@@ -189,6 +237,7 @@ impl Live {
                     // 终态里带着全文，以它为准，防止中间丢过某一批增量。
                     self.answer = answer;
                     self.finished = true;
+                    self.settle_work(WorkState::Done);
                     step = Some(Step::Done(self.answer.clone(), note));
                 }
                 Event::Failed(id, reason) => {
@@ -196,11 +245,23 @@ impl Live {
                         continue;
                     }
                     self.finished = true;
+                    self.settle_work(WorkState::Failed);
                     step = Some(Step::Failed(reason));
                 }
             }
         }
         step
+    }
+
+    /// 终态到来时把还处于执行中的工具行收一下，避免留下永久的「…中」。
+    fn settle_work(&mut self, state: WorkState) {
+        for item in &mut self.work {
+            if let WorkItem::Tool { state: tool, .. } = item {
+                if *tool == WorkState::Running {
+                    *tool = state;
+                }
+            }
+        }
     }
 }
 
@@ -352,6 +413,41 @@ mod tests {
         assert_eq!(live.absorb(), Some(Step::Failed("密钥被拒绝".to_owned())));
         sender.send(Event::Delta(8, "迟到的".to_owned())).unwrap();
         assert_eq!(live.absorb(), None);
+    }
+
+    #[test]
+    fn work_events_build_an_ordered_chain_with_tool_states() {
+        let (sender, receiver) = channel();
+        let mut live = Live::start(6, Ask::Chat, receiver, Arc::new(AtomicBool::new(false)));
+        sender.send(Event::Stage(6, Stage::Searching)).unwrap();
+        sender.send(Event::ToolStarted(6, "tavily_search".to_owned())).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert_eq!(live.work(), &[WorkItem::Tool { name: "tavily_search".to_owned(), state: WorkState::Running }]);
+        assert_eq!(live.status(), None, "工具行自己显示搜索中，不再重复一条状态");
+        sender.send(Event::ToolFinished(6, "tavily_search".to_owned(), true)).unwrap();
+        sender.send(Event::Stage(6, Stage::Thinking)).unwrap();
+        sender.send(Event::ReasoningDelta(6, "先想".to_owned())).unwrap();
+        sender.send(Event::ReasoningDelta(6, "再想".to_owned())).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert_eq!(live.work(), &[
+            WorkItem::Tool { name: "tavily_search".to_owned(), state: WorkState::Done },
+            WorkItem::Thinking { text: "先想再想".to_owned() },
+        ]);
+        assert_eq!(live.status(), None);
+        sender.send(Event::Delta(6, "答".to_owned())).unwrap();
+        sender.send(Event::Done(6, "答".to_owned(), None)).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Done("答".to_owned(), None)));
+        assert!(live.is_finished());
+    }
+
+    #[test]
+    fn a_failed_run_marks_unfinished_tools_as_failed() {
+        let (mut live, sender) = live(6);
+        sender.send(Event::ToolStarted(6, "image_search".to_owned())).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        sender.send(Event::Failed(6, "网关断开".to_owned())).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Failed("网关断开".to_owned())));
+        assert_eq!(live.work(), &[WorkItem::Tool { name: "image_search".to_owned(), state: WorkState::Failed }]);
     }
 
     #[test]

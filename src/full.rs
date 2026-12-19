@@ -627,11 +627,8 @@ fn messages_html_with(session: &Session, messages: &[vault::Message], legacy_sho
                 let sources: Vec<_> = session.references.iter().filter(|source| {
                     message.run_id.as_deref() == Some(source.run_id.as_str())
                 }).collect();
-                let inner = if show_reasoning {
-                    reply_with_reasoning(&message.text, &message.reasoning, &sources, run, None, None)
-                } else {
-                    reply_without_reasoning(&message.text, &sources, run, None, None)
-                };
+                let work = stored_work(&message.work, &message.reasoning);
+                let inner = reply_with_work(&message.text, &work, &sources, run, None, None, show_reasoning);
                 turn_card(mode, &anchor_for(session, run), message_direction(message), &inner, run)
             }
             Role::Tool | Role::Notice => {
@@ -757,15 +754,10 @@ fn transcript_html_with(session: &Session, current_reply: Option<&str>, show_rea
         let sources: Vec<_> = session.references.iter()
             .filter(|source| source.run_id == session.run.run_id).collect();
         if !session.run.partial.is_empty() || !session.run.reasoning.is_empty() || note.is_some() || !sources.is_empty() {
-            let inner = if show_reasoning {
-                reply_with_reasoning(
-                    &session.run.partial, &session.run.reasoning, &sources, &session.run.run_id, None, note.as_deref(),
-                )
-            } else {
-                reply_without_reasoning(
-                    &session.run.partial, &sources, &session.run.run_id, None, note.as_deref(),
-                )
-            };
+            let work = stored_work(&session.run.work, &session.run.reasoning);
+            let inner = reply_with_work(
+                &session.run.partial, &work, &sources, &session.run.run_id, None, note.as_deref(), show_reasoning,
+            );
             out.push_str(&turn_card(
                 session.mode_for(&session.run.run_id),
                 &anchor_for(session, &session.run.run_id),
@@ -843,11 +835,7 @@ fn user_with_attachments<'a>(
 pub fn live_reply(live: &crate::live::Live) -> String {
     let sources: Vec<_> = live.references().iter().collect();
     let run = live.id.to_string();
-    if live.thinking {
-        reply_with_reasoning(live.partial(), live.reasoning(), &sources, &run, live.status(), None)
-    } else {
-        reply_without_reasoning(live.partial(), &sources, &run, live.status(), None)
-    }
+    reply_with_work(live.partial(), live.work(), &sources, &run, live.status(), None, live.thinking)
 }
 
 pub fn reply(text: &str, sources: &[&vault::Reference], run: &str, status: Option<&str>, note: Option<&str>) -> String {
@@ -877,7 +865,8 @@ pub fn reply_with_reasoning(
     status: Option<&str>,
     note: Option<&str>,
 ) -> String {
-    reply_with(text, reasoning, sources, run, status, note, true)
+    let work = stored_work(&[], reasoning);
+    reply_with_work(text, &work, sources, run, status, note, true)
 }
 
 pub fn reply_without_reasoning(
@@ -887,12 +876,96 @@ pub fn reply_without_reasoning(
     status: Option<&str>,
     note: Option<&str>,
 ) -> String {
-    reply_with(text, "", sources, run, status, note, false)
+    reply_with_work(text, &[], sources, run, status, note, false)
 }
 
-fn reply_with(
+/// 旧数据没有工作链时，用推理文本回退出单条「思考过程」，保证历史仍能展示。
+fn stored_work(work: &[vault::WorkItem], reasoning: &str) -> Vec<vault::WorkItem> {
+    if work.is_empty() && !reasoning.is_empty() {
+        vec![vault::WorkItem::Thinking { text: reasoning.to_owned() }]
+    } else {
+        work.to_vec()
+    }
+}
+
+fn tool_label(name: &str) -> &'static str {
+    match name {
+        crate::chat::SEARCH_TOOL => "搜索",
+        crate::chat::IMAGE_SEARCH_TOOL => "图片搜索",
+        _ => "工具",
+    }
+}
+
+/// 工作链：按发生顺序把思考过程和工具调用一行一行画出来。
+fn work_chain(
+    work: &[vault::WorkItem],
+    run: &str,
+    streaming: bool,
+    has_status: bool,
+    show_reasoning: bool,
+) -> String {
+    use crate::render::escape;
+    use vault::{WorkItem, WorkState};
+    let visible: Vec<(usize, &WorkItem)> = work.iter().enumerate().filter_map(|(index, item)| match item {
+        WorkItem::Thinking { text } if show_reasoning && !text.trim().is_empty() => Some((index, item)),
+        WorkItem::Tool { .. } => Some((index, item)),
+        _ => None,
+    }).collect();
+    if visible.is_empty() {
+        return String::new();
+    }
+    let count = visible.len();
+    let mut rows = String::new();
+    for (position, (index, item)) in visible.iter().enumerate() {
+        let last = position + 1 == count;
+        match item {
+            WorkItem::Thinking { text } => {
+                let active = streaming && !has_status && last;
+                let label = if active { "思考中…" } else { "思考过程" };
+                let open = if active { " open" } else { "" };
+                rows.push_str(&format!(
+                    "<details class=\"work-item work-thinking\" data-source-run=\"work-{run}-{index}\"{open}>\
+                     <summary><span class=\"work-dot\" aria-hidden=\"true\"></span><span>{label}</span>{}</summary>\
+                     <div class=\"reasoning-text\" tabindex=\"0\">{}</div></details>",
+                    design::icon("chevron"), escape(text.trim()), run = escape(run),
+                ));
+            }
+            WorkItem::Tool { name, state } => {
+                let base = tool_label(name);
+                let (label, status_class, mark) = match state {
+                    WorkState::Running => (
+                        format!("{base}中…"),
+                        "running",
+                        "<span class=\"work-spinner\" aria-hidden=\"true\"></span>".to_owned(),
+                    ),
+                    WorkState::Done => (format!("{base}完成"), "done", design::icon("check")),
+                    WorkState::Failed => (format!("{base}失败"), "failed", design::icon("close")),
+                };
+                let icon = if name == crate::chat::IMAGE_SEARCH_TOOL {
+                    "eye"
+                } else if name == crate::chat::SEARCH_TOOL {
+                    "find"
+                } else {
+                    "terminal"
+                };
+                rows.push_str(&format!(
+                    "<div class=\"work-item work-tool tool-{status_class}\" data-tool=\"{}\">\
+                     <span class=\"work-icon\">{}</span><span class=\"work-label\">{label}</span><span class=\"work-state\">{mark}</span></div>",
+                    escape(name), design::icon(icon),
+                ));
+            }
+        }
+    }
+    format!(
+        "<div class=\"work-chain\" data-work-run=\"{run}\">\
+         <div class=\"work-chain-head\"><span>工作链</span><span class=\"work-chain-count\">{count} 项</span></div>{rows}</div>",
+        run = escape(run),
+    )
+}
+
+pub fn reply_with_work(
     text: &str,
-    reasoning: &str,
+    work: &[vault::WorkItem],
     sources: &[&vault::Reference],
     run: &str,
     status: Option<&str>,
@@ -904,11 +977,7 @@ fn reply_with(
     let status_row = status.filter(|value| !value.is_empty());
     let has_body = !text.trim().is_empty();
     let streaming = running && !has_body;
-    let reasoning = if show_reasoning {
-        reasoning_details(reasoning, run, streaming, status_row.is_some())
-    } else {
-        String::new()
-    };
+    let chain = work_chain(work, run, streaming, status_row.is_some(), show_reasoning);
     let progress = status_row.map_or_else(String::new, |value| {
         format!("<p class=\"reply-progress\" role=\"status\">{}<span class=\"stream\" aria-hidden=\"true\"></span></p>", escape(value))
     });
@@ -947,7 +1016,7 @@ fn reply_with(
     };
     format!(
         "<div class=\"assistant-row\"{run_attr}>{}\
-         <div class=\"response{style}\">{lookup}{progress}{reasoning}<div class=\"answer-text\">{answer}</div>{note}{toolbar}</div></div>",
+         <div class=\"response{style}\">{lookup}{progress}{chain}<div class=\"answer-text\">{answer}</div>{note}{toolbar}</div></div>",
         design::mark(),
         run_attr = run_attr(run)
     )
@@ -1092,6 +1161,7 @@ mod tests {
                 reason: None,
                 partial: String::new(),
                 reasoning: String::new(),
+                work: Vec::new(),
             },
             messages: vec![
                 Message {
@@ -1101,6 +1171,7 @@ mod tests {
                     run_id: Some("7".to_owned()),
                     reply_kind: None,
                     reasoning: String::new(),
+                    work: Vec::new(),
                 },
                 Message {
                     role: Role::Assistant,
@@ -1109,6 +1180,7 @@ mod tests {
                     run_id: Some("7".to_owned()),
                     reply_kind: None,
                     reasoning: String::new(),
+                    work: Vec::new(),
                 },
             ],
             references: Vec::new(),
@@ -1318,7 +1390,7 @@ mod tests {
     fn status_row_is_separate_from_the_answer_and_keeps_reasoning_collapsed() {
         let html = reply_with_reasoning("最终回答", "先核对来源", &[], "8", Some("回答中…"), None);
         assert!(html.contains(r#"role="status">回答中…"#));
-        assert!(html.contains("<summary><span>思考过程</span>"), "状态行存在时标题不再重复“思考中”");
+        assert!(html.contains("<span>思考过程</span>"), "状态行存在时标题不再重复“思考中”");
         assert!(html.contains("最终回答") && !html.contains("data-action=\"copy\""));
     }
 
@@ -1326,7 +1398,7 @@ mod tests {
     fn thinking_status_is_not_duplicated_inside_the_reasoning_summary() {
         let html = reply_with_reasoning("", "先想", &[], "8", Some("思考中…"), None);
         assert!(html.contains(r#"role="status">思考中…"#));
-        assert!(html.contains("<summary><span>思考过程</span>"));
+        assert!(html.contains("<span>思考过程</span>"));
         assert!(!html.contains("<span>思考中…</span>"));
     }
 
@@ -1385,6 +1457,65 @@ mod tests {
         assert!(html.contains("id=\"composer\""), "{html}");
         assert!(html.contains("window.setHistory"), "{html}");
         assert!(html.contains("kind:'open'"), "{html}");
+    }
+
+    #[test]
+    fn work_chain_renders_thinking_and_tool_rows_in_order() {
+        use vault::{WorkItem, WorkState};
+        let work = vec![
+            WorkItem::Thinking { text: "先想一下怎么查".to_owned() },
+            WorkItem::Tool { name: "tavily_search".to_owned(), state: WorkState::Done },
+            WorkItem::Thinking { text: "再核对资料".to_owned() },
+            WorkItem::Tool { name: "image_search".to_owned(), state: WorkState::Running },
+        ];
+        let html = reply_with_work("最终回答", &work, &[], "8", Some(""), None, true);
+        assert!(html.contains(r#"<div class="work-chain" data-work-run="8">"#), "{html}");
+        assert!(html.contains("4 项"));
+        assert!(html.contains("搜索完成"));
+        assert!(html.contains("图片搜索中…") && html.contains("work-spinner"));
+        let first = html.find("先想一下怎么查").unwrap();
+        let second = html.find("搜索完成").unwrap();
+        let third = html.find("再核对资料").unwrap();
+        let fourth = html.find("图片搜索中…").unwrap();
+        assert!(first < second && second < third && third < fourth, "{html}");
+        assert_eq!(html.matches("class=\"work-item work-thinking\"").count(), 2);
+        assert_eq!(html.matches("work-tool tool-done").count(), 1);
+        assert_eq!(html.matches("work-tool tool-running").count(), 1);
+        assert!(!html.contains("class=\"reasoning\""), "旧的推理折叠块不再出现");
+        assert!(html.contains(r#"data-source-run="work-8-0""#));
+        assert!(html.contains(r#"data-source-run="work-8-2""#));
+    }
+
+    #[test]
+    fn hidden_reasoning_keeps_the_tool_rows_of_the_work_chain() {
+        use vault::{WorkItem, WorkState};
+        let work = vec![
+            WorkItem::Thinking { text: "内部推理".to_owned() },
+            WorkItem::Tool { name: "tavily_search".to_owned(), state: WorkState::Done },
+        ];
+        let html = reply_with_work("答案", &work, &[], "8", None, None, false);
+        assert!(!html.contains("内部推理"), "关闭思考时不展示思考正文");
+        assert!(html.contains("搜索完成") && html.contains("class=\"work-chain\""));
+        assert!(!html.contains("work-thinking"));
+    }
+
+    #[test]
+    fn the_last_running_thinking_row_is_open_and_says_it_is_still_thinking() {
+        let work = vec![vault::WorkItem::Thinking { text: "先想一想".to_owned() }];
+        let html = reply_with_work("", &work, &[], "8", Some(""), None, true);
+        assert!(html.contains(r#"class="work-item work-thinking" data-source-run="work-8-0" open"#), "{html}");
+        assert!(html.contains("<span>思考中…</span>"));
+        assert!(!html.contains("reply-progress"), "思考状态由工作链的那一行承担");
+    }
+
+    #[test]
+    fn legacy_reasoning_without_a_work_chain_still_renders_as_thinking() {
+        let mut session = sample_session(Entry::Search, RunPhase::Completed);
+        session.messages[1].reasoning = "旧的推理".to_owned();
+        let html = messages_html(&session, &session.messages);
+        assert!(html.contains("旧的推理") && html.contains("class=\"work-item work-thinking\""));
+        let hidden = messages_html_without_reasoning(&session, &session.messages);
+        assert!(!hidden.contains("旧的推理"));
     }
 
     #[test]

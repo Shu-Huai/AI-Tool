@@ -34,8 +34,8 @@ use rig_core::tool::ToolContext;
 use rig_core::ProviderError;
 use serde_json::json;
 
-const SEARCH_TOOL: &str = "tavily_search";
-const IMAGE_SEARCH_TOOL: &str = "image_search";
+pub(crate) const SEARCH_TOOL: &str = "tavily_search";
+pub(crate) const IMAGE_SEARCH_TOOL: &str = "image_search";
 const SEARCH_QUERY_MAX_CHARS: usize = 400;
 const MAX_SEARCH_CALLS: usize = 8;
 const MAX_IMAGE_SEARCH_CALLS: usize = 2;
@@ -286,6 +286,13 @@ impl Stage {
     }
 }
 
+/// 工作链事件：一次工具调用的开始与结束。名字与工具名一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkEvent {
+    Started(&'static str),
+    Finished(&'static str, bool),
+}
+
 /// 生成过程中推给界面的事件。全部带着 `id`，用来丢弃过期结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -295,6 +302,10 @@ pub enum Event {
     Sources(u64, Vec<Reference>),
     /// 流程进入了一个新的阶段。
     Stage(u64, Stage),
+    /// 一次工具调用开始。
+    ToolStarted(u64, String),
+    /// 一次工具调用结束；布尔值表示是否成功。
+    ToolFinished(u64, String, bool),
     /// 结束，附完整正文；第二个值非空时是需要额外告知用户的情况。
     Done(u64, String, Option<String>),
     /// 失败，附可以直接显示的原因。
@@ -423,7 +434,7 @@ fn once(
 ) -> Result<Report, String> {
     execute(
         settings, false, ask, text, history, &[], on_delta, &mut |_| {}, &mut |_| {},
-        &mut |_| {}, stop,
+        &mut |_| {}, &mut |_| {}, stop,
     )
 }
 
@@ -438,6 +449,7 @@ fn execute(
     on_reasoning: &mut dyn FnMut(&str),
     on_sources: &mut dyn FnMut(&[Reference]),
     on_stage: &mut dyn FnMut(Stage),
+    on_work: &mut dyn FnMut(WorkEvent),
     stop: &AtomicBool,
 ) -> Result<Report, String> {
     if !settings.is_configured() {
@@ -468,7 +480,7 @@ fn execute(
     });
     runtime.block_on(cancellable(walk(
         settings, thinking, ask, text, history, attachments, on_delta, on_reasoning, on_sources,
-        on_stage, stop, Some(search), Some(images),
+        on_stage, on_work, stop, Some(search), Some(images),
     ), stop))
 }
 
@@ -589,10 +601,11 @@ async fn stream_agent(
     on_reasoning: &mut dyn FnMut(&str),
     on_sources: &mut dyn FnMut(&[Reference]),
     on_stage: &mut dyn FnMut(Stage),
+    on_work: &mut dyn FnMut(WorkEvent),
     stop: &AtomicBool,
 ) -> Result<(), PromptError> {
     stream_agent_with_idle_timeout(
-        runner, report, on_delta, on_reasoning, on_sources, on_stage, stop, MODEL_IDLE_TIMEOUT,
+        runner, report, on_delta, on_reasoning, on_sources, on_stage, on_work, stop, MODEL_IDLE_TIMEOUT,
     ).await
 }
 
@@ -603,6 +616,7 @@ async fn stream_agent_with_idle_timeout(
     on_reasoning: &mut dyn FnMut(&str),
     on_sources: &mut dyn FnMut(&[Reference]),
     on_stage: &mut dyn FnMut(Stage),
+    on_work: &mut dyn FnMut(WorkEvent),
     stop: &AtomicBool,
     idle_timeout: Duration,
 ) -> Result<(), PromptError> {
@@ -652,14 +666,21 @@ async fn stream_agent_with_idle_timeout(
             {
                 tool_running = true;
                 on_stage(Stage::Searching);
+                on_work(WorkEvent::Started(if tool_call.function.name == IMAGE_SEARCH_TOOL {
+                    IMAGE_SEARCH_TOOL
+                } else {
+                    SEARCH_TOOL
+                }));
             }
             MultiTurnStreamItem::ToolResult { tool_result } if tool_result.name.as_str() == SEARCH_TOOL => {
                 tool_running = false;
                 let payload = tool_result.content.iter().find_map(|part| {
                     serde_json::from_str::<serde_json::Value>(&part.to_text("")).ok()
                 });
-                if let Some(error) = payload.as_ref().and_then(|value| value.get("error")).and_then(|value| value.as_str()) {
-                    report.notice = Some(error.to_owned());
+                let failure = payload.as_ref().and_then(|value| value.get("error")).and_then(|value| value.as_str()).map(str::to_owned);
+                on_work(WorkEvent::Finished(SEARCH_TOOL, failure.is_none()));
+                if let Some(error) = failure {
+                    report.notice = Some(error);
                 } else {
                     // 后续检索成功（或不再报错）时，上一轮的失败提示已过时。
                     report.notice = None;
@@ -688,6 +709,10 @@ async fn stream_agent_with_idle_timeout(
                 // 图片结果只交给模型编写 Markdown；不进引用列表，也不覆盖
                 // 前一次文字检索留下的状态或提示。
                 tool_running = false;
+                let failed = tool_result.content.iter().find_map(|part| {
+                    serde_json::from_str::<serde_json::Value>(&part.to_text("")).ok()
+                }).is_some_and(|value| value.get("error").is_some());
+                on_work(WorkEvent::Finished(IMAGE_SEARCH_TOOL, !failed));
                 if needs_separator {
                     report.answer.push_str("\r\n\r\n");
                     on_delta("\r\n\r\n");
@@ -744,6 +769,7 @@ async fn walk(
     on_reasoning: &mut dyn FnMut(&str),
     on_sources: &mut dyn FnMut(&[Reference]),
     on_stage: &mut dyn FnMut(Stage),
+    on_work: &mut dyn FnMut(WorkEvent),
     stop: &AtomicBool,
     search: Option<SearchFn>,
     images: Option<ImagesFn>,
@@ -755,7 +781,10 @@ async fn walk(
             on_stage(Stage::Searching);
         }
         let search = search.as_ref().ok_or_else(|| "联网搜索未配置。".to_owned())?;
-        let sources = search(text.to_owned()).await?;
+        on_work(WorkEvent::Started(SEARCH_TOOL));
+        let result = search(text.to_owned()).await;
+        on_work(WorkEvent::Finished(SEARCH_TOOL, result.is_ok()));
+        let sources = result?;
         publish_sources(&sources, on_sources);
         Some(sources)
     } else {
@@ -770,13 +799,13 @@ async fn walk(
     if staged {
         on_stage(Stage::Thinking);
     }
-    if let Err(error) = stream_agent(runner, &mut report, on_delta, on_reasoning, on_sources, on_stage, stop).await {
+    if let Err(error) = stream_agent(runner, &mut report, on_delta, on_reasoning, on_sources, on_stage, on_work, stop).await {
         if any_tools && report.answer.is_empty()
             && rejects_tools_error(&error)
         {
             report.notice = Some("当前模型接口不支持联网搜索工具，已直接回答。".to_owned());
             let plain = build_runner(settings, thinking, ask, &input, &search, &images, false, false);
-            stream_agent(plain, &mut report, on_delta, on_reasoning, on_sources, on_stage, stop)
+            stream_agent(plain, &mut report, on_delta, on_reasoning, on_sources, on_stage, on_work, stop)
                 .await
                 .map_err(|error| prompt_error_message(settings, &error, attachments))?;
         } else {
@@ -1178,9 +1207,15 @@ pub fn run(
     let mut stage = |stage: Stage| {
         let _ = sender.send(Event::Stage(id, stage));
     };
+    let mut work = |event: WorkEvent| {
+        let _ = match event {
+            WorkEvent::Started(name) => sender.send(Event::ToolStarted(id, name.to_owned())),
+            WorkEvent::Finished(name, ok) => sender.send(Event::ToolFinished(id, name.to_owned(), ok)),
+        };
+    };
     match execute(
         settings, thinking, ask, text, history, attachments, &mut send, &mut reasoning, &mut sources,
-        &mut stage, stop,
+        &mut stage, &mut work, stop,
     ) {
         Ok(report) => {
             let note = if report.truncated {
@@ -1213,7 +1248,7 @@ pub async fn probe_model(settings: &Settings, image: bool) -> Result<String, Str
     };
     let stop = AtomicBool::new(false);
     let reply = walk(settings, true, Ask::Chat, prompt, &[], &attachments, &mut |_| {}, &mut |_| {}, &mut |_| {},
-        &mut |_| {}, &stop, None, None).await?;
+        &mut |_| {}, &mut |_| {}, &stop, None, None).await?;
     if !image {
         return Ok("连通性检测通过，模型已返回文本。".to_owned());
     }
@@ -1491,7 +1526,7 @@ mod tests {
         let report = runtime.block_on(walk(
             &settings, false, Ask::Chat, "给我找一张 Rust 吉祥物的图片", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |references| sources.extend_from_slice(references),
-            &mut |stage| stages.push(stage), &stop,
+            &mut |stage| stages.push(stage), &mut |_| {}, &stop,
             Some(search_fn(|query| panic!("不应调用文本检索：{query}"))), Some(images),
         )).unwrap();
         worker.join().unwrap();
@@ -1779,7 +1814,7 @@ mod tests {
                 &settings, false, Ask::Explain, "需要说明的词", &[], &[], &mut |chunk| chunks.push(chunk.to_owned()),
                 &mut |_| {},
                 &mut |references| sources.extend_from_slice(references),
-                &mut |stage| stages.push(stage), &stop, Some(search), None,
+                &mut |stage| stages.push(stage), &mut |_| {}, &stop, Some(search), None,
             )).unwrap();
             let queries = queries.lock().unwrap().clone();
             assert_eq!(queries.len(), expected_calls);
@@ -1826,7 +1861,7 @@ mod tests {
         let report = runtime.block_on(walk(
             &settings, false, Ask::Chat, "你是谁？", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {},
-            &mut |stage| chat_stages.push(stage), &stop,
+            &mut |stage| chat_stages.push(stage), &mut |_| {}, &stop,
             Some(search_fn(|query| Err(format!("日常对话不应发送到 Tavily：{query}")))),
             None,
         )).unwrap();
@@ -1849,7 +1884,7 @@ mod tests {
         let report = runtime.block_on(walk(
             &settings, true, Ask::Chat, "什么时候发布的？", &history, &[],
             &mut |_| {}, &mut |_| {}, &mut |references| sources.extend_from_slice(references),
-            &mut |stage| search_stages.push(stage), &stop, Some(search.clone()), None,
+            &mut |stage| search_stages.push(stage), &mut |_| {}, &stop, Some(search.clone()), None,
         )).unwrap();
         assert_eq!(report.answer, "第一段第二段");
         assert_eq!(sources[0].url, "https://example.invalid/rust");
@@ -1858,7 +1893,7 @@ mod tests {
         runtime.block_on(walk(
             &settings, false, Ask::Search, "Rust 版本公告", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {},
-            &mut |stage| direct_stages.push(stage), &stop, Some(search), None,
+            &mut |stage| direct_stages.push(stage), &mut |_| {}, &stop, Some(search), None,
         )).unwrap();
         assert_eq!(*queries.lock().unwrap(), ["Rust 1.80 发布日期", "Rust 版本公告"]);
         assert_eq!(direct_stages, [Stage::Searching, Stage::Thinking]);
@@ -1968,7 +2003,7 @@ mod tests {
         let report = runtime.block_on(walk(
             &settings, false, Ask::Explain, "需要说明的词", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |references| snapshots.push(references.to_vec()),
-            &mut |stage| stages.push(stage), &stop, Some(search), None,
+            &mut |stage| stages.push(stage), &mut |_| {}, &stop, Some(search), None,
         )).unwrap();
         worker.join().unwrap();
         let requests: Vec<serde_json::Value> = received.try_iter().collect();
@@ -2032,6 +2067,7 @@ mod tests {
         let result = runtime.block_on(stream_agent_with_idle_timeout(
             runner, &mut report, &mut |_| {}, &mut |_| {},
             &mut |references| snapshots.push(references.to_vec()), &mut |_| {},
+            &mut |_| {},
             &stop, Duration::from_millis(200),
         ));
         if let Err(error) = result {
@@ -2090,7 +2126,7 @@ mod tests {
         let report = runtime.block_on(walk(
             &settings, false, Ask::Explain, "需要说明的词", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |references| snapshots.push(references.to_vec()),
-            &mut |_| {}, &stop, Some(search), None,
+            &mut |_| {}, &mut |_| {}, &stop, Some(search), None,
         )).unwrap();
         worker.join().unwrap();
         let requests: Vec<serde_json::Value> = received.try_iter().collect();
@@ -2137,7 +2173,7 @@ mod tests {
         let error = runtime.block_on(walk(
             &settings, false, Ask::Explain, "需要说明的词", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {},
-            &mut |_| {}, &stop, Some(search), None,
+            &mut |_| {}, &mut |_| {}, &stop, Some(search), None,
         )).unwrap_err();
         worker.join().unwrap();
         let requests: Vec<serde_json::Value> = received.try_iter().collect();
@@ -2182,7 +2218,7 @@ mod tests {
         let report = runtime.block_on(walk(
             &settings, false, Ask::Explain, "需要说明的词", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {},
-            &mut |stage| stages.push(stage), &stop,
+            &mut |stage| stages.push(stage), &mut |_| {}, &stop,
             Some(search_fn(|query| panic!("网关拒绝工具后不应真的检索：{query}"))),
             None,
         )).unwrap();
@@ -2236,7 +2272,7 @@ mod tests {
             let report = runtime.block_on(walk(
                 &settings, false, Ask::Chat, "直接回答我", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {},
-                &mut |stage| stages.push(stage), &stop, search, None,
+                &mut |stage| stages.push(stage), &mut |_| {}, &stop, search, None,
             )).unwrap();
             assert_eq!(report.answer, "直接回答");
             assert!(stages.is_empty(), "没有搜索密钥时不应发阶段：{stages:?}");

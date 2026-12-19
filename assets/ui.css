@@ -872,6 +872,96 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 .reasoning-text:focus-visible { outline-offset: -2px; }
 .reasoning[open] > .reasoning-text { animation: fade-in var(--dur-3) var(--ease-out) both; }
 
+/* 工作链：一行一项，思考过程与工具调用按发生顺序排列。 */
+.work-chain {
+  margin: 0 0 10px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  background: var(--glass);
+  box-shadow: var(--shadow-1);
+  overflow: hidden;
+}
+.work-chain-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  color: var(--ink-muted);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+}
+.work-chain-count { font-weight: 500; letter-spacing: 0; opacity: .85; }
+.work-item + .work-item { border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent); }
+.work-thinking { margin: 0; }
+.work-thinking > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+  transition: color var(--dur-2) var(--ease-out), background var(--dur-2) var(--ease-out);
+}
+.work-thinking > summary::-webkit-details-marker { display: none; }
+.work-thinking > summary:hover { color: var(--ink); background: color-mix(in srgb, var(--brand-soft) 45%, transparent); }
+.work-thinking > summary > span:nth-child(2) { flex: 1; }
+.work-thinking > summary .ico { width: 14px; height: 14px; opacity: .7; transition: transform var(--dur-3) var(--ease-out); }
+.work-thinking[open] > summary .ico { transform: rotate(180deg); }
+.work-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: linear-gradient(140deg, var(--brand), var(--data));
+  box-shadow: 0 0 0 3px var(--brand-soft);
+}
+.work-thinking .reasoning-text {
+  max-height: min(42vh, 240px);
+  overflow: auto;
+  margin: 0 12px 2px;
+  padding: 8px 0 10px 15px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.work-thinking[open] > .reasoning-text { animation: fade-in var(--dur-3) var(--ease-out) both; }
+.work-tool {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+.work-tool .work-icon { display: inline-grid; place-items: center; color: var(--brand-strong); }
+.work-tool .work-icon .ico { width: 15px; height: 15px; }
+.work-tool .work-label { flex: 1; }
+.work-tool .work-state { display: inline-grid; place-items: center; color: var(--ink-muted); }
+.work-tool .work-state .ico { width: 14px; height: 14px; }
+.work-tool.tool-running .work-label { color: var(--ink); }
+.work-tool.tool-done .work-state { color: var(--ok); }
+.work-tool.tool-failed .work-state { color: var(--danger); }
+.work-spinner {
+  display: block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid color-mix(in srgb, var(--brand) 25%, transparent);
+  border-top-color: var(--brand);
+  border-radius: 50%;
+  animation: work-spin .9s linear infinite;
+}
+@keyframes work-spin { to { transform: rotate(360deg); } }
+.work-tool.tool-running .work-icon { animation: stream-breathe 1.5s var(--ease-inout) infinite; }
+
 .response-toolbar { display: flex; align-items: center; gap: 4px; margin: 6px 0 0; }
 .response-toolbar .icon-btn { width: 30px; height: 28px; border-radius: 8px; }
 .response-toolbar-sources {
@@ -1112,8 +1202,8 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
   grid-row: 1;
   margin: -2px -4px 0 0;
 }
-:is(.translation-turn, .search-turn, .explain-turn) .response:has(> .reasoning) > .reasoning { grid-column: 1 / -1; }
-:is(.translation-turn, .search-turn, .explain-turn) .response:has(> .reasoning):has(> .response-toolbar:not(.response-toolbar-sources)) > .response-toolbar { grid-row: 2; }
+:is(.translation-turn, .search-turn, .explain-turn) :is(.response:has(> .reasoning), .response:has(> .work-chain)) > :is(.reasoning, .work-chain) { grid-column: 1 / -1; }
+:is(.translation-turn, .search-turn, .explain-turn) :is(.response:has(> .reasoning), .response:has(> .work-chain)):has(> .response-toolbar:not(.response-toolbar-sources)) > .response-toolbar { grid-row: 2; }
 :is(.translation-turn, .search-turn, .explain-turn) .reply-note { grid-column: 1 / -1; }
 
 /* ---------- 浮窗与浮条 ---------- */
@@ -1433,7 +1523,7 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 }
 
 @media (forced-colors: active) {
-  .btn, .icon-btn, .side-row, .find, input, select, textarea, .composer, .translation-turn, .search-turn, .explain-turn, .settings-section, .panel-page, .selection-bar, .response .callout, .response .stat-card, .response .step-badge, .response .compare-side, .response .compare-verdict {
+  .btn, .icon-btn, .side-row, .find, input, select, textarea, .composer, .translation-turn, .search-turn, .explain-turn, .work-chain, .settings-section, .panel-page, .selection-bar, .response .callout, .response .stat-card, .response .step-badge, .response .compare-side, .response .compare-verdict {
     border-color: ButtonText;
   }
   :focus-visible { outline-color: Highlight; }

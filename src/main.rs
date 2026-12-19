@@ -1764,14 +1764,14 @@ impl App {
     }
 
     fn checkpoint(&self, live: &live::Live) {
-        if live.partial().is_empty() && live.reasoning().is_empty() {
+        if live.partial().is_empty() && live.reasoning().is_empty() && live.work().is_empty() {
             return;
         }
         let binding = self.binding.borrow();
         let Some(binding) = binding.as_ref() else { return; };
         let mut slot = self.vault.borrow_mut();
         let Some(store) = slot.as_mut() else { return; };
-        if let Err(error) = store.checkpoint(&binding.id, &live.id.to_string(), live.partial(), live.reasoning()) {
+        if let Err(error) = store.checkpoint(&binding.id, &live.id.to_string(), live.partial(), live.reasoning(), live.work()) {
             selection::diagnostic(&format!("保存未完成的回复失败：{error}"));
         }
     }
@@ -1781,12 +1781,13 @@ impl App {
         let active = self.live.borrow();
         let sources: Vec<_> = active.as_ref().into_iter().flat_map(|live| live.references()).collect();
         let reasoning = active.as_ref().map_or("", |live| live.reasoning());
+        let work = active.as_ref().map_or(&[][..], |live| live.work());
         let run_id = run.to_string();
         let show_reasoning = active.as_ref().is_some_and(|live| live.thinking);
         let plain = live::compose(text, status.unwrap_or_default(), note);
         let views = self.audience.borrow().listening(run);
         for view in views {
-            let html = reply_for_view(show_reasoning, text, reasoning, &sources, &run_id, status, note);
+            let html = reply_for_view(show_reasoning, text, reasoning, work, &sources, &run_id, status, note);
             match view {
                 "result" | "quick" => self.view_panel(view).show_answer(&html, &plain, false),
                 "full" => full::deliver(self, run, &html),
@@ -2059,9 +2060,10 @@ impl App {
         };
         let replacing = self.replacing.take();
         let at = vault::now_millis();
-        let (reasoning, direction, thinking, anchor, live_id) = {
+        let (work, reasoning, direction, thinking, anchor, live_id) = {
             let active = self.live.borrow();
             (
+                active.as_ref().map_or_else(Vec::new, |live| live.work().to_vec()),
                 active.as_ref().map_or("", |live| live.reasoning()).to_owned(),
                 active.as_ref().and_then(|live| live.direction.clone()),
                 active.as_ref().is_some_and(|live| live.thinking),
@@ -2077,12 +2079,12 @@ impl App {
             let outcome = match &replacing {
                 // 换目标语言重译：上一版译文直接改写，历史里不会留下同一段的两种译文。
                 Some(round) => session::replace_translation(
-                    store, &binding.id, round, answer, &reasoning, direction, thinking, &anchor, at,
+                    store, &binding.id, round, answer, &reasoning, &work, direction, thinking, &anchor, at,
                 )
                     .and_then(|()| store.finish_run(&binding.id, vault::RunPhase::Completed, note, at).map(|_| ())),
                 None => {
                     let kind = direction.map_or(vault::ReplyKind::FollowUp, vault::ReplyKind::Translation);
-                    session::complete_with_note(store, &binding.id, answer, &reasoning, note, Some(kind), at)
+                    session::complete_with_note(store, &binding.id, answer, &reasoning, &work, note, Some(kind), at)
                 }
             };
             if let Err(error) = outcome {
@@ -2488,16 +2490,22 @@ fn reply_for_view(
     show_reasoning: bool,
     text: &str,
     reasoning: &str,
+    work: &[vault::WorkItem],
     sources: &[&vault::Reference],
     run: &str,
     status: Option<&str>,
     note: Option<&str>,
 ) -> String {
-    if show_reasoning {
-        full::reply_with_reasoning(text, reasoning, sources, run, status, note)
+    let fallback = if work.is_empty() && !reasoning.is_empty() {
+        vec![vault::WorkItem::Thinking { text: reasoning.to_owned() }]
     } else {
-        full::reply_without_reasoning(text, sources, run, status, note)
+        Vec::new()
+    };
+    if !show_reasoning && work.is_empty() && fallback.is_empty() {
+        return full::reply_without_reasoning(text, sources, run, status, note);
     }
+    let work = if fallback.is_empty() { work } else { fallback.as_slice() };
+    full::reply_with_work(text, work, sources, run, status, note, show_reasoning)
 }
 
 #[cfg(test)]
@@ -2506,8 +2514,8 @@ mod reply_view_tests {
 
     #[test]
     fn reasoning_is_shown_only_when_the_turn_asked_for_thinking() {
-        let on = reply_for_view(true, "答案", "内部推理", &[], "7", Some("回答中…"), None);
-        let off = reply_for_view(false, "答案", "内部推理", &[], "7", Some("回答中…"), None);
+        let on = reply_for_view(true, "答案", "内部推理", &[], &[], "7", Some("回答中…"), None);
+        let off = reply_for_view(false, "答案", "内部推理", &[], &[], "7", Some("回答中…"), None);
         assert!(on.contains("内部推理"));
         assert!(!off.contains("内部推理"));
         assert!(off.contains("答案") && off.contains(r#"role="status">回答中…"#));
@@ -4290,6 +4298,7 @@ mod turn_tests {
             run_id: Some(run.to_owned()),
             reply_kind,
             reasoning: String::new(),
+            work: Vec::new(),
         };
         vault::Session {
             schema: vault::SCHEMA,
@@ -4305,6 +4314,7 @@ mod turn_tests {
                 reason: None,
                 partial: String::new(),
                 reasoning: String::new(),
+                work: Vec::new(),
             },
             messages: vec![
                 message(Role::User, "你是妈妈", "1", None),
