@@ -17,12 +17,12 @@ pub const MIN_CONFIDENCE: f64 = 0.6;
 /// 供分类调用使用的说明。字段名与 `parse_decision` 一一对应。
 pub const INSTRUCTION: &str = "你是 AI Tool 的会话意图分类器。根据用户本轮消息和会话上下文，判断这一轮应该按哪种模式处理。\n\
 只输出一个 JSON 对象，不要输出 Markdown、代码围栏或任何解释：\n\
-{\"mode\":\"chat|translate|search|explain\",\"source\":\"message|selection|previous_anchor|none\",\"target\":null,\"replace\":false,\"confidence\":0.9}\n\
+{\"mode\":\"chat|translate|search|explain\",\"source\":\"message|selection|previous_anchor|last_reply|none\",\"target\":null,\"replace\":false,\"confidence\":0.9}\n\
 各字段：\n\
 - mode：translate = 用户明确要求翻译文本；search = 用户明确要求搜索或查资料（只有 search_available 为 true 时才能选）；explain = 有明确的待解释对象（选区、句中给出的文本或锚点），任务是解释它的含义、背景或作用，且没有别的任务；chat = 普通对话，包括一般知识问答、写作、改写、闲聊，以及没有明确材料对象的「解释某个概念」。拿不准时选 chat。\n\
-- source：translate / search / explain 的材料来自哪里：message = 用户这句话里直接给出（冒号、引号后等）；selection = 会话的选区原文；previous_anchor = 上一轮锚点或最近一次翻译的源文本；chat 用 none。\n\
+- source：translate / search / explain 的材料来自哪里：message = 用户这句话里直接给出（冒号、引号后等）；selection = 会话的选区原文；previous_anchor = 上一轮锚点或最近一次翻译的源文本；last_reply = 上一条助手回复（只在 translate 时用：上一轮不是翻译、用户只说「翻译成英文」「翻译一下」这类话时，指的就是这条回复）；chat 用 none。\n\
 - target：只在 translate 时有意义。用户本句明确指定了目标语言就填那个语言名（如「德文」「English」），没有指定填 null。\n\
-- replace：只有当 translate 且最近一轮（last_turn_mode）就是 translate，用户在给已有译文换目标语言、或要求重译同一份原文时才为 true；否则 false。最近一轮不是 translate 时，用户只说「翻译成德文」这类没给新材料的话，应判 chat（由主模型结合上下文回答），不要判 translate。\n\
+- replace：只有当 translate 且最近一轮（last_turn_mode）就是 translate，用户在给已有译文换目标语言、或要求重译同一份原文时才为 true；否则 false。最近一轮不是 translate 时，用户明确要求翻译仍判 translate（例如上一轮是 chat，用户说「翻译成英文」「翻译一下」：source=last_reply、replace=false，用最近一条助手回复作新原文，不要判 chat）；是否替换由程序按最近一轮判断。\n\
 - last_turn_mode：会话里最近一轮的模式，没有历史时为 null。判断用户是不是在接上一张卡片时要参考它。\n\
 - confidence：0 到 1 的数字。低于 0.6 会被当作普通对话；不确定时给低分或直接选 chat。\n\
 另外：search_available 为 false 时不要选 search；附件不改变材料来源的约定。";
@@ -33,6 +33,7 @@ pub enum Channel {
     Message,
     Selection,
     PreviousAnchor,
+    LastReply,
 }
 
 /// 一次分类的解码结果（已通过模式、来源与置信度校验）。
@@ -149,6 +150,15 @@ fn last_turn_mode(session: &Session) -> Option<TurnMode> {
 /// 上一轮（对话里最近的一轮）是否为翻译。
 pub fn previous_turn_is_translate(session: Option<&Session>) -> bool {
     session.and_then(last_turn_mode) == Some(TurnMode::Translate)
+}
+
+/// 最近一条助手回复的正文（不含推理）。上一轮不是翻译但用户要求翻译时，
+/// 这段正文就是新翻译卡片的原文。
+fn last_reply_material(session: &Session) -> Option<String> {
+    session.messages.iter().rev()
+        .find(|message| message.role == Role::Assistant)
+        .map(|message| message.text.trim().to_owned())
+        .filter(|text| !text.is_empty())
 }
 
 /// 批次 2 之前的翻译没有回合元数据：答案带 `Translation` 标记，问题在同一 run_id 下。
@@ -471,6 +481,16 @@ fn anchor_material(session: Option<&Session>) -> Option<String> {
     })
 }
 
+/// 只说了目标语言或「翻译一下」时取哪段原文：上一轮是翻译就取那张卡的源文本
+///（替换型）；否则优先取最近一条助手回复，再退到会话锚点（新增一张翻译卡）。
+fn context_material(session: Option<&Session>) -> Option<String> {
+    if previous_turn_is_translate(session) {
+        anchor_material(session)
+    } else {
+        session.and_then(last_reply_material).or_else(|| anchor_material(session))
+    }
+}
+
 fn translate_plan(session: Option<&Session>, material: String, target: Option<String>, replace: bool) -> Plan {
     let material = material.trim().to_owned();
     // 只有上一轮就是翻译，这张卡才存在并可被改写；上一轮是别的回合时
@@ -492,12 +512,10 @@ pub fn fast_path(text: &str, session: Option<&Session>, search_configured: bool)
 
     // 1. 整句换语言/重译指令，沿用既有的识别规则。
     if let Some(language) = settings::requested_translation_language(raw) {
-        // 上一轮不是翻译就没有「当前这张」译文卡可换：把原话交给主模型，
-        // 按普通对话结合上下文回答。
-        if !previous_turn_is_translate(session) {
+        // 上一轮是翻译就换那张卡；不是翻译就以最近助手回复为原文新建一张卡。
+        let Some(material) = context_material(session) else {
             return Some(chat_plan(raw));
-        }
-        let material = anchor_material(session)?;
+        };
         return Some(translate_plan(session, material, Some(language.to_owned()), true));
     }
 
@@ -530,12 +548,11 @@ pub fn fast_path(text: &str, session: Option<&Session>, search_configured: bool)
         let (after, _) = strip_leader_colon(&rest);
         let trimmed = trim_tail_particles(after);
         let from_anchor = trimmed.is_empty() || is_deictic(trimmed);
-        // 句子里没有新原文、只是在要求换目标语言：同样只在上一轮是翻译时才改写。
-        if from_anchor && !previous_turn_is_translate(session) {
-            return Some(chat_plan(raw));
-        }
         let material = if from_anchor {
-            anchor_material(session)?
+            let Some(material) = context_material(session) else {
+                return Some(chat_plan(raw));
+            };
+            material
         } else {
             clean_material(after)?
         };
@@ -547,12 +564,11 @@ pub fn fast_path(text: &str, session: Option<&Session>, search_configured: bool)
         let (after, had_colon) = strip_leader_colon(rest);
         let trimmed = trim_tail_particles(after);
         let from_anchor = trimmed.is_empty() || is_deictic(trimmed);
-        // 「重新翻译」这种不带新原文的重译，也要上一轮就是翻译才成立。
-        if from_anchor && retranslate && !previous_turn_is_translate(session) {
-            return Some(chat_plan(raw));
-        }
         let material = if from_anchor {
-            anchor_material(session)?
+            let Some(material) = context_material(session) else {
+                return Some(chat_plan(raw));
+            };
+            material
         } else if had_colon {
             clean_material(after)?
         } else {
@@ -645,6 +661,7 @@ pub fn parse_decision(reply: &str) -> Option<Decision> {
         "message" => Channel::Message,
         "selection" => Channel::Selection,
         "previous_anchor" | "previous-anchor" | "anchor" => Channel::PreviousAnchor,
+        "last_reply" | "last-reply" | "lastreply" | "previous_reply" | "previous-reply" | "assistant" => Channel::LastReply,
         _ => return None,
     };
     let target = if mode == TurnMode::Translate {
@@ -678,6 +695,7 @@ pub fn classification_input(message: &str, session: Option<&Session>, search_con
         "selection": session.and_then(selection_anchor).map(|anchor| truncate(&anchor, 1500)),
         "previous_anchor": session.and_then(latest_anchor).map(|anchor| truncate(&anchor, 1500)),
         "last_translation_source": session.and_then(latest_translation_source).map(|anchor| truncate(&anchor, 1500)),
+        "last_reply": session.and_then(last_reply_material).map(|text| truncate(&text, 1500)),
         "last_turn_mode": session.and_then(last_turn_mode).map(mode_name),
         "recent_turns": recent,
         "search_available": search_configured,
@@ -699,6 +717,11 @@ fn extract_material(message: &str, mode: TurnMode) -> Option<String> {
     }
     match mode {
         TurnMode::Translate => {
+            // 整句只指定了目标语言、没有给出原文（如「翻译成英文」）：由上下文取原文，
+            // 不能把「成英文」当成材料。
+            if settings::requested_translation_language(message).is_some() {
+                return None;
+            }
             if let Some((_, rest)) = parse_target(message.trim()) {
                 let (after, _) = strip_leader_colon(&rest);
                 let trimmed = trim_tail_particles(after);
@@ -768,24 +791,36 @@ pub fn resolve(decision: &Decision, message: &str, session: Option<&Session>, se
     if decision.mode == TurnMode::Search && !search_configured {
         return chat_plan(message);
     }
+    let previous_is_translate = previous_turn_is_translate(session);
     let material = match decision.source {
         Channel::Message => extract_material(message, decision.mode),
         Channel::Selection => session.and_then(|session| selection_anchor(session).or_else(|| latest_anchor(session))),
-        Channel::PreviousAnchor => session.and_then(|session| latest_anchor(session).or_else(|| selection_anchor(session))),
+        Channel::PreviousAnchor => {
+            if decision.mode == TurnMode::Translate && !previous_is_translate {
+                // 上一轮不是翻译就没有「上一张卡」可指，优先上一条助手回复。
+                session.and_then(|session| {
+                    last_reply_material(session)
+                        .or_else(|| latest_anchor(session).or_else(|| selection_anchor(session)))
+                })
+            } else {
+                session.and_then(|session| latest_anchor(session).or_else(|| selection_anchor(session)))
+            }
+        }
+        Channel::LastReply if decision.mode == TurnMode::Translate => session.and_then(last_reply_material),
+        Channel::LastReply => None,
     };
-    let Some(material) = material.map(|material| material.trim().to_owned()).filter(|material| !material.is_empty()) else {
-        return chat_plan(message);
-    };
+    // 翻译意图只要没有更具体的原文，就按上下文取（上一轮是翻译取源文本，否则取上一条回复）。
+    let material = material
+        .map(|material| material.trim().to_owned())
+        .filter(|material| !material.is_empty())
+        .or_else(|| {
+            (decision.mode == TurnMode::Translate)
+                .then(|| context_material(session))
+                .flatten()
+        });
+    let Some(material) = material else { return chat_plan(message) };
     let mut plan = Plan { ask: ask_for(decision.mode), text: material, target: None, replacing: None };
     if decision.mode == TurnMode::Translate {
-        let previous_is_translate = previous_turn_is_translate(session);
-        // 只凭锚点换目标语言/重译时，上一轮必须就是翻译；
-        // 否则没有该改写的卡片，照普通对话交给主模型。
-        if !previous_is_translate && decision.source != Channel::Message
-            && (decision.replace || decision.target.is_some())
-        {
-            return chat_plan(message);
-        }
         plan.target = decision.target.clone();
         if decision.replace && previous_is_translate {
             plan.replacing = session.and_then(|session| latest_translation_for(session, &plan.text));
@@ -843,6 +878,19 @@ mod tests {
         )
     }
 
+    fn chat_session() -> Session {
+        session(
+            "quick",
+            json!([
+                {"run_id": "1", "mode": "chat", "thinking": true, "input": "你是谁"}
+            ]),
+            json!([
+                {"role": "user", "text": "你是谁", "at": 1, "run_id": "1"},
+                {"role": "assistant", "text": "我是 DeepSeek，一个 AI 助手。", "at": 2, "run_id": "1"}
+            ]),
+        )
+    }
+
     fn empty_session(entry: &str) -> Session {
         session(entry, json!([]), json!([]))
     }
@@ -879,31 +927,33 @@ mod tests {
     }
 
     #[test]
-    fn switching_language_after_a_chat_turn_is_ordinary_chat() {
+    fn translation_intent_after_a_chat_turn_makes_a_new_card_from_the_last_reply() {
         let chat = translate_then_chat_session();
-        // 上一轮是 Chat：不再回头改写较早的翻译卡，原话交给主模型按上下文回答。
+        // 上一轮是 Chat，但用户明确要求翻译：以上一条助手回复为新原文出翻译卡，不改写旧卡。
         let plan = fast_path("翻译成俄文", Some(&chat), true).expect("换语言指令仍走快路");
-        assert_eq!(plan.ask, Ask::Chat);
-        assert_eq!(plan.text, "翻译成俄文");
-        assert_eq!(plan.target, None);
+        assert_eq!(plan.ask, Ask::Translate);
+        assert_eq!(plan.text, "А я?");
+        assert_eq!(plan.target.as_deref(), Some("русский"));
         assert_eq!(plan.replacing, None);
 
-        // 分类器给出同样的意图时也按普通对话落地。
+        // 分类器给出翻译意图、来源指向上文时落成同一张新卡；上一轮不是翻译时
+        // previous_anchor 退到最近一条助手回复。
         let plan = resolve(
             &decision(TurnMode::Translate, Channel::PreviousAnchor, Some("русский"), true),
             "翻译成俄文", Some(&chat), true,
         );
-        assert_eq!(plan.ask, Ask::Chat);
-        assert_eq!(plan.text, "翻译成俄文");
-        assert_eq!(plan.target, None);
+        assert_eq!(plan.ask, Ask::Translate);
+        assert_eq!(plan.text, "А я?");
+        assert_eq!(plan.target.as_deref(), Some("русский"));
         assert_eq!(plan.replacing, None);
 
         let plan = resolve(
-            &decision(TurnMode::Translate, Channel::PreviousAnchor, None, true),
-            "重新翻译", Some(&chat), true,
+            &decision(TurnMode::Translate, Channel::LastReply, None, false),
+            "翻译一下", Some(&chat), true,
         );
-        assert_eq!(plan.ask, Ask::Chat);
-        assert_eq!(plan.text, "重新翻译");
+        assert_eq!(plan.ask, Ask::Translate);
+        assert_eq!(plan.text, "А я?");
+        assert_eq!(plan.replacing, None);
 
         // 句子里给了新的原文就是一次新的翻译，沿用老译文卡；上一轮不是翻译时也不改写旧卡。
         let plan = fast_path("翻译成德文：abc", Some(&chat), true).expect("新原文应走快路");
@@ -915,6 +965,44 @@ mod tests {
         assert_eq!(plan.ask, Ask::Translate);
         assert_eq!(plan.text, "一句新的话");
         assert_eq!(plan.replacing, None);
+
+        // 没有任何可翻译的上文时仍回落普通对话，不空发翻译。
+        let empty = empty_session("quick");
+        let plan = fast_path("翻译成英文", Some(&empty), true).expect("无材料时应回落对话");
+        assert_eq!(plan.ask, Ask::Chat);
+        assert_eq!(plan.text, "翻译成英文");
+        assert_eq!(plan.replacing, None);
+    }
+
+    #[test]
+    fn a_language_request_after_an_ordinary_answer_translates_that_answer() {
+        let chat = chat_session();
+        let plan = fast_path("翻译成英文", Some(&chat), true).expect("换语言指令应走快路");
+        assert_eq!(plan.ask, Ask::Translate);
+        assert_eq!(plan.text, "我是 DeepSeek，一个 AI 助手。");
+        assert_eq!(plan.target.as_deref(), Some("English"));
+        assert_eq!(plan.replacing, None);
+
+        // 「翻译一下」这种不指定语言的裸命令同样取上一条助手回复。
+        let plan = fast_path("翻译一下", Some(&chat), true).expect("裸翻译命令应走快路");
+        assert_eq!(plan.ask, Ask::Translate);
+        assert_eq!(plan.text, "我是 DeepSeek，一个 AI 助手。");
+        assert_eq!(plan.replacing, None);
+
+        // 句中指代上文的翻译指令也取上一条助手回复，并接受句中的目标语言。
+        let plan = fast_path("把上一段翻译成英文", Some(&chat), true).expect("指代上文的翻译应走快路");
+        assert_eq!(plan.ask, Ask::Translate);
+        assert_eq!(plan.text, "我是 DeepSeek，一个 AI 助手。");
+        assert_eq!(plan.target.as_deref(), Some("English"));
+        assert_eq!(plan.replacing, None);
+
+        // 分类器没给出可用来源时，翻译意图同样用上一条助手回复当新原文。
+        let plan = resolve(
+            &decision(TurnMode::Translate, Channel::Message, Some("English"), false),
+            "翻译成英文", Some(&chat), true,
+        );
+        assert_eq!(plan.ask, Ask::Translate);
+        assert_eq!(plan.text, "我是 DeepSeek，一个 AI 助手。");
     }
 
     #[test]
@@ -966,8 +1054,8 @@ mod tests {
             ]),
         );
         let plan = fast_path("翻译成德文", Some(&reordered), true).expect("换语言指令走快路");
-        assert_eq!(plan.ask, Ask::Chat, "上一轮（按消息顺序）是聊天，不该改更早的翻译卡");
-        assert_eq!(plan.text, "翻译成德文");
+        assert_eq!(plan.ask, Ask::Translate, "上一轮（按消息顺序）是聊天：不改更早的翻译卡，以上一条回复为新原文");
+        assert_eq!(plan.text, "А я?");
         assert_eq!(plan.replacing, None);
     }
 
@@ -1055,6 +1143,13 @@ mod tests {
         assert_eq!(decoded.source, Channel::PreviousAnchor);
         assert_eq!(decoded.target.as_deref(), Some("Deutsch"));
         assert!(decoded.replace);
+
+        let reply = "{\"mode\":\"translate\",\"source\":\"last_reply\",\"target\":\"English\",\"replace\":false,\"confidence\":0.9}";
+        let decoded = parse_decision(reply).expect("last_reply 来源应能解码");
+        assert_eq!(decoded.mode, TurnMode::Translate);
+        assert_eq!(decoded.source, Channel::LastReply);
+        assert_eq!(decoded.target.as_deref(), Some("English"));
+        assert!(!decoded.replace);
 
         assert_eq!(parse_decision("{\"mode\":\"translate\",\"source\":\"message\",\"confidence\":0.59}"), None);
         assert_eq!(parse_decision("{\"mode\":\"translate\",\"confidence\":0.9}"), None);
@@ -1145,6 +1240,7 @@ mod tests {
         assert_eq!(input["selection"], "abc");
         assert_eq!(input["previous_anchor"], "abc");
         assert_eq!(input["last_translation_source"], "abc");
+        assert_eq!(input["last_reply"], "abc 的译文");
         assert_eq!(input["last_turn_mode"], "translate");
         assert_eq!(input["search_available"], true);
         assert_eq!(input["recent_turns"].as_array().map(Vec::len), Some(1));
@@ -1156,6 +1252,7 @@ mod tests {
             .expect("分类输入应是 JSON");
         assert_eq!(input["selection"], Value::Null);
         assert_eq!(input["previous_anchor"], Value::Null);
+        assert_eq!(input["last_reply"], Value::Null);
         assert_eq!(input["last_turn_mode"], Value::Null);
         assert_eq!(input["search_available"], false);
 
@@ -1164,6 +1261,7 @@ mod tests {
             .expect("分类输入应是 JSON");
         assert_eq!(input["last_turn_mode"], "chat");
         assert_eq!(input["last_translation_source"], "你是妈妈");
+        assert_eq!(input["last_reply"], "А я?");
     }
 
     #[test]
@@ -1174,11 +1272,13 @@ mod tests {
         settings.tavily_api_key = "intent-sample-search-enabled".to_owned();
         let translate = translate_session();
         let square = empty_session("quick");
+        let chat = translate_then_chat_session();
         let cases: Vec<(&str, &Session, TurnMode, Option<&str>, bool)> = vec![
             ("翻译成德文", &translate, TurnMode::Translate, Some("Deutsch"), true),
             ("搜索这个东西", &translate, TurnMode::Search, None, false),
             ("你是谁", &square, TurnMode::Chat, None, false),
             ("帮我翻译这个：How are you?", &square, TurnMode::Translate, None, false),
+            ("翻译成英文", &chat, TurnMode::Translate, Some("English"), false),
         ];
         for (message, session, expected_mode, expected_target, expected_replace) in cases {
             let prompt = classification_input(message, Some(session), true);
