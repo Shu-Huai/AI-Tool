@@ -398,6 +398,10 @@ struct App {
     replacing: Cell<Option<String>>,
     /// 还没有会话时先记下用户在思考开关上的选择，发出第一轮时按它建会话。
     thinking_pending: RefCell<std::collections::BTreeMap<&'static str, bool>>,
+    /// 「用户审批」模式下，那一轮等着的决定通道：页面点允许或拒绝就送回这里。
+    approval_answer: RefCell<Option<mpsc::Sender<bool>>>,
+    /// 已经回答过的审批卡 token；同一张卡重复点击、迟到的消息不再往通道里塞。
+    approval_answered: Cell<Option<u64>>,
     /// 等分类结果的发送请求；每个视图最多一条。
     intent_jobs: RefCell<std::collections::BTreeMap<&'static str, IntentJob>>,
     intent_sender: mpsc::Sender<IntentReply>,
@@ -661,6 +665,8 @@ fn run(update_result: Option<&str>, login_launch: bool) -> std::io::Result<()> {
                 binding: RefCell::new(None),
                 replacing: Cell::new(None),
                 thinking_pending: RefCell::new(std::collections::BTreeMap::new()),
+                approval_answer: RefCell::new(None),
+                approval_answered: Cell::new(None),
                 intent_jobs: RefCell::new(std::collections::BTreeMap::new()),
                 intent_sender,
                 intent_replies,
@@ -1250,6 +1256,22 @@ impl App {
         true
     }
 
+    /// 审批卡上的「允许 / 拒绝」：token 必须还是当前这一张，且一张卡只回答一次。
+    fn answer_approval(&self, token: u64, allow: bool) -> bool {
+        let valid = self.live.borrow().as_ref()
+            .and_then(|live| live.approval())
+            .is_some_and(|request| request.token == token);
+        if !valid || self.approval_answered.get() == Some(token) {
+            return false;
+        }
+        let sent = self.approval_answer.borrow().as_ref()
+            .is_some_and(|sender| sender.send(allow).is_ok());
+        if sent {
+            self.approval_answered.set(Some(token));
+        }
+        sent
+    }
+
     /// 两种发起方式的共同部分：`existing` 有值就续指定会话，没有就按入口槽位走。
     unsafe fn start(
         &self,
@@ -1369,6 +1391,14 @@ impl App {
             .map(|session| context_for_turn(ask, turns_of(session)))
             .unwrap_or_default();
         let (sender, receiver) = mpsc::channel();
+        // 「用户审批」模式下，工作线程在 ApprovalGate 里等这个通道的答案；允许/拒绝由页面消息送来。
+        let (decision_sender, decision_receiver) = mpsc::channel::<bool>();
+        *self.approval_answer.borrow_mut() = Some(decision_sender);
+        self.approval_answered.set(None);
+        let approval = chat::ApprovalGate::new(
+            sender.clone(), id, settings.tool_permission, decision_receiver,
+            settings.clone(), text.to_owned(), context.clone(),
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let direction = (ask == chat::Ask::Translate).then(|| vault::TranslationDirection {
@@ -1417,7 +1447,7 @@ impl App {
         let vault_root = self.vault.borrow().as_ref().map(|vault| vault.root().to_owned());
         std::thread::spawn(move || {
             let outcome = model_attachments(ask, &context, loaded.as_ref(), vault_root.as_deref(), &run_id, &uploads)
-                .and_then(|files| chat::run(&settings, thinking, ask, &question, &context, &files, id, &sender, &worker_stop));
+                .and_then(|files| chat::run(&settings, thinking, ask, &question, &context, &files, id, &sender, &worker_stop, Some(approval)));
             let event = match outcome {
                 Ok((answer, note)) => chat::Event::Done(id, answer, note),
                 Err(reason) => chat::Event::Failed(id, reason),
@@ -1758,6 +1788,10 @@ impl App {
         let active = self.live.borrow().as_ref().map(|live| (live.id, live.partial().to_owned()));
         let Some((run, partial)) = active else { return; };
         if self.audience.borrow().listening(run).contains(&view) {
+            // 先收起审批卡，再画「已停止」的终态：否则停止后的页面里还留着一张能点的旧卡。
+            if let Some(live) = self.live.borrow_mut().as_mut() {
+                live.dismiss_approval();
+            }
             self.deliver(run, &partial, None, Some("这一轮已停止。"));
             self.stop_run();
         }
@@ -1788,6 +1822,10 @@ impl App {
         let views = self.audience.borrow().listening(run);
         for view in views {
             let html = reply_for_view(show_reasoning, text, reasoning, work, &sources, &run_id, status, note);
+            let html = match active.as_ref().and_then(|live| live.approval()) {
+                Some(request) => format!("{html}{}", full::approval_card(request)),
+                None => html,
+            };
             match view {
                 "result" | "quick" => self.view_panel(view).show_answer(&html, &plain, false),
                 "full" => full::deliver(self, run, &html),
@@ -1956,6 +1994,11 @@ impl App {
             Some("pin") => panel.toggle_pin(),
             Some("thinking") => {
                 self.set_thinking(view, message["on"].as_bool().unwrap_or(false));
+            }
+            Some("approval") => {
+                let token = message["token"].as_u64().unwrap_or(0);
+                let allow = message["allow"].as_bool().unwrap_or(false);
+                self.answer_approval(token, allow);
             }
             Some("stop") => self.cancel_from(view),
             Some("escape") => { self.escape_focused_panel(panel); }
@@ -2709,6 +2752,7 @@ mod webview_tests {
             launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "",
+            tool_permission: crate::settings::ToolPermission::Auto,
             webdav_state: "{}",
             update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
             status: "",

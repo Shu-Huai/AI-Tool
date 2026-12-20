@@ -3,7 +3,7 @@
 //! 网络线程只管往通道里塞 `chat::Event`，界面线程在定时器里把事件吸干。
 //! 这里只放纯逻辑（拼文本、判终态），不碰任何窗口句柄，方便单测。
 
-use crate::chat::{Ask, Event, Stage};
+use crate::chat::{ApprovalRequest, Ask, Event, Stage};
 use crate::vault::{Reference, TranslationDirection, TurnMode, WorkItem, WorkState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -60,6 +60,7 @@ pub struct Live {
     references: Vec<Reference>,
     references_changed: bool,
     stage: Option<Stage>,
+    approval: Option<ApprovalRequest>,
 }
 
 impl Live {
@@ -82,6 +83,7 @@ impl Live {
             references: Vec::new(),
             references_changed: false,
             stage: None,
+            approval: None,
         }
     }
 
@@ -148,6 +150,16 @@ impl Live {
         &self.references
     }
 
+    /// 等着用户点「允许 / 拒绝」的那一次工具调用；下一个事件（或结束）一到就收起。
+    pub fn approval(&self) -> Option<&ApprovalRequest> {
+        self.approval.as_ref()
+    }
+
+    /// 停止/取消时收起审批卡：随后重画的终态里不应还有一张可以点的旧卡。
+    pub fn dismiss_approval(&mut self) {
+        self.approval = None;
+    }
+
     pub fn checkpoint_due(&mut self) -> bool {
         if (self.answer.is_empty() && self.reasoning.is_empty() && self.work.is_empty()) ||
             self.last_checkpoint.is_some_and(|at| at.elapsed() < Duration::from_millis(700)) {
@@ -173,6 +185,17 @@ impl Live {
                 }
                 Err(_) => break,
             };
+            if !matches!(&event, Event::Approval(id, _) if *id == self.id) {
+                let mine = match &event {
+                    Event::Sources(id, _) | Event::Stage(id, _) | Event::ToolStarted(id, _)
+                    | Event::ToolFinished(id, _, _) | Event::ReasoningDelta(id, _)
+                    | Event::Delta(id, _) | Event::Done(id, _, _) | Event::Failed(id, _)
+                    | Event::Approval(id, _) => *id == self.id,
+                };
+                if mine {
+                    self.approval = None;
+                }
+            }
             match event {
                 Event::Sources(id, references) if id == self.id && !self.finished => {
                     self.references = references;
@@ -206,6 +229,11 @@ impl Live {
                     }
                 }
                 Event::ToolFinished(_, _, _) => {},
+                Event::Approval(id, request) if id == self.id && !self.finished => {
+                    self.approval = Some(request);
+                    step = Some(Step::Repaint);
+                }
+                Event::Approval(_, _) => {},
                 Event::ReasoningDelta(id, text) => {
                     if id != self.id || self.finished {
                         continue;
@@ -508,5 +536,46 @@ mod tests {
     #[test]
     fn compose_drops_an_empty_note_instead_of_leaving_a_dash() {
         assert_eq!(compose("正文", "正在翻译…", Some("")), "正文");
+    }
+
+    #[test]
+    fn approval_waits_for_an_answer_then_clears_on_the_next_event() {
+        let (sender, receiver) = channel();
+        let mut live = Live::start(6, Ask::Chat, receiver, Arc::new(AtomicBool::new(false)));
+        sender.send(Event::Stage(6, Stage::Searching)).unwrap();
+        sender.send(Event::ToolStarted(6, "tavily_search".to_owned())).unwrap();
+        sender.send(Event::Approval(6, ApprovalRequest {
+            token: 42,
+            tool: "tavily_search".to_owned(),
+            detail: "Rust 发布".to_owned(),
+        })).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert_eq!(live.approval().map(|request| request.token), Some(42));
+        assert_eq!(live.status(), Some(""), "工具还没跑完，不能提前放出复制按钮");
+        sender.send(Event::ToolFinished(6, "tavily_search".to_owned(), false)).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert!(live.approval().is_none(), "下一次工具事件一到，旧审批卡就要收起");
+        sender.send(Event::Approval(7, ApprovalRequest {
+            token: 43,
+            tool: "tavily_search".to_owned(),
+            detail: "别人的".to_owned(),
+        })).unwrap();
+        assert_eq!(live.absorb(), None);
+        assert!(live.approval().is_none(), "别人的审批请求不应挂到这条流上");
+    }
+
+    #[test]
+    fn done_clears_a_still_visible_approval_card() {
+        let (sender, receiver) = channel();
+        let mut live = Live::start(6, Ask::Chat, receiver, Arc::new(AtomicBool::new(false)));
+        sender.send(Event::Approval(6, ApprovalRequest {
+            token: 7,
+            tool: "web_fetch".to_owned(),
+            detail: "https://example.com".to_owned(),
+        })).unwrap();
+        assert!(matches!(live.absorb(), Some(Step::Repaint)));
+        sender.send(Event::Done(6, "完成".to_owned(), None)).unwrap();
+        assert!(matches!(live.absorb(), Some(Step::Done(_, _))));
+        assert!(live.approval().is_none());
     }
 }

@@ -16,6 +16,22 @@ use std::path::{Path, PathBuf};
 pub const SCHEMA: u32 = 1;
 pub const DEFAULT_RESTORE_MINUTES: u32 = 3;
 
+/// 模型发起工具调用时如何决定放行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolPermission {
+    /// 每次调用都停下来，等用户点允许或拒绝。
+    Ask,
+    /// 每次调用前让模型判断是否允许（默认）。
+    Auto,
+    /// 全部直接执行。
+    Full,
+}
+
+impl Default for ToolPermission {
+    fn default() -> Self { Self::Auto }
+}
+
 /// 写进配置里的默认端点。用户可以在 JSON 里改。
 const DEFAULT_ENDPOINT: &str = "https://api.commandcode.ai/provider/v1";
 const DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash";
@@ -40,6 +56,8 @@ pub struct Settings {
     pub launch_at_login: bool,
     pub quick_disable_thinking: bool,
     pub tavily_api_key: String,
+    /// 模型工具调用前的审批方式；旧配置没有这个字段时按自动审批读入。
+    pub tool_permission: ToolPermission,
     /// 随旧版配置保留，当前版本的请求由发起窗口及快捷功能开关决定。
     pub reasoning: String,
     /// 单次回复的 token 上限。推理算在里面，所以不能给太小。
@@ -62,6 +80,7 @@ impl Default for Settings {
             launch_at_login: false,
             quick_disable_thinking: true,
             tavily_api_key: String::new(),
+            tool_permission: ToolPermission::Auto,
             reasoning: String::new(),
             max_tokens: 2048,
             provider_params: serde_json::Map::new(),
@@ -490,5 +509,19 @@ mod tests {
         })).unwrap();
         assert_eq!(settings.restore_minutes, DEFAULT_RESTORE_MINUTES);
         assert!(settings.quick_disable_thinking);
+        assert_eq!(settings.tool_permission, ToolPermission::Auto);
+    }
+
+    #[test]
+    fn tool_permission_defaults_to_auto_and_round_trips_its_names() {
+        assert_eq!(Settings::default().tool_permission, ToolPermission::Auto);
+        for (name, expected) in [
+            ("ask", ToolPermission::Ask),
+            ("auto", ToolPermission::Auto),
+            ("full", ToolPermission::Full),
+        ] {
+            let parsed: ToolPermission = serde_json::from_value(serde_json::json!(name)).unwrap();
+            assert_eq!(parsed, expected);
+        }
     }
 }

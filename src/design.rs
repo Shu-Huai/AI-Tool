@@ -5,6 +5,7 @@
 //! 结构和文案能在普通单测里钉住；窗口、IPC、WebView 由各自模块负责。
 
 use crate::render::escape;
+use crate::settings::ToolPermission;
 
 /// 界面样式表。编译期嵌进二进制，运行时不依赖仓库目录。
 pub const CSS: &str = include_str!("../assets/ui.css");
@@ -484,6 +485,7 @@ const CHAT_SCRIPT: &str = r#"(function(){
     if(!action){ return; }
     var name=action.getAttribute('data-action');
     if(name==='thinking'){ post({kind:'thinking', on: action.getAttribute('aria-pressed')!=='true'}); return; }
+    if(name==='approval-allow'||name==='approval-deny'){ post({kind:'approval', allow:name==='approval-allow', token:Number(action.getAttribute('data-token')||0)}); return; }
     if(name==='copy'){ copyReply(action,window.setNotice); return; }
     if(name==='confirm-delete'){
       if(currentConversation){
@@ -795,6 +797,7 @@ const PANEL_SCRIPT: &str = r#"(function(){
     var name=action.getAttribute('data-action');
     if(name==='copy'){ copyReply(action,window.setPanelNotice); return; }
     if(name==='thinking'){ post({kind:'thinking', on: action.getAttribute('aria-pressed')!=='true'}); return; }
+    if(name==='approval-allow'||name==='approval-deny'){ post({kind:'approval', allow:name==='approval-allow', token:Number(action.getAttribute('data-token')||0)}); return; }
     if(name==='pin'){
       var pressed=action.getAttribute('aria-pressed')!=='true';
       window.setPinned(pressed);
@@ -931,10 +934,25 @@ pub struct SettingsPage<'a> {
     pub launch_at_login: bool,
     pub active_hotkey: Option<&'a str>,
     pub tavily_api_key: &'a str,
+    pub tool_permission: ToolPermission,
     pub webdav_state: &'a str,
     pub update_state: &'a str,
     /// 页面打开时显示的状态提示（例如保存成功）。
     pub status: &'a str,
+}
+
+fn permission_options(current: ToolPermission) -> String {
+    [
+        ("ask", "用户审批", ToolPermission::Ask),
+        ("auto", "自动审批", ToolPermission::Auto),
+        ("full", "完全控制", ToolPermission::Full),
+    ]
+    .iter()
+    .map(|(value, label, permission)| format!(
+        r#"<option value="{value}"{active}>{label}</option>"#,
+        active = if *permission == current { " selected" } else { "" }
+    ))
+    .collect()
 }
 
 /// 设置页。常规选项共用保存栏，同步和更新各自提供操作入口。
@@ -966,6 +984,8 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
   <label class="field"><div>API 端点</div><div><input data-field="endpoint" type="url" value="{endpoint}" placeholder="https://api.example.com/v1"></div></label>
   <label class="field"><div>API Key</div><div class="field-control"><input data-field="api_key" type="password" value="{key}"><button class="btn line-btn" type="button" data-action="reveal">显示</button></div></label>
   <label class="field"><div>模型</div><div><input data-field="model" value="{model}" placeholder="deepseek-chat"></div></label>
+  <label class="field"><div>工具权限<small>用户审批——每次工具调用都要你允许；自动审批——由模型在每次工具调用前判断是否允许；完全控制——所有工具直接执行。</small></div>
+    <div>{tool_permission}</div></label>
   <div class="settings-info">{model_probe}{vision_probe}</div>
 </section>
 <section class="settings-section"><h2>联网搜索</h2>
@@ -976,6 +996,7 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
         endpoint = escape(page.endpoint),
         key = escape(page.api_key),
         model = escape(page.model),
+        tool_permission = select(r#"data-field="tool_permission""#, &permission_options(page.tool_permission)),
         model_probe = probe("model", "检测模型连通性"),
         vision_probe = probe("vision", "检测多模态（图片）"),
         search_probe = probe("search", "检测搜索连通性"),
@@ -1454,6 +1475,7 @@ mod tests {
         assert!(on.contains(r#"data-action="thinking" aria-pressed="true""#), "{on}");
         assert!(off.contains(r#"data-action="thinking" aria-pressed="false""#), "{off}");
         assert!(on.contains("name==='thinking'"), "完整窗口要能点击切换：{on}");
+        assert!(on.contains("name==='approval-allow'"), "完整窗口要能回应审批卡：{on}");
         assert!(chat_page(&chat).contains(r#"aria-pressed="true""#), "完整窗口默认开思考");
 
         let quick = PanelPage {
@@ -1466,6 +1488,7 @@ mod tests {
         let small_on = panel_page_with_thinking(&quick, true);
         assert!(small.contains(r#"data-action="thinking" aria-pressed="false""#), "{small}");
         assert!(small.contains("name==='thinking'"), "小窗也要能点击切换：{small}");
+        assert!(small.contains("name==='approval-allow'"), "小窗也要能回应审批卡：{small}");
         assert!(small_on.contains(r#"data-action="thinking" aria-pressed="true""#), "{small_on}");
         assert!(small_on.contains("window.setThinking"));
         fn composer_part(page: &str) -> &str {
@@ -1496,6 +1519,7 @@ mod tests {
             launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "".into(),
+            tool_permission: ToolPermission::Auto,
             webdav_state: "".into(),
             update_state: "".into(),
             status: "".into(),
@@ -1642,6 +1666,7 @@ mod tests {
             launch_at_login: false,
             active_hotkey: Some("Ctrl+F1"),
             tavily_api_key: "",
+            tool_permission: ToolPermission::Auto,
             webdav_state: "{}",
             update_state: r#"{"message":"</script><script>alert(1)</script>"}"#,
             status: "",
@@ -1689,6 +1714,7 @@ mod tests {
             launch_at_login: true,
             active_hotkey: None,
             tavily_api_key: "",
+            tool_permission: ToolPermission::Auto,
             webdav_state: "{}",
             update_state: "{}",
             status: "",

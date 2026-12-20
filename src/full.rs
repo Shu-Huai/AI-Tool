@@ -356,6 +356,11 @@ pub fn handle(app: &App, message: &serde_json::Value) {
         Some("thinking") => {
             app.set_thinking("full", message["on"].as_bool().unwrap_or(false));
         }
+        Some("approval") => {
+            let token = message["token"].as_u64().unwrap_or(0);
+            let allow = message["allow"].as_bool().unwrap_or(false);
+            app.answer_approval(token, allow);
+        }
         Some("delete-session") => {
             if let Some(id) = message["id"].as_str().filter(|id| current_id(app).as_deref() == Some(*id)) {
                 match app.delete_conversation(id) {
@@ -835,7 +840,29 @@ fn user_with_attachments<'a>(
 pub fn live_reply(live: &crate::live::Live) -> String {
     let sources: Vec<_> = live.references().iter().collect();
     let run = live.id.to_string();
-    reply_with_work(live.partial(), live.work(), &sources, &run, live.status(), None, live.thinking)
+    let mut html = reply_with_work(live.partial(), live.work(), &sources, &run, live.status(), None, live.thinking);
+    if let Some(request) = live.approval() {
+        html.push_str(&approval_card(request));
+    }
+    html
+}
+
+/// 「用户审批」模式的审批卡：显示本轮工具与参数摘要，等用户点允许或拒绝。
+pub fn approval_card(request: &crate::chat::ApprovalRequest) -> String {
+    use crate::render::escape;
+    format!(
+        "<div class=\"approval-card\" data-approval=\"{token}\" role=\"group\" aria-label=\"工具调用审批\">\
+         <div class=\"approval-head\"><span class=\"approval-badge\">需要确认</span><span class=\"approval-tool\">{tool}</span></div>\
+         <p class=\"approval-question\">允许这次工具调用吗？</p>\
+         <p class=\"approval-detail\">{detail}</p>\
+         <div class=\"approval-actions\">\
+           <button class=\"btn line-btn\" type=\"button\" data-action=\"approval-deny\" data-token=\"{token}\">拒绝</button>\
+           <button class=\"btn solid\" type=\"button\" data-action=\"approval-allow\" data-token=\"{token}\">允许</button>\
+         </div></div>",
+        token = request.token,
+        tool = escape(tool_label(&request.tool)),
+        detail = escape(&request.detail),
+    )
 }
 
 pub fn reply(text: &str, sources: &[&vault::Reference], run: &str, status: Option<&str>, note: Option<&str>) -> String {
@@ -892,6 +919,7 @@ fn tool_label(name: &str) -> &'static str {
     match name {
         crate::chat::SEARCH_TOOL => "搜索",
         crate::chat::IMAGE_SEARCH_TOOL => "图片搜索",
+        crate::chat::WEB_FETCH_TOOL => "读取网页",
         _ => "工具",
     }
 }
@@ -974,6 +1002,8 @@ fn work_chain(
                     "eye"
                 } else if name == crate::chat::SEARCH_TOOL {
                     "find"
+                } else if name == crate::chat::WEB_FETCH_TOOL {
+                    "globe"
                 } else {
                     "terminal"
                 };
@@ -1613,5 +1643,44 @@ mod tests {
         assert_eq!(local_day(moment), local_day(moment));
     }
 
+    #[test]
+    fn approval_card_shows_the_tool_and_escapes_the_detail() {
+        let request = crate::chat::ApprovalRequest {
+            token: 42,
+            tool: crate::chat::SEARCH_TOOL.to_owned(),
+            detail: "Rust <发布> & 更多".to_owned(),
+        };
+        let html = approval_card(&request);
+        assert!(html.contains("data-approval=\"42\""));
+        assert!(html.contains("搜索") && html.contains("允许这次工具调用吗？"));
+        assert!(html.contains("Rust &lt;发布&gt; &amp; 更多"), "{html}");
+        assert!(html.contains("data-action=\"approval-deny\" data-token=\"42\""));
+        assert!(html.contains("data-action=\"approval-allow\" data-token=\"42\""));
+        assert!(!html.contains("btn primary"), "用现有的 solid 主按钮样式：{html}");
+        assert_eq!(tool_label(crate::chat::WEB_FETCH_TOOL), "读取网页");
+    }
+
+    #[test]
+    fn live_reply_carries_the_approval_card_only_while_it_is_waiting() {
+        use crate::live::Live;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc::channel;
+        use std::sync::Arc;
+        let (sender, receiver) = channel();
+        let mut live = Live::start(21, crate::chat::Ask::Chat, receiver, Arc::new(AtomicBool::new(false)));
+        sender.send(crate::chat::Event::Approval(21, crate::chat::ApprovalRequest {
+            token: 7,
+            tool: "web_fetch".to_owned(),
+            detail: "https://example.com/doc".to_owned(),
+        })).unwrap();
+        assert!(live.absorb().is_some());
+        let html = live_reply(&live);
+        assert!(html.contains("class=\"approval-card\""), "{html}");
+        assert!(html.contains("https://example.com/doc") && html.contains("读取网页"), "{html}");
+        sender.send(crate::chat::Event::Done(21, "完成".to_owned(), None)).unwrap();
+        assert!(live.absorb().is_some());
+        let done = live_reply(&live);
+        assert!(!done.contains("approval-card"), "{done}");
+    }
 
 }

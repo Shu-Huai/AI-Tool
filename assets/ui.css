@@ -1011,6 +1011,41 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 @keyframes work-spin { to { transform: rotate(360deg); } }
 .work-tool.tool-running .work-icon { animation: stream-breathe 1.5s var(--ease-inout) infinite; }
 
+/* 工具审批卡：工作链下方的确认块，允许/拒绝两个出口。 */
+.approval-card {
+  margin: 12px 0 2px;
+  padding: 12px 14px 13px;
+  border: 1px solid color-mix(in srgb, var(--warn) 30%, var(--glass-border));
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--warn-soft) 60%, var(--glass));
+  box-shadow: var(--shadow-1);
+}
+.approval-head { display: flex; align-items: center; gap: 8px; }
+.approval-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--warn) 28%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warn-soft) 70%, var(--surface-raised));
+  color: var(--warn);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .04em;
+}
+.approval-tool { color: var(--ink); font-size: 12.5px; font-weight: 600; }
+.approval-question { margin: 8px 0 2px; color: var(--ink); font-size: 13.5px; }
+.approval-detail {
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.approval-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 11px; }
+.approval-actions .btn { min-height: 30px; padding: 4px 15px; font-size: 12.5px; }
+
 .response-toolbar { display: flex; align-items: center; gap: 4px; margin: 6px 0 0; }
 .response-toolbar .icon-btn { width: 30px; height: 28px; border-radius: 8px; }
 .response-toolbar-sources {
