@@ -896,28 +896,57 @@ fn tool_label(name: &str) -> &'static str {
     }
 }
 
-/// 工作链：按发生顺序把思考过程和工具调用一行一行画出来。
+/// 把工作链分成「流程」和「末尾正文」：最后一项可见工作（思考或工具）之后
+/// 的正文才作为普通回答；之前的正文顺着流程展示，和卡片同一条纵向顺序。
+fn split_work(work: &[vault::WorkItem], show_reasoning: bool) -> (&[vault::WorkItem], String) {
+    use vault::WorkItem;
+    let last = work.iter().rposition(|item| match item {
+        WorkItem::Thinking { text } => show_reasoning && !text.trim().is_empty(),
+        WorkItem::Tool { .. } => true,
+        WorkItem::Text { .. } => false,
+    });
+    match last {
+        Some(index) => {
+            let tail = work[index + 1..].iter().filter_map(|item| match item {
+                WorkItem::Text { text } => Some(text.as_str()),
+                _ => None,
+            }).collect();
+            (&work[..=index], tail)
+        }
+        None => {
+            let tail = work.iter().filter_map(|item| match item {
+                WorkItem::Text { text } => Some(text.as_str()),
+                _ => None,
+            }).collect();
+            (&[], tail)
+        }
+    }
+}
+
+/// 工作链：按发生顺序把思考过程、过程说明和工具调用一行一行画出来。
 fn work_chain(
     work: &[vault::WorkItem],
+    sources: &[&vault::Reference],
     run: &str,
     streaming: bool,
     has_status: bool,
     show_reasoning: bool,
 ) -> String {
-    use crate::render::escape;
+    use crate::render::{cited_markdown, escape, markdown};
     use vault::{WorkItem, WorkState};
     let visible: Vec<(usize, &WorkItem)> = work.iter().enumerate().filter_map(|(index, item)| match item {
         WorkItem::Thinking { text } if show_reasoning && !text.trim().is_empty() => Some((index, item)),
         WorkItem::Tool { .. } => Some((index, item)),
+        WorkItem::Text { text } if !text.trim().is_empty() => Some((index, item)),
         _ => None,
     }).collect();
     if visible.is_empty() {
         return String::new();
     }
-    let count = visible.len();
+    let count = visible.iter().filter(|(_, item)| !matches!(item, WorkItem::Text { .. })).count();
     let mut rows = String::new();
     for (position, (index, item)) in visible.iter().enumerate() {
-        let last = position + 1 == count;
+        let last = position + 1 == visible.len();
         match item {
             WorkItem::Thinking { text } => {
                 let active = streaming && !has_status && last;
@@ -954,6 +983,11 @@ fn work_chain(
                     escape(name), design::icon(icon),
                 ));
             }
+            WorkItem::Text { text } => {
+                let text = text.trim();
+                let body = if sources.is_empty() { markdown(text) } else { cited_markdown(text, sources) };
+                rows.push_str(&format!("<div class=\"work-text\">{body}</div>"));
+            }
         }
     }
     format!(
@@ -978,20 +1012,25 @@ pub fn reply_with_work(
     let status_row = status.filter(|value| !value.is_empty());
     let has_body = !text.trim().is_empty();
     let streaming = running && !has_body;
-    let chain = work_chain(work, run, streaming, status_row.is_some(), show_reasoning);
+    let work_has_text = work.iter().any(|item| matches!(item, vault::WorkItem::Text { .. }));
+    let (flow, tail) = split_work(work, show_reasoning);
+    let chain = work_chain(flow, sources, run, streaming, status_row.is_some(), show_reasoning);
     let progress = status_row.map_or_else(String::new, |value| {
         format!("<p class=\"reply-progress\" role=\"status\">{}<span class=\"stream\" aria-hidden=\"true\"></span></p>", escape(value))
     });
-    let answer = if has_body && !sources.is_empty() {
-        cited_markdown(text, sources)
-    } else if has_body {
-        markdown(text)
+    let answer_text = if work_has_text { tail.trim() } else { text.trim() };
+    let answer = if !answer_text.is_empty() && !sources.is_empty() {
+        cited_markdown(answer_text, sources)
+    } else if !answer_text.is_empty() {
+        markdown(answer_text)
     } else {
         String::new()
     };
     let note = note.map_or_else(String::new, |note| format!("<p class=\"reply-note\">{}</p>", escape(note)));
-    let sources = references(sources, run);
-    let sourced = !sources.is_empty();
+    let reference_html = references(sources, run);
+    let sourced = !reference_html.is_empty();
+    // 来源汇总和复制按钮等这一轮真正结束再出现；流式中的引用仍按引用角标展示。
+    let sources = if running { String::new() } else { reference_html };
     let copy = if has_body && !running {
         let (style, label) = if sourced {
             ("btn subtle copy-reply", "<span class=\"copy-reply-label\" aria-live=\"polite\">复制</span>")
@@ -1017,7 +1056,7 @@ pub fn reply_with_work(
     };
     format!(
         "<div class=\"assistant-row\"{run_attr}>{}\
-         <div class=\"response{style}\">{lookup}{progress}{chain}<div class=\"answer-text\">{answer}</div>{note}{toolbar}</div></div>",
+         <div class=\"response{style}\">{lookup}{chain}{progress}<div class=\"answer-text\">{answer}</div>{note}{toolbar}</div></div>",
         design::mark(),
         run_attr = run_attr(run)
     )
@@ -1384,7 +1423,10 @@ mod tests {
         };
         let html = reply("", &[&source], "8", Some("思考中…"), None);
         assert!(html.contains(r#"role="status">思考中…"#));
-        assert!(html.contains("1 个来源") && !html.contains("data-action=\"copy\""));
+        assert!(!html.contains("1 个来源"), "生成中不放出汇总的来源条：{html}");
+        assert!(!html.contains("data-action=\"copy\""));
+        let done = reply("答案", &[&source], "8", None, None);
+        assert!(done.contains("1 个来源") && done.contains("data-action=\"copy\""), "{done}");
     }
 
     #[test]
@@ -1510,6 +1552,52 @@ mod tests {
     }
 
     #[test]
+    fn narration_between_work_rows_stays_in_order_and_the_final_text_stays_below() {
+        use vault::{WorkItem, WorkState};
+        let work = vec![
+            WorkItem::Thinking { text: "先想".to_owned() },
+            WorkItem::Text { text: "我先检索一下。".to_owned() },
+            WorkItem::Tool { name: "tavily_search".to_owned(), state: WorkState::Done },
+            WorkItem::Thinking { text: "再想".to_owned() },
+            WorkItem::Text { text: "最终回答。".to_owned() },
+        ];
+        let html = reply_with_work("我先检索一下。最终回答。", &work, &[], "8", None, None, true);
+        assert!(html.contains("3 项"), "{html}");
+        let think = html.find("先想").unwrap();
+        let narration = html.find("我先检索一下").unwrap();
+        let search = html.find("搜索完成").unwrap();
+        let again = html.find("再想").unwrap();
+        let final_answer = html.find("最终回答").unwrap();
+        assert!(think < narration && narration < search && search < again && again < final_answer, "{html}");
+        assert_eq!(html.matches("我先检索一下").count(), 1, "过程说明只出现在流程里：{html}");
+        let after_chain = &html[html.find("work-chain-body").unwrap()..];
+        let tail = &after_chain[after_chain.find("<div class=\"answer-text\">").unwrap()..];
+        assert!(tail.contains("最终回答") && !tail.contains("我先检索一下"), "{html}");
+    }
+
+    #[test]
+    fn progress_row_follows_the_work_chain_and_never_precedes_it() {
+        let work = vec![vault::WorkItem::Tool { name: "tavily_search".to_owned(), state: vault::WorkState::Done }];
+        let html = reply_with_work("回答", &work, &[], "8", Some("回答中…"), None, true);
+        let chain = html.find("class=\"work-chain\"").unwrap();
+        let progress = html.find("role=\"status\">回答中…").unwrap();
+        let answer = html.find("class=\"answer-text\"").unwrap();
+        assert!(chain < progress && progress < answer, "{html}");
+    }
+
+    #[test]
+    fn empty_status_while_a_tool_is_running_still_hides_the_copy_button() {
+        let work = vec![
+            vault::WorkItem::Tool { name: "tavily_search".to_owned(), state: vault::WorkState::Running },
+            vault::WorkItem::Text { text: "答案".to_owned() },
+        ];
+        let html = reply_with_work("答案", &work, &[], "8", Some(""), None, true);
+        assert!(html.contains("搜索中…") && html.contains("答案"), "{html}");
+        assert!(!html.contains("data-action=\"copy\""), "还在生成时不能提前放出复制按钮：{html}");
+        assert!(!html.contains("reply-progress"), "空的进度文案不渲染进度行");
+    }
+
+    #[test]
     fn legacy_reasoning_without_a_work_chain_still_renders_as_thinking() {
         let mut session = sample_session(Entry::Search, RunPhase::Completed);
         session.messages[1].reasoning = "旧的推理".to_owned();
@@ -1524,4 +1612,6 @@ mod tests {
         let moment = 1_767_398_400_000u64;
         assert_eq!(local_day(moment), local_day(moment));
     }
+
+
 }

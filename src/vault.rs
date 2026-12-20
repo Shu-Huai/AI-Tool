@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 会话文件的结构版本。字段只增不改，读旧文件时用 `#[serde(default)]` 兜底。
-pub const SCHEMA: u32 = 4;
+pub const SCHEMA: u32 = 5;
 
 /// 单段最多容纳的消息条数（约 8 轮问答）。超过就封段开新文件。
 const CHUNK_MESSAGES: usize = 16;
@@ -129,7 +129,7 @@ pub enum WorkState {
     Failed,
 }
 
-/// 工作链的一项：一段思考，或一次工具调用。按发生顺序保存。
+/// 工作链的一项：一段思考、一句过程说明，或一次工具调用。按发生顺序保存。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum WorkItem {
@@ -142,6 +142,12 @@ pub enum WorkItem {
         name: String,
         #[serde(default)]
         state: WorkState,
+    },
+    /// 模型在一轮中说的话（正文片段），和思考、工具行共用同一套顺序；
+    /// `Message.text` 仍保存完整正文。
+    Text {
+        #[serde(default)]
+        text: String,
     },
 }
 

@@ -807,6 +807,11 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 .response .callout-body > :first-child { margin-top: 0; }
 .response .callout-body > :last-child { margin-bottom: 0; }
 .response .answer-text:empty { display: none; }
+/* 工作链有 22px 的圆点栏；有工作链时其余正文和操作也从卡片左缘开始，不再贴回最左。 */
+.response:has(> .work-chain) > :is(.lookup-label, .reply-progress, .answer-text, .reply-note, .response-toolbar) {
+  margin-left: 22px;
+  margin-right: 22px;
+}
 .response .citation {
   display: inline-block;
   margin-inline: .12em;
@@ -892,36 +897,40 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 .work-chain-count { font-weight: 500; }
 .work-chain-count::before { content: "· "; }
 .work-chain-body {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding-left: 22px;
+}
+/* 竖线挂在整条流程上，不跟着某一行的高度走：展开长思考、插入过程说明都不会断线。 */
+.work-chain-body::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 13px;
+  bottom: 13px;
+  width: 1px;
+  background: color-mix(in srgb, var(--brand) 26%, var(--line-strong));
+  z-index: 0;
 }
 .work-chain .work-item { position: relative; }
 .work-chain .work-item::before {
   content: "";
   position: absolute;
   left: -21px;
-  top: 50%;
+  top: 13px;
   width: 9px;
   height: 9px;
   box-sizing: border-box;
-  transform: translateY(-50%);
   border: 2px solid var(--brand);
   border-radius: 50%;
   background: var(--surface-raised);
   z-index: 2;
 }
-.work-chain .work-item:not(:last-child)::after {
-  content: "";
-  position: absolute;
-  left: -17px;
-  top: 50%;
-  width: 1px;
-  height: calc(100% + 6px);
-  background: color-mix(in srgb, var(--brand) 26%, var(--line-strong));
-  z-index: 1;
-}
+.work-chain .work-text { position: relative; min-width: 0; margin: 2px 0 4px; }
+.work-chain .work-text > :first-child { margin-top: 0; }
+.work-chain .work-text > :last-child { margin-bottom: 0; }
 .work-chain .work-tool.tool-done::before { border-color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, var(--surface-raised)); }
 .work-chain .work-tool.tool-failed::before { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, var(--surface-raised)); }
 .work-chain .work-tool.tool-running::before { background: var(--brand-soft); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 16%, transparent); }
@@ -1025,6 +1034,7 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 }
 .copy-reply .ico, .references summary .ico { width: 15px; height: 15px; }
 
+.response-toolbar-sources .references { margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; }
 .references { font-size: 12px; }
 .references summary {
   display: inline-flex;

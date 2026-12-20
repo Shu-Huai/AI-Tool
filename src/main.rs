@@ -2617,7 +2617,7 @@ mod webview_tests {
         let translation = serde_json::json!(translation);
         let searched = serde_json::json!(searched);
         let thinking = serde_json::json!(full::reply_with_reasoning(
-            "", "先检查 <img src=x>\n再整理。", &[], "thought", Some("正在思考…"), None,
+            "", "先检查 <img src=x>\n再整理。", &[], "thought", Some(""), None,
         ));
         let thought_answer = serde_json::json!(full::reply_with_reasoning(
             "最后的结论", "先检查 <img src=x>\n再整理。", &[], "thought", None, None,
@@ -2657,16 +2657,16 @@ mod webview_tests {
             !!document.querySelector('.sourced-reply a.citation') &&
             document.querySelectorAll('.assistant-row').length===2;
           setTranscript({thinking});
-          const disclosure=document.querySelector('.reasoning');
+          const disclosure=document.querySelector('.work-thinking');
           const startedOpen=disclosure?.open;
           disclosure.open=false;
           setTranscript({thinking});
-          const keptCollapsed=!document.querySelector('.reasoning').open;
-          const reopened=document.querySelector('.reasoning');
+          const keptCollapsed=!document.querySelector('.work-thinking').open;
+          const reopened=document.querySelector('.work-thinking');
           reopened.open=true;
           reopened.querySelector('summary').focus();
           setTranscript({thought_answer});
-          const updated=document.querySelector('.reasoning');
+          const updated=document.querySelector('.work-thinking');
           const thoughtShown=startedOpen&&keptCollapsed&&updated.open&&
             document.activeElement===updated.querySelector('summary')&&
             updated.querySelector('.reasoning-text').textContent.includes('<img src=x>')&&
@@ -2683,9 +2683,17 @@ mod webview_tests {
           dialog.querySelector('form').requestSubmit(dialog.querySelector('[value=delete]'));
           window.post=post;
           setConversation('新建会话',{welcome},null);
-          return startedCentered && docked && translationShown && searchShown && thoughtShown && confirmation && remove.hidden &&
-            deletion?.kind==='delete-session' && deletion.id==='lookup' && thinkingInComposer && modelFits &&
-            composer===document.getElementById('composer');
+          const sameComposer=composer===document.getElementById('composer');
+          if(!(startedCentered && docked && translationShown && searchShown && thoughtShown && confirmation && remove.hidden &&
+            deletion?.kind==='delete-session' && deletion.id==='lookup' && thinkingInComposer && modelFits && sameComposer))
+            return JSON.stringify({{startedCentered,docked,translationShown,searchShown,thoughtShown,confirmation,
+              hidden:remove.hidden,deletion:deletion?.kind,deletionId:deletion?.id,thinkingInComposer,modelFits,
+              sameComposer,attribution:attribution.length,attributionDisplay:attribution[0]&&getComputedStyle(attribution[0]).display,
+              rows:document.querySelectorAll('.assistant-row').length,lead:!!lead,leadBorder:lead&&getComputedStyle(lead).borderInlineStartWidth,
+              avatar:avatar&&getComputedStyle(avatar).display,citation:!!document.querySelector('.sourced-reply a.citation'),
+              mark:!!document.querySelector('.assistant-row .mark svg'),bubble:!!document.querySelector('.user-bubble'),
+              titleLen:heading.textContent.length}});
+          return true;
         }})()"#);
         for size in [(760, 520), (520, 420)] {
             assert_page_ready("full", &chat, &full_ready, size);
@@ -2758,7 +2766,13 @@ mod webview_tests {
                     return passed||JSON.stringify({independent,prompted,dismissed,reviewed,sent,active:document.activeElement?.tagName});
                 })()"#),
             ("result", panel(design::PanelKind::Translate),
-                "!!document.querySelector('#target') && typeof window.setAnswer === 'function'"),
+                r#"(() => {
+                  const target=!!document.querySelector('#target');
+                  const answer=typeof window.setAnswer;
+                  return target&&answer==='function' ? true :
+                    'result diag '+JSON.stringify({target,answer,ready:document.readyState,
+                      scripts:[...document.scripts].map(script=>script.textContent.length)});
+                })()"#),
             ("quick", panel(design::PanelKind::Quick),
                 r#"(() => {
                   const draft=document.getElementById('draft');
@@ -2809,7 +2823,7 @@ mod webview_tests {
         let sources = [&first];
         let conversation = full::turn_card(
             vault::TurnMode::Search, "选区原文", None,
-            &full::reply("回答第一段 [1]。", &sources, "search-test", Some("正在搜索…"), None),
+            &full::reply("回答第一段 [1]。", &sources, "search-test", None, None),
             "search-test",
         );
         let search_page = design::panel_page(&design::PanelPage {
@@ -2824,8 +2838,11 @@ mod webview_tests {
         let ready = format!(r#"(() => {{
           const details=document.querySelector('details.references');
           const citation=document.querySelector('a.citation');
-          if (!details || details.open || !citation || typeof setAnswer !== 'function') return false;
-          if (citation.href!=='https://example.invalid/article') return false;
+          if (!details || details.open || !citation || typeof setAnswer !== 'function')
+            return 'search diag '+JSON.stringify({{details:!!details,open:details&&details.open,
+              citation:!!citation,answer:typeof setAnswer}})+' '+
+              (document.getElementById('content')?.innerHTML.slice(0,300)||'');
+          if (citation.href!=='https://example.invalid/article') return 'search diag href '+citation.href;
           details.open=true;
           details.querySelector('summary').focus();
           setAnswer({updated},'');
@@ -2850,7 +2867,16 @@ mod webview_tests {
             composer.bottom<=footer.top && footer.bottom<=window.innerHeight &&
             Number(getComputedStyle(lead).fontWeight)>Number(getComputedStyle(detail).fontWeight);
           next.open=false;
-          return passed;
+          if(passed) return true;
+          return 'search diag '+JSON.stringify({{open:next.open,summaryFocus:document.activeElement===next.querySelector('summary'),
+            small:next.querySelector('small')?.textContent,external:!!next.querySelector('.source-external svg[aria-hidden=true]'),
+            disclosure:!!summary.querySelector('.disclosure svg[aria-hidden=true]'),noOverflow:feed.scrollWidth<=feed.clientWidth+1,
+            copy:!!copy,lead:!!lead,detail:!!detail,response:!!response,toolbar:!!toolbar,searchTurn:!!next.closest('.search-turn'),
+            responseDisplay:response&&getComputedStyle(response).display,
+            summaryTop:summary.getBoundingClientRect().top,copyTop:copy?.getBoundingClientRect().top,
+            summaryRight:summary.getBoundingClientRect().right,copyLeft:copy?.getBoundingClientRect().left,
+            composerBottom:composer.bottom,footerTop:footer.top,footerBottom:footer.bottom,innerHeight:window.innerHeight,
+            leadWeight:lead&&getComputedStyle(lead).fontWeight,detailWeight:detail&&getComputedStyle(detail).fontWeight}});
         }})()"#);
         for size in [(320, 320), (468, 788)] {
             assert_page_ready("result", &search_page, &ready, size);
@@ -2875,7 +2901,9 @@ mod webview_tests {
           if(window.translationTestFailure) return window.translationTestFailure;
           const fail=reason=>window.translationTestFailure=reason;
           const turns=document.querySelectorAll('.translation-turn');
-          if (turns.length!==2 || typeof setAnswer!=='function') return false;
+          if (turns.length!==2 || typeof setAnswer!=='function')
+            return 'translate diag '+JSON.stringify({{turns:turns.length,answer:typeof setAnswer,
+              html:document.getElementById('content')?.innerHTML.slice(0,240)}});
           try {{
           const [first,second]=turns;
           const copy=first.querySelector('[data-action=copy]').getBoundingClientRect();
@@ -2924,16 +2952,18 @@ mod webview_tests {
 
     fn assert_page_ready(name: &'static str, html: &str, ready: &str, (width, height): (i32, i32)) {
         let ready = format!(r#"(() => {{
+            try {{
             const buttons=[...document.querySelectorAll('button.icon-btn,button.send')];
             const selects=[...document.querySelectorAll('select')];
             const checks=[...document.querySelectorAll('input[type=checkbox]')];
             if(!buttons.every(button=>button.hasAttribute('aria-label') &&
               button.querySelector(':scope > svg[aria-hidden=true]'))) return 'icon button missing SVG';
             if(!selects.every(select=>getComputedStyle(select).appearance==='base-select' &&
-              getComputedStyle(select,'::picker(select)').borderTopLeftRadius==='10px' &&
+              getComputedStyle(select,'::picker(select)').borderTopLeftRadius==='14px' &&
               select.nextElementSibling?.matches('svg[aria-hidden=true]'))) return 'select missing SVG';
             if(!checks.every(check=>check.nextElementSibling?.matches('svg[aria-hidden=true]'))) return 'checkbox missing SVG';
             return ({ready});
+            }} catch (error) {{ return 'page error: '+error+' at '+(error && error.stack); }}
         }})()"#);
         unsafe {
             let window = create_window(

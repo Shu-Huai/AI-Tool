@@ -101,14 +101,16 @@ impl Live {
         match self.stage {
             Some(Stage::Searching) => {
                 if matches!(self.work.last(), Some(WorkItem::Tool { state: WorkState::Running, .. })) {
-                    None
+                    // 工具行自己会显示「搜索中…」，这里不要再叠一条进度；
+                    // 但仍要用空文案表示「还在生成」，别提前放出复制按钮。
+                    Some("")
                 } else {
                     Some(Stage::Searching.label())
                 }
             }
             Some(Stage::Thinking) => {
                 if matches!(self.work.last(), Some(WorkItem::Thinking { .. })) {
-                    None
+                    Some("")
                 } else {
                     Some(Stage::Thinking.label())
                 }
@@ -223,6 +225,11 @@ impl Live {
                         continue;
                     }
                     self.answer.push_str(&text);
+                    if let Some(WorkItem::Text { text: last }) = self.work.last_mut() {
+                        last.push_str(&text);
+                    } else if text.chars().any(|character| !character.is_whitespace()) {
+                        self.work.push(WorkItem::Text { text: text.clone() });
+                    }
                     if self.stage.is_some() && text.chars().any(|character| !character.is_whitespace()) {
                         self.stage = Some(Stage::Answering);
                     }
@@ -423,7 +430,7 @@ mod tests {
         sender.send(Event::ToolStarted(6, "tavily_search".to_owned())).unwrap();
         assert_eq!(live.absorb(), Some(Step::Repaint));
         assert_eq!(live.work(), &[WorkItem::Tool { name: "tavily_search".to_owned(), state: WorkState::Running }]);
-        assert_eq!(live.status(), None, "工具行自己显示搜索中，不再重复一条状态");
+        assert_eq!(live.status(), Some(""), "工具行自己显示搜索中，不再重复一条状态，但复制按钮还不能出现");
         sender.send(Event::ToolFinished(6, "tavily_search".to_owned(), true)).unwrap();
         sender.send(Event::Stage(6, Stage::Thinking)).unwrap();
         sender.send(Event::ReasoningDelta(6, "先想".to_owned())).unwrap();
@@ -433,11 +440,38 @@ mod tests {
             WorkItem::Tool { name: "tavily_search".to_owned(), state: WorkState::Done },
             WorkItem::Thinking { text: "先想再想".to_owned() },
         ]);
-        assert_eq!(live.status(), None);
+        assert_eq!(live.status(), Some(""));
         sender.send(Event::Delta(6, "答".to_owned())).unwrap();
         sender.send(Event::Done(6, "答".to_owned(), None)).unwrap();
         assert_eq!(live.absorb(), Some(Step::Done("答".to_owned(), None)));
         assert!(live.is_finished());
+    }
+
+    #[test]
+    fn text_deltas_keep_the_chronology_between_work_rows() {
+        let (sender, receiver) = channel();
+        let mut live = Live::start(7, Ask::Chat, receiver, Arc::new(AtomicBool::new(false)));
+        sender.send(Event::Stage(7, Stage::Thinking)).unwrap();
+        sender.send(Event::ReasoningDelta(7, "先想".to_owned())).unwrap();
+        sender.send(Event::Delta(7, "我先检索一下。".to_owned())).unwrap();
+        sender.send(Event::Stage(7, Stage::Searching)).unwrap();
+        sender.send(Event::ToolStarted(7, "tavily_search".to_owned())).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert_eq!(live.work(), &[
+            WorkItem::Thinking { text: "先想".to_owned() },
+            WorkItem::Text { text: "我先检索一下。".to_owned() },
+            WorkItem::Tool { name: "tavily_search".to_owned(), state: WorkState::Running },
+        ]);
+        assert_eq!(live.status(), Some(""), "还在跑工具时不能提前放出复制按钮");
+        sender.send(Event::ToolFinished(7, "tavily_search".to_owned(), true)).unwrap();
+        sender.send(Event::Stage(7, Stage::Thinking)).unwrap();
+        sender.send(Event::ReasoningDelta(7, "再想".to_owned())).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert_eq!(live.work().last(), Some(&WorkItem::Thinking { text: "再想".to_owned() }));
+        sender.send(Event::Delta(7, "最终回答".to_owned())).unwrap();
+        sender.send(Event::Done(7, "最终回答".to_owned(), None)).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Done("最终回答".to_owned(), None)));
+        assert_eq!(live.work().last(), Some(&WorkItem::Text { text: "最终回答".to_owned() }));
     }
 
     #[test]
