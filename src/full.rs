@@ -96,6 +96,8 @@ pub fn open_at(app: &App, session_id: Option<&str>) -> bool {
             show(app, "新建会话", &design::welcome());
             let on = app.pending_thinking("full").unwrap_or(true);
             app.full.run_script(&format!("window.setThinking({on});"));
+            let permission = app.pending_permission("full").unwrap_or_default();
+            app.apply_permission_script("full", permission);
             render_history(app);
         }
     }
@@ -139,6 +141,7 @@ pub fn settle(app: &App, id: &str) {
 }
 
 fn draw_session(app: &App, id: &str, navigate: bool) {
+    app.clear_pending_permission("full");
     // 生成中的会话必须整段读：流式重画按轮取下标，缺了前面的消息会错位。
     // 已经结束的会话只读会话头和最后几段，往前的留给上滚。
     let (loaded, before) = {
@@ -170,6 +173,7 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
         app.full.session.replace(None);
         app.full.before.replace(None);
         set_running(app, false);
+        app.apply_permission_script("full", vault::ToolPermission::Auto);
         show(app, "会话不见了", r#"<p class="notice">本地已找不到该会话。</p>"#);
         render_history(app);
         return;
@@ -192,11 +196,13 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
     }
     let title = session_title(&session);
     let thinking = session.thinking.unwrap_or(true);
+    let permission = session.tool_permission.unwrap_or_default();
     let running = current_transcript.is_some();
     let html = current_transcript.unwrap_or_else(|| transcript_html(&session, None));
     app.full.current.replace(Some(session.id.clone()));
     app.full.session.replace(Some(session));
     app.full.before.replace(before);
+    app.full.run_script("window.setPermissionBusy(false);");
     if navigate {
         show(app, &title, &html);
     } else {
@@ -205,6 +211,7 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
     let more = app.full.before.borrow().is_some();
     app.full.run_script(&format!("window.setOlder({more});"));
     app.full.run_script(&format!("window.setThinking({thinking});"));
+    app.apply_permission_script("full", permission);
     set_running(app, running);
     render_history(app);
 }
@@ -273,13 +280,16 @@ pub fn update_references(app: &App, run: u64, references: &[vault::Reference]) {
 /// 清空右栏，回到「新建会话」。
 pub fn new_session(app: &App) {
     app.clear_pending_thinking("full");
+    app.clear_pending_permission("full");
     app.full.current.replace(None);
     app.full.session.replace(None);
     app.full.before.replace(None);
     app.audience.borrow_mut().release("full");
     set_running(app, false);
+    app.full.run_script("window.setPermissionBusy(false);");
     show(app, "新建会话", &design::welcome());
     app.full.run_script("window.setThinking(true);");
+    app.apply_permission_script("full", vault::ToolPermission::Auto);
     render_history(app);
     app.full.run_script("document.getElementById('draft').focus();");
 }
@@ -354,6 +364,17 @@ pub fn handle(app: &App, message: &serde_json::Value) {
         Some("thinking") => {
             app.set_thinking("full", message["on"].as_bool().unwrap_or(false));
         }
+        Some("tool-permission") => match message["value"]
+            .as_str()
+            .and_then(vault::ToolPermission::parse)
+        {
+            Some(permission) => {
+                app.set_tool_permission("full", permission);
+            }
+            None => {
+                app.revert_tool_permission("full");
+            }
+        },
         Some("approval") => {
             let token = message["token"].as_u64().unwrap_or(0);
             let allow = message["allow"].as_bool().unwrap_or(false);
@@ -858,6 +879,10 @@ fn tool_label(name: &str) -> &'static str {
         crate::chat::IMAGE_SEARCH_TOOL => "图片搜索",
         crate::chat::WEB_FETCH_TOOL => "读取网页",
         crate::chat::TERMINAL_TOOL => "运行命令",
+        "docx" => "处理 Word 文档",
+        "xlsx" => "处理 Excel 表格",
+        "pptx" => "处理 PPT 演示文稿",
+        "pdf" => "处理 PDF 文档",
         "read" => "读取文件",
         "write" => "写入文件",
         "edit" => "修改文件",
@@ -947,6 +972,10 @@ fn work_chain(
                     name if name == crate::chat::SEARCH_TOOL => "find",
                     name if name == crate::chat::WEB_FETCH_TOOL => "globe",
                     name if name == crate::chat::TERMINAL_TOOL => "terminal",
+                    "docx" => "book",
+                    "xlsx" => "folder",
+                    "pptx" => "clip",
+                    "pdf" => "download",
                     "read" => "book",
                     "write" => "download",
                     "edit" => "clip",
@@ -1175,6 +1204,7 @@ mod tests {
             created_at: 1_000,
             updated_at: 2_000,
             thinking: None,
+            tool_permission: None,
             turns: Vec::new(),
             run: Run {
                 phase,
@@ -1672,6 +1702,27 @@ mod tests {
         }];
         let html = work_chain(&work, &[], "9", true, false, true);
         assert!(html.contains("运行命令失败"), "{html}");
+    }
+
+    #[test]
+    fn office_work_rows_use_document_labels_and_icons() {
+        let cases = [
+            ("docx", "处理 Word 文档", "book"),
+            ("xlsx", "处理 Excel 表格", "folder"),
+            ("pptx", "处理 PPT 演示文稿", "clip"),
+            ("pdf", "处理 PDF 文档", "download"),
+        ];
+        for (name, label, icon) in cases {
+            assert_eq!(tool_label(name), label);
+            let work = vec![vault::WorkItem::Tool { name: name.to_owned(), state: vault::WorkState::Running }];
+            let html = work_chain(&work, &[], "9", true, false, true);
+            assert!(html.contains(&format!("{label}中…")), "{html}");
+            assert!(html.contains(&format!("data-tool=\"{name}\"")), "{html}");
+            assert!(html.contains(&crate::design::icon(icon)), "{html}");
+            let work = vec![vault::WorkItem::Tool { name: name.to_owned(), state: vault::WorkState::Failed }];
+            let html = work_chain(&work, &[], "9", true, false, true);
+            assert!(html.contains(&format!("{label}失败")), "{html}");
+        }
     }
 
     #[test]

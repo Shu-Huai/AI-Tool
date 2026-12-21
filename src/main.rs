@@ -8,6 +8,8 @@ mod chat;
 mod clipboard;
 mod dav;
 mod design;
+mod documents;
+mod docx_tool;
 mod full;
 mod hotkey;
 mod ia2;
@@ -16,7 +18,9 @@ mod java_bridge;
 mod java_worker;
 mod live;
 mod native_edit;
+mod pdf_tool;
 mod picker;
+mod pptx_tool;
 mod preferences;
 mod process;
 mod remote_window;
@@ -35,6 +39,7 @@ mod render;
 mod vault;
 mod vault_sync;
 mod webdav;
+mod xlsx_tool;
 
 use selection::{Outcome, Report, Request, Selection};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -390,6 +395,8 @@ struct App {
     replacing: Cell<Option<String>>,
     /// 还没有会话时先记下用户在思考开关上的选择，发出第一轮时按它建会话。
     thinking_pending: RefCell<std::collections::BTreeMap<&'static str, bool>>,
+    /// 还没有会话时先记下用户选的审批方式，建会话时写进会话；有会话时以会话为准。
+    permission_pending: RefCell<std::collections::BTreeMap<&'static str, vault::ToolPermission>>,
     /// 「用户审批」模式下，那一轮等着的决定通道：页面点允许或拒绝就送回这里。
     approval_answer: RefCell<Option<mpsc::Sender<bool>>>,
     /// 已经回答过的审批卡 token；同一张卡重复点击、迟到的消息不再往通道里塞。
@@ -411,6 +418,7 @@ struct Binding {
 }
 
 fn main() {
+    pdf_tool::configure_unicode_font();
     let mut arguments = std::env::args_os().skip(1);
     let command = arguments.next();
     let mut update_result = None;
@@ -711,6 +719,7 @@ unsafe fn start_engine(
                 binding: RefCell::new(None),
                 replacing: Cell::new(None),
                 thinking_pending: RefCell::new(std::collections::BTreeMap::new()),
+                permission_pending: RefCell::new(std::collections::BTreeMap::new()),
                 approval_answer: RefCell::new(None),
                 approval_answered: Cell::new(None),
                 intent_jobs: RefCell::new(std::collections::BTreeMap::new()),
@@ -1162,6 +1171,7 @@ impl App {
         self.result.session_id.take();
         self.result.translation_round.take();
         self.clear_pending_thinking("result");
+        self.clear_pending_permission("result");
         // 打开即置顶：置顶时只认 Esc 与关闭按钮，取消置顶后失焦才收起。
         self.result.pinned.set(true);
         self.result.set_content(kind, &selection.text);
@@ -1223,11 +1233,20 @@ impl App {
     /// 小窗整页的 HTML：标题、原文、正文与追问框都按当前内容来。
     fn panel_html(&self, panel: &Panel, kind: design::PanelKind, conversation: &str) -> String {
         let settings = self.settings().unwrap_or_default();
-        let thinking = match panel.session_id.borrow().as_deref() {
-            Some(id) => self.load_session(id).and_then(|session| session.thinking).unwrap_or(false),
-            None => self.pending_thinking(panel.name).unwrap_or(false),
+        let (thinking, permission) = match panel.session_id.borrow().as_deref() {
+            Some(id) => self.load_session(id).map_or(
+                (false, vault::ToolPermission::Auto),
+                |session| (
+                    session.thinking.unwrap_or(false),
+                    session.tool_permission.unwrap_or_default(),
+                ),
+            ),
+            None => (
+                self.pending_thinking(panel.name).unwrap_or(false),
+                self.pending_permission(panel.name).unwrap_or_default(),
+            ),
         };
-        design::panel_page_with_thinking(
+        design::panel_page_with_state(
             &design::PanelPage {
                 kind,
                 target: &settings.language,
@@ -1235,6 +1254,7 @@ impl App {
                 conversation,
             },
             thinking,
+            permission,
         )
     }
 
@@ -1260,6 +1280,123 @@ impl App {
 
     fn clear_pending_thinking(&self, view: &str) {
         self.thinking_pending.borrow_mut().remove(view);
+    }
+
+    fn pending_permission(&self, view: &str) -> Option<vault::ToolPermission> {
+        self.permission_pending.borrow().get(view).copied()
+    }
+
+    fn clear_pending_permission(&self, view: &str) {
+        self.permission_pending.borrow_mut().remove(view);
+    }
+
+    fn apply_permission_script(&self, view: &str, permission: vault::ToolPermission) -> bool {
+        let value = serde_json::Value::String(permission.slug().to_owned());
+        let script = format!("window.setPermission({value});");
+        if view == "full" {
+            self.full.run_script(&script);
+        } else {
+            self.view_panel(view).run_script(&script);
+        }
+        true
+    }
+
+    /// 让视图把下拉拨回服务端最后确认过的值；保存失败或这一轮被锁时不猜值。
+    fn revert_tool_permission(&self, view: &str) -> bool {
+        let script = "window.revertPermission&&window.revertPermission();";
+        if view == "full" {
+            self.full.run_script(script);
+        } else {
+            self.view_panel(view).run_script(script);
+        }
+        true
+    }
+
+    /// 另一个视图里同一会话正在生成：只禁用它的下拉，不把 running 状态画过去。
+    fn set_permission_busy(&self, view: &str, busy: bool) -> bool {
+        let script = format!("window.setPermissionBusy&&window.setPermissionBusy({busy});");
+        if view == "full" {
+            self.full.run_script(&script);
+        } else {
+            self.view_panel(view).run_script(&script);
+        }
+        true
+    }
+
+    fn tool_permission_notice(&self, view: &str, reason: &str) {
+        if view == "full" {
+            full::notice(self, reason);
+        } else {
+            let literal = serde_json::Value::String(reason.to_owned());
+            let panel = self.view_panel(view);
+            if panel.view.borrow().is_some() {
+                panel.run_script(&format!("window.setPanelNotice({literal});"));
+            }
+        }
+    }
+
+    /// 页面改了审批下拉。生效时机以会话为单位：新对话先记待用值；有会话就写进会话，
+    /// 但这一轮正在生成时拒绝（本轮从头到尾用开始时的快照）。
+    fn set_tool_permission(&self, view: &'static str, permission: vault::ToolPermission) -> bool {
+        let id = if view == "full" {
+            full::current_id(self)
+        } else {
+            self.view_panel(view).session_id.borrow().clone()
+        };
+        let locked = permission_locked(
+            id.as_deref().unwrap_or(""),
+            self.binding.borrow().as_ref(),
+            self.live.borrow().is_some(),
+        );
+        match permission_action(id.as_deref(), locked) {
+            PermissionAction::Pending => {
+                self.permission_pending.borrow_mut().insert(view, permission);
+                self.apply_permission_script(view, permission);
+                true
+            }
+            PermissionAction::Reject => {
+                self.tool_permission_notice(view, "这一轮还在生成，结束后才能修改审批方式。");
+                self.revert_tool_permission(view);
+                false
+            }
+            PermissionAction::Save => {
+                let Some(id) = id else {
+                    return false;
+                };
+                let saved = self.vault.borrow_mut().as_mut().map(|store| {
+                    store.set_tool_permission(&id, permission, vault::now_millis())
+                });
+                match saved {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => {
+                        selection::diagnostic(&format!("保存审批方式失败：{error}"));
+                        self.revert_tool_permission(view);
+                        return false;
+                    }
+                    None => {
+                        self.revert_tool_permission(view);
+                        return false;
+                    }
+                }
+                if full::current_id(self).as_deref() == Some(id.as_str()) {
+                    if let Some(session) = self.full.session.borrow_mut().as_mut() {
+                        session.tool_permission = Some(permission);
+                    }
+                }
+                let full_id = full::current_id(self);
+                let quick_id = self.quick.session_id.borrow().clone();
+                let result_id = self.result.session_id.borrow().clone();
+                for target in permission_views(
+                    &id,
+                    full_id.as_deref(),
+                    quick_id.as_deref(),
+                    result_id.as_deref(),
+                ) {
+                    self.apply_permission_script(target, permission);
+                }
+                true
+            }
+        }
     }
 
     /// 页面上的「思考」按钮：有会话就写进会话，没有就记住这次窗口里的选择。
@@ -1359,6 +1496,7 @@ impl App {
         let mode = vault::TurnMode::from(ask);
         let full_window = view == "full";
         let default_thinking = self.pending_thinking(view).unwrap_or(full_window);
+        let default_permission = self.pending_permission(view).unwrap_or_default();
         let session = if let (Some(session_id), Some(_)) = (&existing, &replacing) {
             let result = self.vault.borrow_mut().as_mut().map(|store| {
                 store.begin_run(session_id, &run_id, vault::now_millis())
@@ -1371,7 +1509,7 @@ impl App {
                 _ => None,
             }
         } else {
-            self.record_session(entry, view, &run_id, text, existing.as_deref(), settings.restore_millis(), default_thinking)
+            self.record_session(entry, view, &run_id, text, existing.as_deref(), settings.restore_millis(), default_thinking, default_permission)
         };
         if session.is_none() && (view == "full" || existing.is_some() || !uploads.is_empty()) {
             self.finish_error(view, action, "无法写入会话，请检查本地数据目录。");
@@ -1379,9 +1517,21 @@ impl App {
         }
         if session.is_some() {
             self.clear_pending_thinking(view);
+            self.clear_pending_permission(view);
         }
         self.replacing.set(replacing.clone());
         let mut loaded = session.as_deref().and_then(|id| self.load_session(id));
+        // 刚写过的会话读不回来时不能猜 Auto：本轮直接失败，不构造审批门。
+        if session.is_some() && loaded.is_none() {
+            let reason = "无法读取会话，本轮未发送。";
+            self.mark_failed(reason);
+            self.finish_error(view, action, reason);
+            return false;
+        }
+        let tool_permission = match &loaded {
+            Some(session) => session.tool_permission.unwrap_or_default(),
+            None => default_permission,
+        };
         let thinking = turn_thinking(
             full_window,
             loaded.as_ref().and_then(|session| session.thinking),
@@ -1441,7 +1591,7 @@ impl App {
         *self.approval_answer.borrow_mut() = Some(decision_sender);
         self.approval_answered.set(None);
         let approval = chat::ApprovalGate::new(
-            sender.clone(), id, settings.tool_permission, decision_receiver,
+            sender.clone(), id, tool_permission, decision_receiver,
             settings.clone(), text.to_owned(), context.clone(),
         );
         let stop = Arc::new(AtomicBool::new(false));
@@ -1458,6 +1608,7 @@ impl App {
         live.replaces = replacing.clone();
         *self.live.borrow_mut() = Some(live);
         self.audience.borrow_mut().watch(view, id);
+        self.apply_permission_script(view, tool_permission);
         if view == "full" {
             if let Some(session) = &session {
                 full::render_session(self, session);
@@ -1487,6 +1638,21 @@ impl App {
             let reply = full::reply("", &[], &run_id, Some(ask.placeholder()), None);
             panel.show_answer(&reply, ask.placeholder(), true);
             panel.run_script("window.setRunning(true);");
+        }
+        if let Some(id) = session.as_deref() {
+            let full_id = full::current_id(self);
+            let quick_id = self.quick.session_id.borrow().clone();
+            let result_id = self.result.session_id.borrow().clone();
+            for target in permission_views(
+                id,
+                full_id.as_deref(),
+                quick_id.as_deref(),
+                result_id.as_deref(),
+            ) {
+                if target != view {
+                    self.set_permission_busy(target, true);
+                }
+            }
         }
         let question = text.to_owned();
         let vault_root = self.vault.borrow().as_ref().map(|vault| vault.root().to_owned());
@@ -1808,6 +1974,9 @@ impl App {
     }
 
     fn release_run_views(&self, run: u64) {
+        for view in ["full", "quick", "result"] {
+            self.set_permission_busy(view, false);
+        }
         for view in self.audience.borrow().listening(run) {
             if view == "full" {
                 full::set_running(self, false);
@@ -1882,6 +2051,7 @@ impl App {
         existing: Option<&str>,
         restore_millis: u64,
         default_thinking: bool,
+        default_permission: vault::ToolPermission,
     ) -> Option<String> {
         let mut slot = self.vault.borrow_mut();
         let Some(store) = slot.as_mut() else {
@@ -1891,9 +2061,9 @@ impl App {
         self.binding.replace(None);
         let resumed = match existing {
             Some(id) => session::continue_with(store, id, run_id, text, at),
-            None if view == "full" => store.create_with_thinking(entry, &session::title(text), at, Some(default_thinking))
+            None if view == "full" => store.create_with_state(entry, &session::title(text), at, Some(default_thinking), Some(default_permission))
                 .and_then(|session| session::continue_with(store, &session.id, run_id, text, at)),
-            None => session::begin_with_thinking(store, entry, text, run_id, at, restore_millis, default_thinking).map(Some),
+            None => session::begin_with_state(store, entry, text, run_id, at, restore_millis, default_thinking, default_permission).map(Some),
         };
         match resumed {
             Ok(Some(session)) => {
@@ -1942,6 +2112,9 @@ impl App {
         let resumed = self.vault.borrow().as_ref()
             .and_then(|vault| vault.resume(vault::Entry::Quick, vault::now_millis(), restore_millis).ok().flatten());
         self.quick.session_id.replace(resumed.as_ref().map(|session| session.id.clone()));
+        if resumed.is_some() {
+            self.clear_pending_permission("quick");
+        }
         let transcript = resumed.as_ref().map(PanelTranscript::from_session)
             .unwrap_or_default();
         let running = resumed.as_ref().and_then(|session| {
@@ -2028,6 +2201,17 @@ impl App {
             Some("thinking") => {
                 self.set_thinking(view, message["on"].as_bool().unwrap_or(false));
             }
+            Some("tool-permission") => match message["value"]
+                .as_str()
+                .and_then(vault::ToolPermission::parse)
+            {
+                Some(permission) => {
+                    self.set_tool_permission(view, permission);
+                }
+                None => {
+                    self.revert_tool_permission(view);
+                }
+            },
             Some("approval") => {
                 let token = message["token"].as_u64().unwrap_or(0);
                 let allow = message["allow"].as_bool().unwrap_or(false);
@@ -2282,6 +2466,7 @@ impl App {
         let panel = self.view_panel(view);
         let kind = panel.kind.get();
         self.clear_pending_thinking(view);
+        self.clear_pending_permission(view);
         let id = panel.session_id.take();
         let started_here = self.binding.borrow().as_ref().is_some_and(|binding| {
             binding.view == view && id.as_deref().map_or(true, |id| binding.id == id)
@@ -2750,13 +2935,14 @@ mod webview_tests {
             launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "",
-            tool_permission: crate::settings::ToolPermission::Auto,
             webdav_state: "{}",
             update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
             status: "",
         });
         let settings_ready = r#"(() => { try {
           if(window.__motionSettingsFailure) return window.__motionSettingsFailure;
+          // 轮询可能在回调超时后重跑同一段脚本，交互只能执行一次。
+          if(window.__motionSettingsDone) return true;
           if(typeof setProbeStatus!=='function'||typeof setUpdateState!=='function'||
             !document.querySelector('[data-page=keys]')||document.readyState!=='complete') return 'waiting';
           document.querySelector('[data-setting=keys]').click();
@@ -2776,7 +2962,9 @@ mod webview_tests {
           const ghost=!!document.querySelector('.dialog-ghost')&&!!document.querySelector('.dialog-scrim-ghost');
           window.post=post;
           if(!(pageShown&&statusAnimated&&opened&&closed&&ghost))
-            return (window.__motionSettingsFailure=JSON.stringify({pageShown,statusAnimated,opened,closed,ghost,sent}));
+            return (window.__motionSettingsFailure=JSON.stringify({pageShown,statusAnimated,opened,closed,ghost,sent,
+              probeText:probe.textContent,probeClass:probe.className}));
+          window.__motionSettingsDone=true;
           return true;
         } catch(error) { return (window.__motionSettingsFailure='motion settings error: '+error+' at '+error.stack); } })()"#;
         assert_page_ready("settings", &settings, settings_ready, (760, 560));
@@ -2895,7 +3083,6 @@ mod webview_tests {
             launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "",
-            tool_permission: crate::settings::ToolPermission::Auto,
             webdav_state: "{}",
             update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
             status: "",
@@ -3264,7 +3451,6 @@ mod webview_tests {
             launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "",
-            tool_permission: crate::settings::ToolPermission::Auto,
             webdav_state: "{}",
             update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
             status: "",
@@ -4338,6 +4524,47 @@ fn turn_thinking(full_window: bool, session: Option<bool>, mode: vault::TurnMode
     session.unwrap_or(full_window)
 }
 
+/// 页面改了审批方式时要做什么：还没会话就记待用值；有会话但正在生成就拒绝；否则落盘。
+#[derive(Debug, PartialEq, Eq)]
+enum PermissionAction {
+    Pending,
+    Reject,
+    Save,
+}
+
+/// 这一轮正在生成的那个会话的审批方式锁定；别的空闲会话不受影响。
+fn permission_locked(id: &str, binding: Option<&Binding>, live: bool) -> bool {
+    live && binding.is_some_and(|binding| binding.id == id)
+}
+
+/// 哪些视图此刻显示着这个会话：同一个会话可能在完整窗、快捷窗或划词结果窗同时打开。
+fn permission_views(
+    id: &str,
+    full: Option<&str>,
+    quick: Option<&str>,
+    result: Option<&str>,
+) -> Vec<&'static str> {
+    let mut views = Vec::new();
+    if full == Some(id) {
+        views.push("full");
+    }
+    if quick == Some(id) {
+        views.push("quick");
+    }
+    if result == Some(id) {
+        views.push("result");
+    }
+    views
+}
+
+fn permission_action(id: Option<&str>, locked: bool) -> PermissionAction {
+    match id {
+        None => PermissionAction::Pending,
+        Some(_) if locked => PermissionAction::Reject,
+        Some(_) => PermissionAction::Save,
+    }
+}
+
 /// 卡片上方那条用户消息：自然语言回合保留用户原话；划词浮条等显式入口没有输入，
 /// 按动作生成默认指令（如「翻译：xxx」「搜索：xxx」「解释：xxx」）。
 fn turn_input(ask: chat::Ask, text: &str, typed: Option<&str>) -> Option<String> {
@@ -4837,6 +5064,7 @@ mod turn_tests {
             revision: 1,
             created_at: 1_000,
             updated_at: 2_000,
+            tool_permission: None,
             run: Run {
                 phase: RunPhase::Streaming,
                 run_id: "3".to_owned(),
@@ -4939,5 +5167,33 @@ mod turn_tests {
             context_for_turn(chat::Ask::Explain, vec![(false, "孤立回答".to_owned())]),
             vec![(false, "孤立回答".to_owned())]
         );
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+
+    #[test]
+    fn permission_guard_and_targets_are_decided_by_id() {
+        let binding = Binding { id: "a".to_owned(), view: "quick" };
+        assert!(permission_locked("a", Some(&binding), true));
+        assert!(!permission_locked("a", Some(&binding), false));
+        assert!(!permission_locked("b", Some(&binding), true));
+        assert!(!permission_locked("a", None, true));
+
+        assert_eq!(
+            permission_views("a", Some("a"), Some("a"), None),
+            vec!["full", "quick"]
+        );
+        assert_eq!(
+            permission_views("a", None, Some("b"), Some("a")),
+            vec!["result"]
+        );
+        assert!(permission_views("a", Some("b"), None, None).is_empty());
+
+        assert_eq!(permission_action(None, false), PermissionAction::Pending);
+        assert_eq!(permission_action(Some("a"), true), PermissionAction::Reject);
+        assert_eq!(permission_action(Some("a"), false), PermissionAction::Save);
     }
 }

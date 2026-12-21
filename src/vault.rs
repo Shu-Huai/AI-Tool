@@ -24,7 +24,42 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 会话文件的结构版本。字段只增不改，读旧文件时用 `#[serde(default)]` 兜底。
-pub const SCHEMA: u32 = 5;
+pub const SCHEMA: u32 = 6;
+
+/// 模型发起工具调用时如何决定放行。存在会话里，随对话一起保存与同步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolPermission {
+    /// 每次调用都停下来，等用户点允许或拒绝。
+    Ask,
+    /// 每次调用前让模型判断是否允许（默认）。
+    Auto,
+    /// 全部直接执行。
+    Full,
+}
+
+impl ToolPermission {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "ask" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+impl Default for ToolPermission {
+    fn default() -> Self { Self::Auto }
+}
 
 /// 单段最多容纳的消息条数（约 8 轮问答）。超过就封段开新文件。
 const CHUNK_MESSAGES: usize = 16;
@@ -273,6 +308,9 @@ pub struct Session {
     /// 当前会话的思考开关。`None` 表示旧会话没记录过，按窗口默认。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
+    /// 当前会话的工具审批方式。`None` 表示旧会话没记录过，按自动审批。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_permission: Option<ToolPermission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<Turn>,
     /// 已落盘的条数。不写进文件，读回时等于消息总数。
@@ -294,6 +332,7 @@ impl PartialEq for Session {
             && self.references == other.references
             && self.attachments == other.attachments
             && self.thinking == other.thinking
+            && self.tool_permission == other.tool_permission
             && self.turns == other.turns
     }
 }
@@ -335,6 +374,8 @@ struct Meta {
     attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_permission: Option<ToolPermission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     turns: Vec<Turn>,
 }
@@ -361,6 +402,7 @@ impl Meta {
             references: session.references.clone(),
             attachments: session.attachments.clone(),
             thinking: session.thinking,
+            tool_permission: session.tool_permission,
             turns: session.turns.clone(),
         }
     }
@@ -380,6 +422,7 @@ impl Meta {
             references: self.references.clone(),
             attachments: self.attachments.clone(),
             thinking: self.thinking,
+            tool_permission: self.tool_permission,
             turns: self.turns.clone(),
             written: 0,
         }
@@ -710,6 +753,18 @@ impl Vault {
         at: u64,
         thinking: Option<bool>,
     ) -> Result<Session> {
+        self.create_with_state(entry, title, at, thinking, None)
+    }
+
+    /// 新建会话并可带上默认思考开关与工具审批方式。
+    pub fn create_with_state(
+        &mut self,
+        entry: Entry,
+        title: &str,
+        at: u64,
+        thinking: Option<bool>,
+        tool_permission: Option<ToolPermission>,
+    ) -> Result<Session> {
         let _write = lock_writes();
         let id = self.free_id(at)?;
         let session = Session {
@@ -725,6 +780,7 @@ impl Vault {
             references: Vec::new(),
             attachments: Vec::new(),
             thinking,
+            tool_permission,
             turns: Vec::new(),
             written: 0,
         };
@@ -1227,6 +1283,16 @@ impl Vault {
             .load(id)?
             .ok_or_else(|| Error::Io(io::Error::new(io::ErrorKind::NotFound, id.to_owned())))?;
         session.thinking = Some(thinking);
+        self.save_meta_locked(&mut session, at)
+    }
+
+    /// 记住这个会话的工具审批方式。两轮之间可改，下一轮开始时由调用方取快照。
+    pub fn set_tool_permission(&mut self, id: &str, permission: ToolPermission, at: u64) -> Result<()> {
+        let _write = lock_writes();
+        let mut session = self
+            .load(id)?
+            .ok_or_else(|| Error::Io(io::Error::new(io::ErrorKind::NotFound, id.to_owned())))?;
+        session.tool_permission = Some(permission);
         self.save_meta_locked(&mut session, at)
     }
 
@@ -2449,6 +2515,7 @@ mod tests {
             created_at: 100,
             updated_at: 200,
             thinking: None,
+            tool_permission: None,
             turns: Vec::new(),
             run: Run::default(),
             messages: vec![Message {
@@ -2571,6 +2638,7 @@ mod tests {
             created_at: 1_000,
             updated_at: 2_000,
             thinking: None,
+            tool_permission: None,
             turns: Vec::new(),
             run: Run::default(),
             messages: vec![Message {
@@ -2764,5 +2832,51 @@ mod tests {
         scratch.vault.rewrite(&mut loaded, 2_300).unwrap();
         let again = scratch.reopen().load(&quick.id).unwrap().unwrap();
         assert_eq!(again.mode_for("7"), TurnMode::Translate);
+    }
+
+    #[test]
+    fn tool_permission_defaults_round_trip_and_persist_across_reload() {
+        assert_eq!(ToolPermission::default(), ToolPermission::Auto);
+        for (name, expected) in [
+            ("ask", ToolPermission::Ask),
+            ("auto", ToolPermission::Auto),
+            ("full", ToolPermission::Full),
+        ] {
+            assert_eq!(expected.slug(), name);
+            assert_eq!(ToolPermission::parse(name), Some(expected));
+            let parsed: ToolPermission = serde_json::from_value(serde_json::json!(name)).unwrap();
+            assert_eq!(parsed, expected);
+        }
+        assert_eq!(ToolPermission::parse("always"), None);
+
+        let mut scratch = Scratch::new();
+        let created = scratch
+            .vault
+            .create_with_state(Entry::Quick, "审批", 1_000, Some(true), Some(ToolPermission::Ask))
+            .unwrap();
+        assert_eq!(created.tool_permission, Some(ToolPermission::Ask));
+        let loaded = scratch.reopen().load(&created.id).unwrap().unwrap();
+        assert_eq!(loaded.tool_permission, Some(ToolPermission::Ask));
+        let tail = scratch.reopen().tail(&created.id, 10).unwrap().unwrap();
+        assert_eq!(tail.session.tool_permission, Some(ToolPermission::Ask));
+
+        scratch.vault.set_tool_permission(&created.id, ToolPermission::Full, 2_000).unwrap();
+        let changed = scratch.reopen().load(&created.id).unwrap().unwrap();
+        assert_eq!(changed.tool_permission, Some(ToolPermission::Full));
+        assert_eq!(changed.updated_at, 2_000);
+        let tail = scratch.reopen().tail(&created.id, 10).unwrap().unwrap();
+        assert_eq!(tail.session.tool_permission, Some(ToolPermission::Full));
+    }
+
+    #[test]
+    fn session_created_without_permission_leaves_the_field_absent() {
+        let mut scratch = Scratch::new();
+        let created = scratch.vault.create(Entry::Quick, "旧格式", 1_000).unwrap();
+        assert_eq!(created.tool_permission, None);
+        let meta = fs::read_to_string(scratch.vault.meta_path(&created.id).unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&meta).unwrap();
+        assert!(value.get("tool_permission").is_none(), "未记录时不写空字段");
+        let loaded = scratch.reopen().load(&created.id).unwrap().unwrap();
+        assert_eq!(loaded.tool_permission, None);
     }
 }

@@ -1183,6 +1183,8 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 .compose-actions { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 .compose-actions > div { display: flex; align-items: center; gap: 4px; }
 .compose-actions .btn { min-height: 30px; font-size: 12px; }
+.compose-actions .select-wrap > select { min-block-size: 30px; padding: 3px 26px 3px 9px; font-size: 12px; border-radius: var(--radius-pill); }
+.compose-actions .select-wrap > .ico { inline-size: 12px; block-size: 12px; inset-inline-end: 8px; }
 .compose-actions .send { width: 34px; height: 34px; min-height: 34px; padding: 0; border-radius: 12px; }
 .compose-actions .send .ico { width: 16px; height: 16px; }
 .compose-actions .send:disabled { background: var(--surface-sunken); border-color: var(--line); color: var(--ink-faint); box-shadow: none; }

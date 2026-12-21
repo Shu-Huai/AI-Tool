@@ -1,7 +1,7 @@
 //! 划词动作与会话内核之间的协调层：决定这次动作是续用上次会话还是新建，
 //! 并规定终态与关闭时各写什么。界面层只负责接线，判定都放这里以便单测。
 
-use crate::vault::{self, Entry, Role, RunPhase, Session, Vault};
+use crate::vault::{self, Entry, Role, RunPhase, Session, ToolPermission, Vault};
 use std::path::{Path, PathBuf};
 
 /// 复用到的会话若仍停在生成中，说明上次进程被杀，先落成这个原因。
@@ -33,6 +33,7 @@ pub fn title(text: &str) -> String {
 /// 顺序是「先定本轮 `run_id`，再追加用户消息」：`vault.append` 用会话当前的
 /// `run.run_id` 给消息盖章，先追加再开跑会让本轮的用户消息带上上一轮的 id。
 /// 把开跑合进来而不是留给调用方，是为了让写错顺序的调用不可能出现。
+#[cfg(test)]
 pub fn begin(
     vault: &mut Vault,
     entry: Entry,
@@ -46,6 +47,7 @@ pub fn begin(
 
 /// 与 `begin` 相同，但新建会话时可以带上窗口的默认思考开关。
 /// 续到旧会话时保持旧会话自己的设置，不用这次的窗口默认去改它。
+#[cfg(test)]
 pub fn begin_with_thinking(
     vault: &mut Vault,
     entry: Entry,
@@ -55,6 +57,31 @@ pub fn begin_with_thinking(
     restore_millis: u64,
     default_thinking: bool,
 ) -> vault::Result<Session> {
+    begin_with_state(
+        vault,
+        entry,
+        text,
+        run_id,
+        at,
+        restore_millis,
+        default_thinking,
+        ToolPermission::Auto,
+    )
+}
+
+/// 与 `begin_with_thinking` 相同，但新建会话时还可以带上窗口的默认工具审批方式。
+/// 续到旧会话时保持旧会话自己的审批方式，不用这次的窗口默认去改它。
+#[allow(clippy::too_many_arguments)]
+pub fn begin_with_state(
+    vault: &mut Vault,
+    entry: Entry,
+    text: &str,
+    run_id: &str,
+    at: u64,
+    restore_millis: u64,
+    default_thinking: bool,
+    default_permission: ToolPermission,
+) -> vault::Result<Session> {
     let session = match vault.resume(entry, at, restore_millis)? {
         Some(session) => {
             if session.run.is_running() {
@@ -62,7 +89,13 @@ pub fn begin_with_thinking(
             }
             session
         }
-        None => vault.create_with_thinking(entry, &title(text), at, Some(default_thinking))?,
+        None => vault.create_with_state(
+            entry,
+            &title(text),
+            at,
+            Some(default_thinking),
+            Some(default_permission),
+        )?,
     };
     vault.begin_run(&session.id, run_id, at)?;
     vault.append(&session.id, Role::User, text, at)
@@ -710,6 +743,51 @@ mod tests {
         let full = begin_with_thinking(&mut vault, Entry::Explain, "解释", "3", at + 4, 180_000, true)
             .expect("新会话");
         assert_eq!(full.thinking, Some(true), "新会话用窗口默认");
+    }
+
+    #[test]
+    fn begin_with_state_seeds_new_sessions_and_resume_keeps_the_saved_permission() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let at = crate::vault::now_millis();
+        let first = begin_with_state(
+            &mut vault,
+            Entry::Quick,
+            "问",
+            "1",
+            at,
+            180_000,
+            false,
+            crate::vault::ToolPermission::Ask,
+        )
+        .expect("开始");
+        assert_eq!(first.tool_permission, Some(crate::vault::ToolPermission::Ask), "新会话记住窗口选择");
+        close(&mut vault, Entry::Quick, &first.id, at + 2).unwrap();
+        let resumed = begin_with_state(
+            &mut vault,
+            Entry::Quick,
+            "再问",
+            "2",
+            at + 3,
+            180_000,
+            true,
+            crate::vault::ToolPermission::Full,
+        )
+        .expect("续上");
+        assert_eq!(resumed.id, first.id);
+        assert_eq!(resumed.tool_permission, Some(crate::vault::ToolPermission::Ask), "续到旧会话时以会话自己的审批方式为准");
+        let fresh = begin_with_state(
+            &mut vault,
+            Entry::Explain,
+            "解释",
+            "3",
+            at + 4,
+            180_000,
+            false,
+            crate::vault::ToolPermission::Full,
+        )
+        .expect("新会话");
+        assert_eq!(fresh.tool_permission, Some(crate::vault::ToolPermission::Full), "新会话用窗口默认");
     }
 
     #[test]

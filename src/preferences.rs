@@ -7,7 +7,7 @@ use super::{App, ViewScripts};
 use crate::shell;
 use crate::design::{self, SettingsPage};
 use crate::selection;
-use crate::settings::{Settings, ToolPermission};
+use crate::settings::Settings;
 use std::cell::{Cell, RefCell};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -215,7 +215,6 @@ pub fn render(app: &App) {
         launch_at_login: settings.launch_at_login,
         active_hotkey: active_hotkey.as_deref(),
         tavily_api_key: &settings.tavily_api_key,
-        tool_permission: settings.tool_permission,
         webdav_state: &webdav_state,
         update_state: &update_state,
         status: "",
@@ -339,12 +338,6 @@ fn edited(app: &App, message: &serde_json::Value, page: &str) -> Result<Settings
     settings.endpoint = endpoint;
     settings.api_key = text("api_key");
     settings.tavily_api_key = text("tavily_api_key");
-    settings.tool_permission = match message["tool_permission"].as_str() {
-        Some("ask") => ToolPermission::Ask,
-        Some("auto") => ToolPermission::Auto,
-        Some("full") => ToolPermission::Full,
-        _ => return Err("无效的工具权限。".to_owned()),
-    };
     settings.model = model;
     Ok(settings)
 }
