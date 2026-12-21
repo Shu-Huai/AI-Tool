@@ -5175,6 +5175,247 @@ fn wide(text: &str) -> Vec<u16> {
         .collect()
 }
 
+/// 按真实发送顺序回放「打开已有会话 → 发送（新 run 先出现无工作链的占位行）→ 多批增量」。
+/// 顶层对账必须保住仍在流式更新的占位行、用户消息、旧回复；任何一批都不能退化成整段
+/// innerHTML，更不能在重排时把 live 行重新挂载，否则思考区淡入、流式指示器和入场动画会
+/// 从头播放。最后用与终态完全相同的 HTML 再推一次，不允许出现任何动画或节点替换。
+#[cfg(test)]
+mod streaming_transcript_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_streaming_preserves_live_transcript_nodes_and_animations() {
+        use vault::{WorkItem, WorkState};
+        let thinking = |value: &str| WorkItem::Thinking { text: value.to_owned() };
+        let tool = |name: &str, state| WorkItem::Tool { name: name.to_owned(), state };
+        let user_row = |run: &str, text: &str| {
+            format!(
+                r#"<div class="user-row" data-run="{run}"><div class="user-bubble">{text}</div></div>"#
+            )
+        };
+        let old1_user = user_row("old1", "旧问题一");
+        let old1 = full::reply_with_work(
+            "旧回答一", &[thinking("旧回答的思考")], &[], "old1", None, None, true,
+        );
+        let old2_user = user_row("old2", "旧问题二");
+        let old2 = full::reply_with_work("旧回答二", &[], &[], "old2", None, None, true);
+        let older = format!("{old1_user}{old1}{old2_user}{old2}");
+        let new_user = user_row("new", "新问题");
+        let stream = |work: &[WorkItem], answer: &str, status: Option<&str>| {
+            full::reply_with_work(answer, work, &[], "new", status, None, true)
+        };
+        let long_thinking = "先想第一步，再查证一下资料。";
+        let answer1 = "第一段回答";
+        let answer2 = "第一段回答，继续写下面的内容。";
+        let answer3 = "第一段回答，继续写下面的内容。最后以**结论**收尾。";
+        let pages = vec![
+            older.clone(),
+            format!("{older}{new_user}{}", stream(&[], "", Some("正在思考…"))),
+            format!("{older}{new_user}{}", stream(&[thinking("先想第一步")], "", Some(""))),
+            format!("{older}{new_user}{}", stream(&[thinking(long_thinking)], "", Some(""))),
+            format!(
+                "{older}{new_user}{}",
+                stream(
+                    &[thinking(long_thinking), tool("tavily_search", WorkState::Running)],
+                    "",
+                    Some("")
+                )
+            ),
+            format!(
+                "{older}{new_user}{}",
+                stream(
+                    &[thinking(long_thinking), tool("tavily_search", WorkState::Done)],
+                    "",
+                    Some("")
+                )
+            ),
+            format!(
+                "{older}{new_user}{}",
+                stream(
+                    &[
+                        thinking(long_thinking),
+                        tool("tavily_search", WorkState::Done),
+                        tool("read", WorkState::Running)
+                    ],
+                    "",
+                    Some("")
+                )
+            ),
+            format!(
+                "{older}{new_user}{}",
+                stream(
+                    &[
+                        thinking(long_thinking),
+                        tool("tavily_search", WorkState::Done),
+                        tool("read", WorkState::Done)
+                    ],
+                    answer1,
+                    Some("回答中…")
+                )
+            ),
+            format!(
+                "{older}{new_user}{}",
+                stream(
+                    &[
+                        thinking(long_thinking),
+                        tool("tavily_search", WorkState::Done),
+                        tool("read", WorkState::Done)
+                    ],
+                    answer2,
+                    Some("回答中…")
+                )
+            ),
+            format!(
+                "{older}{new_user}{}",
+                stream(
+                    &[
+                        thinking(long_thinking),
+                        tool("tavily_search", WorkState::Done),
+                        tool("read", WorkState::Done)
+                    ],
+                    answer3,
+                    None
+                )
+            ),
+        ];
+        let html = design::chat_page(&design::ChatPage {
+            model: "test",
+            history: "",
+            title: "历史会话",
+            conversation: &older,
+            hint: "",
+        });
+        let mut steps = vec![
+            serde_json::json!({"n":"open","k":"conversation","h":pages[0]}),
+            serde_json::json!({"n":"send","k":"conversation","h":pages[1]}),
+        ];
+        for (index, name) in ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"].iter().enumerate() {
+            steps.push(serde_json::json!({"n":name,"k":"transcript","h":pages[index+2]}));
+        }
+        steps.push(serde_json::json!({"n":"replay","k":"transcript","h":pages[9]}));
+        let probe = r#"(() => {
+  try {
+  const content=document.getElementById('content');
+  if(!content||typeof window.setConversation!=='function'||typeof window.setTranscript!=='function'){ return 'not-ready'; }
+  const steps=__STEPS__;
+  const row='.assistant-row[data-run="new"] ';
+  const pick=()=>{
+    const q=s=>content.querySelector(s);
+    return {
+      oldUser:q('.user-row[data-run="old2"]'),
+      oldPlain:q('.assistant-row[data-run="old2"]'),
+      oldChain:q('.assistant-row[data-run="old1"]'),
+      user:q('.user-row[data-run="new"]'),
+      row:q(row.trim()),
+      chain:q(row+'.work-chain'),
+      thinking:q(row+'.work-thinking'),
+      reasoning:q(row+'.reasoning-text'),
+      tools:Array.from(content.querySelectorAll(row+'.work-chain .work-tool')),
+      answer:q(row+'.answer-text'),
+      progress:q(row+'.reply-progress'),
+      stream:q(row+'.stream')
+    };
+  };
+  const st=window.__streamCheck||(window.__streamCheck={next:0,wait:0,check:false,phase:'',events:[],removed:[],prev:null});
+  if(!st.phase){
+    content.addEventListener('animationstart',e=>{
+      if(st.phase===''||st.phase==='open'||st.phase==='send'){ return; }
+      const t=e.target;
+      let cls='';
+      if(typeof t.className==='string'){ cls=t.className.trim().split(/\s+/).filter(Boolean).join('.'); }
+      st.events.push(st.phase+' '+e.animationName+' '+t.tagName.toLowerCase()+(cls?'.'+cls:''));
+    });
+    new MutationObserver(mutations=>{
+      if(st.phase===''||st.phase==='open'||st.phase==='send'){ return; }
+      mutations.forEach(m=>{
+        if(m.type!=='childList'){ return; }
+        m.removedNodes.forEach(node=>{ if(node.nodeType===1){ st.removed.push(node); } });
+      });
+    }).observe(content,{subtree:true,childList:true});
+  }
+  if(st.wait>0){ st.wait--; return 'waiting'; }
+  if(st.check){
+    st.check=false;
+    const now=pick(), before=st.prev, events=st.events.slice(), removed=st.removed.slice();
+    st.events.length=0; st.removed.length=0;
+    if(before&&st.phase!=='open'&&st.phase!=='send'){
+      const changed=[], moved=[];
+      const transient=k=>k==='progress'||k==='stream';
+      Object.keys(before).forEach(k=>{
+        const a=before[k], b=now[k];
+        if(Array.isArray(a)){
+          a.forEach((item,index)=>{
+            if(b[index]!==item){ changed.push(k+'#'+index); }
+            if(removed.includes(item)){ moved.push(k+'#'+index); }
+          });
+        } else if(a&&!transient(k)){
+          if(a!==b){ changed.push(k); }
+          if(removed.includes(a)){ moved.push(k); }
+        }
+      });
+      if(changed.length||moved.length){
+        return JSON.stringify({failed:st.phase,changed,moved,events});
+      }
+    }
+    st.prev=now;
+    if(st.phase==='d8'){
+      const done=now.tools.length===2&&now.tools.every(t=>t.classList.contains('tool-done'));
+      const ok=done&&now.answer.textContent.includes('结论')&&now.progress===null;
+      if(!ok){ return JSON.stringify({failed:'final',tools:now.tools.length,answer:now.answer.textContent}); }
+    }
+  }
+  if(st.next>=steps.length){ return 'ok'; }
+  const step=steps[st.next];
+  st.phase=step.n;
+  if(step.k==='conversation'){ window.setConversation('历史会话',step.h,'conv-1'); }
+  else{ window.setTranscript(step.h); }
+  st.next++;
+  st.wait=4;
+  st.check=true;
+  return 'applied '+step.n;
+  } catch(error) { return 'ERR:'+(error&&error.message)+' | '+String((error&&error.stack)||'').slice(0,400); }
+})()"#
+            .replace("__STEPS__", &serde_json::Value::Array(steps).to_string());
+        unsafe {
+            let window = create_window(
+                WS_EX_TOOLWINDOW, w!("STATIC"), "AI Tool WebView2 test", WS_POPUP,
+                [0, 0, 760, 760], null_mut(),
+            ).expect("创建隐藏测试窗口");
+            let view = build_view(window, &html, 760, 760, "full").expect("创建 WebView2");
+            let deadline = Instant::now() + Duration::from_secs(40);
+            let mut result = String::new();
+            while Instant::now() < deadline {
+                let (send, receive) = mpsc::channel();
+                view.evaluate_script_with_callback(&probe, move |value| {
+                    let _ = send.send(value);
+                }).expect("读取实际 WebView2 DOM");
+                let next_poll = Instant::now() + Duration::from_millis(90);
+                while Instant::now() < next_poll {
+                    let mut message: MSG = zeroed();
+                    while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                    if let Ok(value) = receive.try_recv() {
+                        result = value;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let inner = serde_json::from_str::<String>(&result).unwrap_or_else(|_| result.clone());
+                if inner == "ok" || (!inner.is_empty() && inner != "waiting" && !inner.starts_with("applied ") && inner != "not-ready") {
+                    break;
+                }
+            }
+            drop(view);
+            DestroyWindow(window);
+            let inner = serde_json::from_str::<String>(&result).unwrap_or(result.clone());
+            assert_eq!(inner, "ok", "流式增量重放了入场动画或替换了节点：{inner}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod turn_tests {
     use super::*;

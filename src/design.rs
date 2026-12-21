@@ -719,23 +719,42 @@ function bindComposer(){
     return row.getAttribute('data-work-key')||row.getAttribute('data-source-run')||'';
   }
   function adoptAttributes(live,fresh){
+    // 新回合的入场动画（is-new）由 markNewRuns 挂的 animationend 负责收尾；流式补丁每批都会
+    // 拿新模板的 class 覆盖属性，不能把还没播完的入场动画中途取消。
+    var keepNew=live.classList.contains('is-new')&&!fresh.classList.contains('is-new');
     Array.from(live.attributes).forEach(function(attr){
+      if(attr.name==='class'&&keepNew){ return; }
       if(!fresh.hasAttribute(attr.name)){ live.removeAttribute(attr.name); }
     });
     Array.from(fresh.attributes).forEach(function(attr){
+      if(attr.name==='class'&&keepNew){
+        var merged=fresh.getAttribute('class');
+        merged=merged?merged+' is-new':'is-new';
+        if(live.getAttribute('class')!==merged){ live.setAttribute('class',merged); }
+        return;
+      }
       if(live.getAttribute(attr.name)!==attr.value){ live.setAttribute(attr.name,attr.value); }
     });
   }
   function reorderLiveChildren(parent,desired){
+    // 先摘掉不该留的节点，再按目标顺序就位。已经站在正确位置上的节点绝不 insertBefore：
+    // 移动一个 live 节点（哪怕落点没变）会让它脱离-重挂 DOM，内部 CSS 动画全部从头播放。
+    var wanted=new Set(desired);
+    var child=parent.firstChild;
+    while(child){
+      var next=child.nextSibling;
+      if(!wanted.has(child)){ parent.removeChild(child); }
+      child=next;
+    }
     var cursor=parent.firstChild;
     desired.forEach(function(node){
       if(node===cursor){ cursor=cursor.nextSibling; }
       else{ parent.insertBefore(node,cursor); }
     });
     while(cursor){
-      var next=cursor.nextSibling;
+      var rest=cursor.nextSibling;
       cursor.remove();
-      cursor=next;
+      cursor=rest;
     }
   }
   function syncWorkRow(live,fresh){
@@ -839,12 +858,10 @@ function bindComposer(){
     if(live.innerHTML!==fresh.innerHTML){ live.innerHTML=fresh.innerHTML; }
     return true;
   }
-  function workRowIn(node){
+  function assistantRowIn(node){
     if(!node||node.nodeType!==1||!node.matches){ return null; }
     var rows=node.matches('.assistant-row[data-run]')?[node]:Array.from(node.querySelectorAll('.assistant-row[data-run]'));
-    if(rows.length!==1){ return null; }
-    var response=rows[0].querySelector(':scope > .response');
-    return response&&response.querySelector(':scope > .work-chain')?rows[0]:null;
+    return rows.length===1?rows[0]:null;
   }
   function syncAssistantRow(liveRow,freshRow){
     var liveResponse=liveRow.querySelector(':scope > .response');
@@ -866,7 +883,9 @@ function bindComposer(){
         if(node.nodeType===1){ added.push(node); }
       }
     });
-    if(!used.has('chain')||!used.has('answer')){ return false; }
+    // 第一批思考/工具出现前，占位回复只有进度和空正文。这时也要原地补上工作链，
+    // 否则第一条增量会退回整段 innerHTML，用户消息、旧回复和占位行全被重建。
+    if(!used.has('answer')){ return false; }
     adoptAttributes(liveRow,freshRow);
     adoptAttributes(liveResponse,freshResponse);
     reorderLiveChildren(liveResponse,desired);
@@ -887,31 +906,65 @@ function bindComposer(){
       if(!freshPath&&(child===freshRow||child.contains(freshRow))){ freshPath=child; }
     });
     if(!livePath||!freshPath){ return false; }
+    // 外层卡片（检索回合的方向、锚点，翻译回合的语向、原文折叠）里除了正在流式更新的
+    // 那一行，其余内容必须原样不变才继续原地补丁；例如重译换了目标语言，整张卡片按新模板
+    // 重建，不能留着旧标题只换正文。
+    if(live.childNodes.length!==fresh.childNodes.length){ return false; }
+    for(var index=0;index<live.children.length;index++){
+      var liveChild=live.children[index], freshChild=fresh.children[index];
+      if(liveChild===livePath){
+        if(freshChild!==freshPath){ return false; }
+      }else if(!freshChild||liveChild.tagName!==freshChild.tagName||
+               liveChild.innerHTML!==freshChild.innerHTML||
+               liveChild.getAttribute('class')!==freshChild.getAttribute('class')){
+        return false;
+      }
+    }
     return syncTurnShell(livePath,freshPath,liveRow,freshRow);
   }
-  function patchLiveWorkRow(content,html){
-    var byRun=new Map();
-    Array.from(content.querySelectorAll('.assistant-row[data-run]')).forEach(function(row){
-      var response=row.querySelector(':scope > .response');
-      if(!response||!response.querySelector(':scope > .work-chain')){ return; }
-      var run=row.getAttribute('data-run');
-      if(run&&!byRun.has(run)){ byRun.set(run,row); }
+  /* 每个顶层节点用稳定身份对账：用户消息、助手行（含尚无工作链的占位行）、外包卡片、
+     审批卡、顶层来源折叠。没有身份或不认识的节点才按新模板替换。 */
+  function topKey(node){
+    if(!node||node.nodeType!==1){ return ''; }
+    var run=node.getAttribute('data-run');
+    if(run){
+      if(node.matches('.user-row')){ return 'user:'+run; }
+      if(node.matches('.assistant-row')){ return 'assistant:'+run; }
+      return node.tagName+':'+run;
+    }
+    var token=node.getAttribute('data-approval');
+    if(token){ return 'approval:'+token; }
+    if(node.matches('details[data-source-run]')){ return 'source:'+node.getAttribute('data-source-run'); }
+    var row=assistantRowIn(node);
+    return row?'wrap:'+node.tagName+':'+row.getAttribute('data-run'):'';
+  }
+  function patchLiveTranscript(content,html){
+    var byKey=new Map();
+    Array.from(content.children).forEach(function(node){
+      var key=topKey(node);
+      if(key&&!byKey.has(key)){ byKey.set(key,node); }
     });
-    if(!byRun.size){ return false; }
+    if(!byKey.size){ return false; }
     var template=document.createElement('template');
     template.innerHTML=html;
     var fresh=template.content, used=new Set(), desired=[], patched=false;
     Array.from(fresh.childNodes).forEach(function(freshTop){
       if(freshTop.nodeType!==1){ desired.push(freshTop); return; }
-      var freshRow=workRowIn(freshTop);
-      var run=freshRow?freshRow.getAttribute('data-run'):'';
-      var liveRow=run?byRun.get(run):null;
-      if(!freshRow||!liveRow||used.has(run)){ desired.push(freshTop); return; }
-      var liveTop=liveRow;
-      while(liveTop.parentNode&&liveTop.parentNode!==content){ liveTop=liveTop.parentNode; }
-      if(liveTop.parentNode!==content||!liveTop.contains(liveRow)){ desired.push(freshTop); return; }
+      var key=topKey(freshTop);
+      var liveTop=key?byKey.get(key):null;
+      if(!liveTop||used.has(key)||liveTop.tagName!==freshTop.tagName){ desired.push(freshTop); return; }
+      var freshRow=assistantRowIn(freshTop);
+      if(!freshRow){
+        if(liveTop.innerHTML!==freshTop.innerHTML){ desired.push(freshTop); return; }
+        adoptAttributes(liveTop,freshTop);
+        used.add(key); patched=true; desired.push(liveTop);
+        return;
+      }
+      var run=freshRow.getAttribute('data-run');
+      var liveRow=assistantRowIn(liveTop);
+      if(!liveRow||liveRow.getAttribute('data-run')!==run){ desired.push(freshTop); return; }
       if(syncTurnShell(liveTop,freshTop,liveRow,freshRow)){
-        used.add(run);
+        used.add(key);
         patched=true;
         desired.push(liveTop);
       }else{
@@ -957,7 +1010,7 @@ function followUpdate(scroller,content,html,force,resetSources){
     });
   }
   var patched=false;
-  if(!force&&!resetSources){ patched=patchLiveWorkRow(content,html); }
+  if(!force&&!resetSources){ patched=patchLiveTranscript(content,html); }
   if(!patched){ content.innerHTML=html; }
   if(reused.size){
     reused.forEach(function(list){
@@ -975,7 +1028,10 @@ function followUpdate(scroller,content,html,force,resetSources){
   if(resetSources){ window.rememberRuns(content); } else { window.markNewRuns(content); }
   if(expanded.size||focusedRun!==null){
     content.querySelectorAll('details[data-source-run]').forEach(function(details){
-      if(expanded.has(details.dataset.sourceRun)){ details.open=expanded.get(details.dataset.sourceRun); }
+      if(expanded.has(details.dataset.sourceRun)){
+        var wanted=expanded.get(details.dataset.sourceRun);
+        if(details.open!==wanted){ details.open=wanted; }
+      }
       var position=positions.get(details.dataset.sourceRun);
       var text=position===undefined?null:details.querySelector('.reasoning-text');
       if(text){ text.scrollTop=isFinite(position)?position:text.scrollHeight; }
