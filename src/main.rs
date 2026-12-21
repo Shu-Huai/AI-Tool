@@ -3130,6 +3130,161 @@ mod webview_tests {
         assert_page_ready("bar", &design::toolbar_page(false), bar_ready, (274, 38));
     }
 
+    /// 自绘下拉层：开关与选项都有非线性动画，长列表继承全局滚动条，
+    /// 鼠标/键盘/点外关闭都只走同一套 value 与 change 语义。
+    #[test]
+    #[ignore = "需要本机 WebView2 和 Windows 消息循环"]
+    fn webview2_select_menus_use_custom_motion_and_global_scrollbars() {
+        let page = design::settings_page(&design::SettingsPage {
+            endpoint: "https://example.invalid",
+            api_key: "",
+            model: "test-model",
+            language: "auto",
+            source_language: "auto",
+            quick_hotkey: "Ctrl+F1",
+            restore_minutes: 3,
+            launch_at_login: false,
+            active_hotkey: None,
+            tavily_api_key: "",
+            tool_permission: crate::settings::ToolPermission::Auto,
+            webdav_state: "{}",
+            update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
+            status: "",
+        });
+        let ready = r#"(() => {
+          if(window.selectMenuTestPassed) return true;
+          if(window.selectMenuTestFailure) return window.selectMenuTestFailure;
+          const fail=reason=>window.selectMenuTestFailure=reason;
+          const select=document.querySelector('[data-field=language]');
+          if(!select) return fail('language select missing');
+          const menu=document.getElementById(select.getAttribute('aria-controls'));
+          if(!menu) return fail('custom listbox missing');
+          document.querySelector('[data-setting=language]').click();
+          const state=window.__selectMenuCheck||(window.__selectMenuCheck={phase:'initial'});
+          const visible=()=>getComputedStyle(menu).visibility==='visible';
+          if(state.phase==='initial'){
+            const hidden=!menu.classList.contains('is-open') && !menu.classList.contains('is-closing') && !visible();
+            if(select.getAttribute('aria-expanded')!=='false' || !hidden ||
+              getComputedStyle(select).appearance!=='none' ||
+              document.querySelectorAll('.select-menu').length!==document.querySelectorAll('select').length ||
+              menu.querySelectorAll('.select-option').length!==0){
+              return fail('initial '+JSON.stringify({expanded:select.getAttribute('aria-expanded'),hidden,
+                appearance:getComputedStyle(select).appearance,
+                menus:document.querySelectorAll('.select-menu').length,selects:document.querySelectorAll('select').length,
+                options:menu.querySelectorAll('.select-option').length}));
+            }
+            window.__languageChanges=0;
+            select.addEventListener('change',()=>window.__languageChanges++);
+            select.click();
+            const style=getComputedStyle(menu);
+            const options=[...menu.querySelectorAll('.select-option')];
+            const first=options[0]&&getComputedStyle(options[0]);
+            const second=options[1]&&getComputedStyle(options[1]);
+            const bar=getComputedStyle(menu,'::-webkit-scrollbar');
+            const thumb=getComputedStyle(menu,'::-webkit-scrollbar-thumb');
+            const rect=menu.getBoundingClientRect();
+            const checks={
+              expanded:select.getAttribute('aria-expanded')==='true',
+              activeFocus:document.activeElement===select,
+              openClass:menu.classList.contains('is-open')&&menu.getAttribute('aria-hidden')==='false',
+              openMotion:style.animationName==='select-menu-in'&&style.animationTimingFunction==='cubic-bezier(0.16, 1, 0.3, 1)',
+              optionCount:options.length===10,
+              optionMotion:first&&second&&first.animationName==='select-option-in'&&
+                second.animationName==='select-option-in'&&parseFloat(second.animationDelay)>parseFloat(first.animationDelay),
+              fixedPortal:style.position==='fixed'&&menu.parentElement===document.body,
+              styledGlass:style.backdropFilter.includes('blur')&&style.overflowY==='auto',
+              scrollable:menu.scrollHeight>menu.clientHeight,
+              globalScrollbar:bar.width==='10px'&&thumb.borderTopWidth==='3px',
+              contained:rect.left>=8-.5&&rect.right<=innerWidth-8+.5&&rect.top>=8-.5&&rect.bottom<=innerHeight-8+.5,
+              activeFirst:menu.querySelector('.select-option.is-active')?.textContent==='自动选择'&&
+                select.getAttribute('aria-activedescendant')===options[0].id,
+            };
+            if(Object.values(checks).some(value=>!value)){
+              return fail('open '+JSON.stringify({...checks,style:{animation:style.animationName,easing:style.animationTimingFunction,
+                backdrop:style.backdropFilter,overflow:style.overflowY,position:style.position},
+                first:first&&{name:first.animationName,delay:first.animationDelay},
+                second:second&&{name:second.animationName,delay:second.animationDelay},
+                scrollbar:{width:bar.width,border:thumb.borderTopWidth},scroll:{height:menu.scrollHeight,client:menu.clientHeight},
+                rect:{left:rect.left,right:rect.right,top:rect.top,bottom:rect.bottom},
+                viewport:{w:innerWidth,h:innerHeight},active:menu.querySelector('.select-option.is-active')?.textContent,
+                wantedId:options[0]?.id,activeId:select.getAttribute('aria-activedescendant')}));
+            }
+            select.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+            const active=menu.querySelector('.select-option.is-active');
+            if(!active||active.textContent!=='简体中文'||select.getAttribute('aria-activedescendant')!==active.id){
+              return fail('arrow down '+JSON.stringify({active:active?.textContent,
+                activeId:select.getAttribute('aria-activedescendant'),wanted:active?.id}));
+            }
+            select.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+            const closeStyle=getComputedStyle(menu);
+            const closing={
+              value:select.value==='简体中文',
+              changed:window.__languageChanges===1,
+              collapsed:select.getAttribute('aria-expanded')==='false',
+              closingClass:menu.classList.contains('is-closing')&&!menu.classList.contains('is-open'),
+              closeMotion:closeStyle.animationName==='select-menu-out'&&
+                closeStyle.animationTimingFunction==='cubic-bezier(0.4, 0, 0.9, 0.35)',
+            };
+            if(Object.values(closing).some(value=>!value)){
+              return fail('keyboard select '+JSON.stringify({...closing,value:select.value,
+                changes:window.__languageChanges,animation:closeStyle.animationName,easing:closeStyle.animationTimingFunction}));
+            }
+            state.phase='closed1';
+            return 'waiting for select menu close';
+          }
+          if(state.phase==='closed1'){
+            if(menu.classList.contains('is-closing')||visible()) return 'waiting for select menu close';
+            select.focus();
+            let documentEscapes=0;
+            const countEscape=()=>{documentEscapes++;};
+            document.addEventListener('keydown',countEscape);
+            select.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+            const reopened=menu.classList.contains('is-open')&&select.getAttribute('aria-expanded')==='true';
+            select.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+            document.removeEventListener('keydown',countEscape);
+            if(!reopened||documentEscapes!==0||select.getAttribute('aria-expanded')!=='false'||
+              !menu.classList.contains('is-closing')){
+              return fail('escape '+JSON.stringify({reopened,documentEscapes,expanded:select.getAttribute('aria-expanded'),
+                closing:menu.classList.contains('is-closing')}));
+            }
+            state.phase='closed2';
+            return 'waiting for select menu close';
+          }
+          if(state.phase==='closed2'){
+            if(menu.classList.contains('is-closing')||visible()) return 'waiting for select menu close';
+            select.click();
+            const deutsch=[...menu.querySelectorAll('.select-option')].find(option=>option.textContent==='德语');
+            if(!deutsch) return fail('Deutsch option missing');
+            deutsch.click();
+            if(select.value!=='Deutsch'||window.__languageChanges!==2||select.getAttribute('aria-expanded')!=='false'||
+              !menu.classList.contains('is-closing')){
+              return fail('mouse select '+JSON.stringify({value:select.value,changes:window.__languageChanges,
+                expanded:select.getAttribute('aria-expanded'),closing:menu.classList.contains('is-closing')}));
+            }
+            state.phase='closed3';
+            return 'waiting for select menu close';
+          }
+          if(state.phase==='closed3'){
+            if(menu.classList.contains('is-closing')||visible()) return 'waiting for select menu close';
+            select.click();
+            if(!menu.classList.contains('is-open')) return fail('reopen for outside pointer failed');
+            document.getElementById('settings-title').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true}));
+            if(select.getAttribute('aria-expanded')!=='false'||!menu.classList.contains('is-closing')){
+              return fail('outside pointer '+JSON.stringify({expanded:select.getAttribute('aria-expanded'),
+                closing:menu.classList.contains('is-closing')}));
+            }
+            state.phase='closed4';
+            return 'waiting for select menu close';
+          }
+          if(state.phase==='closed4'){
+            if(menu.classList.contains('is-closing')||visible()) return 'waiting for select menu close';
+            return window.selectMenuTestPassed=true;
+          }
+          return 'unknown select menu phase';
+        })()"#;
+        assert_page_ready("settings", &page, ready, (760, 560));
+    }
+
     fn assert_page_ready(name: &'static str, html: &str, ready: &str, (width, height): (i32, i32)) {
         let ready = format!(r#"(() => {{
             try {{
@@ -3138,9 +3293,27 @@ mod webview_tests {
             const checks=[...document.querySelectorAll('input[type=checkbox]')];
             if(!buttons.every(button=>button.hasAttribute('aria-label') &&
               button.querySelector(':scope > svg[aria-hidden=true]'))) return 'icon button missing SVG';
-            if(!selects.every(select=>getComputedStyle(select).appearance==='base-select' &&
-              getComputedStyle(select,'::picker(select)').borderTopLeftRadius==='14px' &&
-              select.nextElementSibling?.matches('svg[aria-hidden=true]'))) return 'select missing SVG';
+            const selectIssues=window.__selectMenuCheck ? [] : selects.map(select=>{{
+              const menu=document.getElementById(select.getAttribute('aria-controls'));
+              const checks={{
+                haspopup:select.getAttribute('aria-haspopup')==='listbox',
+                expanded:select.getAttribute('aria-expanded')==='false',
+                appearance:getComputedStyle(select).appearance==='none',
+                chevron:!!select.nextElementSibling?.matches('svg[aria-hidden=true]'),
+                menu:!!menu && menu.classList.contains('select-menu'),
+                role:!!menu && menu.getAttribute('role')==='listbox',
+                hidden:!!menu && menu.getAttribute('aria-hidden')==='true',
+              }};
+              const missing=Object.keys(checks).filter(key=>!checks[key]);
+              return missing.length ? JSON.stringify({{
+                field:select.dataset.field || select.id || select.getAttribute('name') || 'select',
+                missing, appearance:getComputedStyle(select).appearance,
+                haspopup:select.getAttribute('aria-haspopup'), expanded:select.getAttribute('aria-expanded'),
+                controls:select.getAttribute('aria-controls'), next:select.nextElementSibling?.outerHTML.slice(0,80),
+                menu:menu && menu.outerHTML.slice(0,80)
+              }}) : null;
+            }}).filter(Boolean);
+            if(selectIssues.length) return 'select missing custom menu: '+selectIssues.join(' | ');
             if(!checks.every(check=>check.nextElementSibling?.matches('svg[aria-hidden=true]'))) return 'checkbox missing SVG';
             return ({ready});
             }} catch (error) {{ return 'page error: '+error+' at '+(error && error.stack); }}

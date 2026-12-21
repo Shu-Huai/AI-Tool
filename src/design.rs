@@ -227,6 +227,268 @@ const COMMON_SCRIPT: &str = r#"
   window.rememberRuns=function(root){ collect(root,'seen'); };
   collect(document,'seen');
 })();
+/* 自绘下拉菜单：原生 select 保留值与表单语义，弹出层改用 DOM，
+   让滚动条继承全局样式，并给开关和选项逐项入场一套完整的非线性动效。 */
+(function(){
+  if(!document.querySelector('.select-wrap > select')){ return; }
+  if(window.matchMedia && window.matchMedia('(forced-colors: active)').matches){ return; }
+  var reduced=window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : {matches:false};
+  var openSelect=null, serial=0, repositionFrame=0, typeBuffer='', typeAt=0;
+  function enabledOptions(select){
+    return Array.prototype.filter.call(select.__selectMenu.querySelectorAll('.select-option'),function(option){
+      return !option.disabled;
+    });
+  }
+  function renderMenu(select){
+    var menu=select.__selectMenu;
+    menu.textContent='';
+    Array.prototype.forEach.call(select.options,function(item,index){
+      var option=document.createElement('button');
+      option.type='button';
+      option.className='select-option';
+      option.id=menu.id+'-opt-'+index;
+      option.setAttribute('role','option');
+      option.setAttribute('aria-selected',item.selected?'true':'false');
+      option.setAttribute('tabindex','-1');
+      option.dataset.index=String(index);
+      option.disabled=item.disabled;
+      if(item.disabled){ option.setAttribute('aria-disabled','true'); }
+      option.style.setProperty('--select-option-index',String(index));
+      option.textContent=item.textContent;
+      menu.append(option);
+    });
+  }
+  function selectedIndex(select){
+    var enabled=enabledOptions(select);
+    var selected=select.__selectMenu.querySelector('.select-option[data-index="'+select.selectedIndex+'"]');
+    var index=Array.prototype.indexOf.call(enabled,selected);
+    return index<0?0:index;
+  }
+  function setActive(select,index,scroll){
+    var menu=select.__selectMenu, enabled=enabledOptions(select);
+    var all=menu.querySelectorAll('.select-option');
+    if(!enabled.length){ select.removeAttribute('aria-activedescendant'); return; }
+    index=Math.max(0,Math.min(enabled.length-1,index));
+    var active=enabled[index];
+    Array.prototype.forEach.call(all,function(option){ option.classList.toggle('is-active',option===active); });
+    select.__selectActive=index;
+    select.setAttribute('aria-activedescendant',active.id);
+    if(scroll){
+      var top=active.offsetTop;
+      if(top<menu.scrollTop){ menu.scrollTop=Math.max(0,top-6); }
+      else if(top+active.offsetHeight>menu.scrollTop+menu.clientHeight){
+        menu.scrollTop=top+active.offsetHeight-menu.clientHeight+6;
+      }
+    }
+  }
+  function place(select){
+    var menu=select.__selectMenu;
+    var anchor=select.getBoundingClientRect();
+    var viewportWidth=Math.min(window.innerWidth,document.documentElement.clientWidth||window.innerWidth);
+    var viewportHeight=window.innerHeight;
+    var margin=8, gap=6;
+    var width=Math.min(Math.max(anchor.width,144),Math.max(120,viewportWidth-margin*2));
+    var scroll=menu.scrollTop;
+    menu.style.width=Math.round(width)+'px';
+    menu.style.maxHeight='none';
+    var natural=menu.scrollHeight;
+    var below=Math.max(0,viewportHeight-anchor.bottom-gap-margin);
+    var above=Math.max(0,anchor.top-gap-margin);
+    var useAbove=below<Math.min(natural,180)&&above>below;
+    var available=useAbove?above:below;
+    menu.style.maxHeight=Math.round(Math.max(24,Math.min(264,available)))+'px';
+    var height=menu.offsetHeight;
+    if(!useAbove&&below<height&&above>below){
+      useAbove=true; available=above;
+      menu.style.maxHeight=Math.round(Math.max(24,Math.min(264,available)))+'px';
+      height=menu.offsetHeight;
+    }
+    var left=Math.max(margin,Math.min(anchor.left,Math.max(margin,viewportWidth-margin-width)));
+    var top=useAbove?anchor.top-gap-height:anchor.bottom+gap;
+    top=Math.max(margin,Math.min(top,Math.max(margin,viewportHeight-margin-height)));
+    menu.style.left=Math.round(left)+'px';
+    menu.style.top=Math.round(top)+'px';
+    menu.dataset.placement=useAbove?'top':'bottom';
+    menu.style.setProperty('--select-origin-x',Math.round(Math.max(0,Math.min(width,anchor.left+anchor.width/2-left)))+'px');
+    menu.style.setProperty('--select-origin-y',useAbove?'100%':'0%');
+    menu.style.setProperty('--select-shift',useAbove?'7px':'-7px');
+    menu.scrollTop=scroll;
+  }
+  function finishClose(select){
+    var menu=select.__selectMenu;
+    clearTimeout(select.__selectCloseTimer);
+    if(menu&&menu.classList.contains('is-closing')){ menu.classList.remove('is-closing'); }
+  }
+  function close(select,immediate){
+    if(!select||!select.__selectMenu){ return; }
+    var menu=select.__selectMenu;
+    if(openSelect===select){ openSelect=null; }
+    select.setAttribute('aria-expanded','false');
+    select.removeAttribute('aria-activedescendant');
+    menu.setAttribute('aria-hidden','true');
+    clearTimeout(select.__selectCloseTimer);
+    if(immediate||reduced.matches||!menu.classList.contains('is-open')){
+      menu.classList.remove('is-open','is-closing');
+      return;
+    }
+    menu.classList.remove('is-open','is-closing');
+    void menu.offsetWidth;
+    menu.classList.add('is-closing');
+    select.__selectCloseTimer=setTimeout(function(){ finishClose(select); },240);
+  }
+  function open(select,index){
+    if(!select||select.disabled||!select.__selectMenu){ return; }
+    if(openSelect===select&&select.getAttribute('aria-expanded')==='true'){
+      setActive(select,select.__selectActive===undefined?selectedIndex(select):select.__selectActive,true);
+      return;
+    }
+    if(openSelect&&openSelect!==select){ close(openSelect,true); }
+    var menu=select.__selectMenu;
+    clearTimeout(select.__selectCloseTimer);
+    menu.classList.remove('is-open','is-closing');
+    renderMenu(select);
+    place(select);
+    select.__selectActive=index===undefined?selectedIndex(select):index;
+    var enabled=enabledOptions(select);
+    var active=enabled[select.__selectActive];
+    if(active){
+      menu.scrollTop=Math.max(0,active.offsetTop-(menu.clientHeight-active.offsetHeight)/2);
+    }
+    menu.setAttribute('aria-hidden','false');
+    select.setAttribute('aria-expanded','true');
+    openSelect=select;
+    void menu.offsetWidth;
+    menu.classList.add('is-open');
+    setActive(select,select.__selectActive,false);
+  }
+  function choose(select,option){
+    var item=select.options[Number(option.dataset.index)];
+    if(!item||item.disabled){ return; }
+    if(select.value!==item.value){
+      select.value=item.value;
+      select.dispatchEvent(new Event('input',{bubbles:true}));
+      select.dispatchEvent(new Event('change',{bubbles:true}));
+    }
+    close(select);
+  }
+  function typeSelect(select,key){
+    var now=Date.now();
+    if(now-typeAt>650){ typeBuffer=''; }
+    typeBuffer+=key.toLowerCase(); typeAt=now;
+    var enabled=enabledOptions(select);
+    for(var index=0;index<enabled.length;index++){
+      if(enabled[index].textContent.trim().toLowerCase().indexOf(typeBuffer)===0){
+        setActive(select,index,true); return;
+      }
+    }
+  }
+  function handleKey(select,event){
+    var openNow=openSelect===select&&select.getAttribute('aria-expanded')==='true';
+    if(event.key==='F4'||(event.altKey&&(event.key==='ArrowDown'||event.key==='ArrowUp'))){
+      event.preventDefault(); event.stopPropagation();
+      if(openNow){ close(select); }else{ open(select); }
+      return;
+    }
+    if(event.key==='Escape'&&openNow){
+      event.preventDefault(); event.stopPropagation();
+      close(select); return;
+    }
+    if(select.disabled){ return; }
+    if(!openNow){
+      if(event.key==='ArrowDown'||event.key==='ArrowUp'||event.key==='Enter'||event.key===' '){
+        event.preventDefault(); event.stopPropagation(); open(select); return;
+      }
+      if(event.key.length===1&&!event.ctrlKey&&!event.altKey&&!event.metaKey){
+        event.preventDefault(); event.stopPropagation(); open(select); typeSelect(select,event.key); return;
+      }
+      return;
+    }
+    var enabled=enabledOptions(select);
+    if(!enabled.length){ return; }
+    var current=select.__selectActive||0;
+    if(event.key==='ArrowDown'){
+      event.preventDefault(); event.stopPropagation();
+      setActive(select,Math.min(enabled.length-1,current+1),true); return;
+    }
+    if(event.key==='ArrowUp'){
+      event.preventDefault(); event.stopPropagation();
+      setActive(select,Math.max(0,current-1),true); return;
+    }
+    if(event.key==='Home'||event.key==='End'||event.key==='PageDown'||event.key==='PageUp'){
+      event.preventDefault(); event.stopPropagation();
+      var next=event.key==='Home'?0:event.key==='End'?enabled.length-1:
+        event.key==='PageDown'?Math.min(enabled.length-1,current+5):Math.max(0,current-5);
+      setActive(select,next,true); return;
+    }
+    if(event.key==='Enter'||event.key===' '){
+      event.preventDefault(); event.stopPropagation();
+      choose(select,enabled[current]||enabled[0]); return;
+    }
+    if(event.key==='Tab'){ close(select); return; }
+    if(event.key.length===1&&!event.ctrlKey&&!event.altKey&&!event.metaKey){
+      event.preventDefault(); event.stopPropagation(); typeSelect(select,event.key);
+    }
+  }
+  function enhance(select){
+    if(select.__selectMenu||!select.closest('.select-wrap')){ return; }
+    var menu=document.createElement('div');
+    menu.className='select-menu';
+    menu.id='aitool-select-'+(++serial);
+    menu.setAttribute('role','listbox');
+    menu.setAttribute('aria-hidden','true');
+    menu.addEventListener('mousedown',function(event){
+      // 只拦住选项区的默认行为，保留滚动条拖动能力。
+      if(event.target!==menu||event.offsetX<menu.clientWidth){ event.preventDefault(); }
+    });
+    menu.addEventListener('click',function(event){
+      var option=event.target.closest('.select-option');
+      if(!option||option.disabled||openSelect!==select){ return; }
+      choose(select,option);
+    });
+    menu.addEventListener('animationend',function(event){
+      if(event.target!==menu||!menu.classList.contains('is-closing')){ return; }
+      finishClose(select);
+    });
+    document.body.append(menu);
+    select.__selectMenu=menu;
+    select.setAttribute('aria-haspopup','listbox');
+    select.setAttribute('aria-expanded','false');
+    select.setAttribute('aria-controls',menu.id);
+    select.addEventListener('mousedown',function(event){
+      if(event.button!==0){ return; }
+      event.preventDefault();
+      select.focus({preventScroll:true});
+    });
+    select.addEventListener('click',function(event){
+      event.preventDefault(); event.stopPropagation();
+      select.focus({preventScroll:true});
+      if(select.disabled){ return; }
+      if(openSelect===select){ close(select); }else{ open(select); }
+    });
+    select.addEventListener('keydown',function(event){ handleKey(select,event); });
+    select.addEventListener('blur',function(){ if(openSelect===select){ close(select); } });
+  }
+  document.addEventListener('pointerdown',function(event){
+    if(!openSelect){ return; }
+    if(event.target===openSelect||openSelect.__selectMenu.contains(event.target)){ return; }
+    close(openSelect);
+  },true);
+  window.addEventListener('resize',function(){ if(openSelect){ place(openSelect); } });
+  document.addEventListener('scroll',function(event){
+    if(!openSelect||(event.target&&event.target===openSelect.__selectMenu)||repositionFrame){ return; }
+    repositionFrame=requestAnimationFrame(function(){
+      repositionFrame=0;
+      if(!openSelect){ return; }
+      var rect=openSelect.getBoundingClientRect();
+      if(!openSelect.isConnected||rect.bottom<0||rect.top>window.innerHeight){
+        close(openSelect,true); return;
+      }
+      place(openSelect);
+    });
+  },true);
+  window.addEventListener('blur',function(){ if(openSelect){ close(openSelect,true); } });
+  Array.prototype.forEach.call(document.querySelectorAll('.select-wrap > select'),enhance);
+})();
 function bindComposer(){
   var draft=document.getElementById('draft');
   var composer=document.getElementById('composer');
@@ -906,7 +1168,7 @@ const PANEL_SCRIPT: &str = r#"(function(){
   var pin=document.querySelector('[data-action=pin]');
   document.addEventListener('keydown',function(event){
     if(event.key!=='Escape'||event.isComposing||event.defaultPrevented||event.repeat){ return; }
-    if(document.querySelector('.select-wrap > select:is(:open)')){ return; }
+    if(document.querySelector('.select-wrap > select[aria-expanded="true"]')){ return; }
     event.preventDefault();
     post({kind:'escape'});
   });
@@ -1724,6 +1986,45 @@ mod tests {
         assert!(CSS.contains(".aitool-tip.is-compact {"), "划词工具条需要单行紧凑提示");
         assert!(CSS.contains("text-overflow: ellipsis"), "紧凑提示应在窗口内省略而不能被裁切");
         assert!(COMMON_SCRIPT.contains("is-compact"), "提示脚本应识别窄小窗口并切换紧凑样式");
+    }
+
+    #[test]
+    fn select_menus_use_custom_motion_and_global_scrollbars() {
+        assert!(!SELECT_CSS.contains("::picker(select)"), "不再依赖原生 select 弹出层");
+        assert!(!SELECT_CSS.contains("appearance: base-select"), "原生弹出层无法继承全局滚动条与开关动画");
+        for marker in [
+            ".select-menu {",
+            ".select-menu.is-open",
+            ".select-menu.is-closing",
+            "@keyframes select-menu-in",
+            "@keyframes select-menu-out",
+            "@keyframes select-option-in",
+            "cubic-bezier(.16, 1, .3, 1)",
+            "cubic-bezier(.4, 0, .9, .35)",
+            "overflow-y: auto",
+            "prefers-reduced-motion: reduce",
+        ] {
+            assert!(SELECT_CSS.contains(marker), "自绘下拉缺少样式：{marker}");
+        }
+        assert!(!SELECT_CSS.contains("::-webkit-scrollbar"), "下拉层应沿用全局滚动条，不另写一套");
+        for hook in [
+            "aria-haspopup",
+            "aria-expanded",
+            "aria-activedescendant",
+            "animationend",
+            "pointerdown",
+            "is-closing",
+        ] {
+            assert!(COMMON_SCRIPT.contains(hook), "公共脚本缺少下拉交互：{hook}");
+        }
+        let panel = panel_page(&PanelPage {
+            kind: PanelKind::Translate,
+            target: "auto",
+            pinned: false,
+            conversation: "",
+        });
+        assert!(panel.contains(r#"select[aria-expanded="true"]"#), "小窗 Esc 要先交给打开的下拉菜单");
+        assert!(!panel.contains("select:is(:open)"), "小窗不再查询原生弹出状态");
     }
 
     #[test]
