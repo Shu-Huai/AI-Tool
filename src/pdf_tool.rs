@@ -133,12 +133,14 @@ impl PdfTool {
         }
         let size = args.font_size.unwrap_or(11.0);
         let size = if size.is_finite() && (4.0..=72.0).contains(&size) { size } else { 11.0 };
-        let result = pdfrs::markdown::markdown_to_pdf_with_options(
-            &source.to_string_lossy(),
-            &path.to_string_lossy(),
-            "Helvetica",
-            size,
-        );
+        let result = pdfrs_call(|| {
+            pdfrs::markdown::markdown_to_pdf_with_options(
+                &source.to_string_lossy(),
+                &path.to_string_lossy(),
+                "Helvetica",
+                size,
+            )
+        });
         let _ = std::fs::remove_file(&source);
         match result {
             Ok(()) => json!({
@@ -186,7 +188,7 @@ impl PdfTool {
             }
             let refs: Vec<&str> = paths.iter().map(|value| value.as_str()).collect();
             let output = path.to_string_lossy().into_owned();
-            return match pdfrs::pdf_ops::merge_pdfs(&refs, &output) {
+            return match pdfrs_call(|| pdfrs::pdf_ops::merge_pdfs(&refs, &output)) {
                 Ok(()) => json!({
                     "ok": true,
                     "path": output,
@@ -209,7 +211,7 @@ impl PdfTool {
             if start == 0 || end < start {
                 return error_json("拆分需要 1-based 页号且 start <= end");
             }
-            match pdfrs::pdf_ops::split_pdf(&input, &temp_string, start, end) {
+            match pdfrs_call(|| pdfrs::pdf_ops::split_pdf(&input, &temp_string, start, end)) {
                 Ok(()) => Ok(json!({ "ok": true, "path": input, "split": { "start": start, "end": end } })),
                 Err(error) => Err(format!("无法拆分 PDF：{error}")),
             }
@@ -217,7 +219,7 @@ impl PdfTool {
             if degrees % 90 != 0 {
                 return error_json("rotation 必须是 90 的倍数");
             }
-            match pdfrs::pdf_ops::rotate_pdf(&input, &temp_string, degrees) {
+            match pdfrs_call(|| pdfrs::pdf_ops::rotate_pdf(&input, &temp_string, degrees)) {
                 Ok(()) => Ok(json!({ "ok": true, "path": input, "rotation": degrees })),
                 Err(error) => Err(format!("无法旋转 PDF：{error}")),
             }
@@ -229,7 +231,7 @@ impl PdfTool {
             if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
                 return error_json("opacity 必须在 0..=1 之间");
             }
-            match pdfrs::pdf_ops::watermark_pdf(&input, &temp_string, text, 36.0, opacity) {
+            match pdfrs_call(|| pdfrs::pdf_ops::watermark_pdf(&input, &temp_string, text, 36.0, opacity)) {
                 Ok(()) => Ok(json!({ "ok": true, "path": input, "watermark": text })),
                 Err(error) => Err(format!("无法添加水印：{error}")),
             }
@@ -252,14 +254,15 @@ impl PdfTool {
     }
 }
 
-/// pdfrs 的 `extract_text` 对部分带 Type0/CID 字体的出版 PDF 会返回空串
-/// （例如 Springer Nature 的 iText 导出文件），所以空串时用 pdf-extract 按页提取。
-/// 先用 pdfrs 是因为 pdf-extract 的解析器遇到 pdfrs 自己生成的 PDF 会 panic；
-/// 这里用 `catch_unwind` 隔离，避免坏 PDF 把工具线程带崩。
+/// pdfrs 的解析器遇到某些结构会直接 panic，不能让它带崩工具调用：统一经由
+/// `pdfrs_call` 调用，panic 转成错误信息。pdfrs 的 `extract_text` 对部分带
+/// Type0/CID 字体的出版 PDF 会返回空串（例如 Springer Nature 的 iText 导出文件），
+/// 所以失败或空串时用 pdf-extract 按页提取。先用 pdfrs 是因为 pdf-extract 的
+/// 解析器遇到 pdfrs 自己生成的 PDF 会 panic，这里同样用 `catch_unwind` 隔离。
 fn extract_pdf_text(path: &Path) -> Result<(String, Option<usize>), String> {
     let display = path.to_string_lossy().into_owned();
     let mut errors: Vec<String> = Vec::new();
-    match pdfrs::pdf::extract_text(&display) {
+    match pdfrs_call(|| pdfrs::pdf::extract_text(&display)) {
         Ok(text) if !text.trim().is_empty() => return Ok((text, None)),
         Ok(_) => {}
         Err(error) => errors.push(format!("pdfrs: {error}")),
@@ -275,7 +278,10 @@ fn extract_pdf_text(path: &Path) -> Result<(String, Option<usize>), String> {
             }
         }
         Ok(Err(error)) => errors.push(format!("pdf-extract: {error}")),
-        Err(_) => errors.push("pdf-extract: 解析器内部崩溃（该 PDF 结构不受支持）".to_owned()),
+        Err(payload) => errors.push(format!(
+            "pdf-extract: 解析器内部崩溃（{}）",
+            panic_message(payload)
+        )),
     }
     let detail = if errors.is_empty() {
         String::new()
@@ -285,6 +291,29 @@ fn extract_pdf_text(path: &Path) -> Result<(String, Option<usize>), String> {
     Err(format!(
         "未能从该 PDF 提取到文本{detail}。它可能是扫描版/图片型 PDF，或使用了暂不支持的字体编码。"
     ))
+}
+
+/// pdfrs 0.2.3 的 `parse_object_content` 会把 `endstream` 里自带的 `stream` 当成流起点，
+/// 遇到字符串里带 `endstream` 的对象就按倒挂的字节区间切片而 panic；其它结构也可能触发
+/// 内部 panic。这里把 pdfrs 的调用统一包起来，转成普通错误返回。
+fn pdfrs_call<T>(
+    f: impl FnOnce() -> Result<T, pdfrs::PdfError>,
+) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(payload) => Err(format!("解析器内部崩溃（{}）", panic_message(payload))),
+    }
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_owned();
+    }
+    "未知原因".to_owned()
 }
 
 impl Default for PdfTool {
@@ -530,4 +559,47 @@ mod tests {
         assert!(content.contains("中文标题") && content.contains("你好"), "{read}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
+
+    /// 最小单页 PDF。Producer 字符串里的 `endstream` 会触发 pdfrs 0.2.3
+    /// `parse_object_content` 的字节区间倒挂（它把 "endstream" 自带的 "stream" 当成流起点），
+    /// 但 pdf-extract 能正常解析整份文件。
+    fn pdf_with_poisoned_producer() -> Vec<u8> {
+        let content = "BT /F1 24 Tf 20 100 Td (Hello PDF) Tj ET";
+        let stream = format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len());
+        let objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_owned(),
+            stream,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+            "<< /Producer (endstream) >>".to_owned(),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn reads_a_pdf_whose_stream_parser_panics() {
+        let path = temp_path_for("parser-panic");
+        std::fs::write(&path, pdf_with_poisoned_producer()).unwrap();
+        let read = run(json!({ "action": "read", "path": path.display().to_string() }));
+        let content = read.get("content").and_then(Value::as_str).unwrap_or_default();
+        assert!(content.contains("Hello PDF"), "{read}");
+        assert_eq!(read["pages"], json!(1), "{read}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
 }
