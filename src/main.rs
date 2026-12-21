@@ -4033,6 +4033,177 @@ mod webview_tests {
         assert_page_ready("full", &html, &probe, (760, 760));
     }
 
+    /// 搜索/解释/翻译回合在外层还套了卡片容器，小窗正文还包着 #current-answer。
+    /// 流式补丁必须能找到容器里的工作链：否则每批增量都会退化成整段 innerHTML，
+    /// 思考文字重新淡入、旋转指示器从头转、回答区重建，画面就一直闪。
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_wrapped_work_chain_keeps_live_nodes_while_streaming() {
+        use vault::{TurnMode, WorkItem, WorkState};
+        let thinking = |text: &str| WorkItem::Thinking { text: text.to_owned() };
+        let tool = |name: &str, state| WorkItem::Tool { name: name.to_owned(), state };
+        let first = vec![thinking("先想第一步")];
+        let second = vec![thinking("先想第一步，再查证"), tool("tavily_search", WorkState::Running)];
+        let third = vec![thinking("先想第一步，再查证"), tool("tavily_search", WorkState::Done)];
+        let turn = |work: &[WorkItem], answer: &str, status: Option<&str>| {
+            full::turn_card(
+                TurnMode::Search,
+                "选区原文",
+                None,
+                &full::reply_with_work(answer, work, &[], "stream-chain", status, None, true),
+                "stream-chain",
+            )
+        };
+        let older = full::reply("旧回答", &[], "older-run", None, None);
+        let html = design::chat_page(&design::ChatPage {
+            model: "test",
+            history: "",
+            title: "卡片内工作链流式更新测试",
+            conversation: &format!("{older}{}", turn(&first, "", Some(""))),
+            hint: "",
+        });
+        let second_json = serde_json::json!(turn(&second, "", Some("")));
+        let third_json = serde_json::json!(turn(&third, "已经写出一段回答", Some("回答中…")));
+        let probe = r#"(() => {
+  const content=document.getElementById('content');
+  const card=()=>content.querySelector('.search-turn[data-run="stream-chain"]');
+  const row=()=>card()?.querySelector('.assistant-row[data-run="stream-chain"]');
+  const chain=()=>row()?.querySelector(':scope > .response > .work-chain');
+  const thinking=()=>chain()?.querySelector('.work-thinking');
+  const reasoning=()=>thinking()?.querySelector('.reasoning-text');
+  const answer=()=>row()?.querySelector(':scope > .response > .answer-text');
+  if(typeof window.setTranscript!=='function'||!card()||!row()||!chain()||!thinking()||!reasoning()) return '卡片工作链初始 DOM 没有挂载';
+  const state=window.__wrappedWorkCheck||(window.__wrappedWorkCheck={phase:'initial',fadeStarts:0});
+  if(state.phase==='initial'){
+    state.card=card(); state.row=row(); state.chain=chain(); state.thinking=thinking(); state.reasoning=reasoning();
+    state.answer=answer();
+    content.addEventListener('animationstart',event=>{
+      if(state.counting&&event.animationName==='fade-in'&&event.target.classList.contains('reasoning-text')) state.fadeStarts++;
+    });
+    state.counting=true;
+    state.phase='second';
+    window.setTranscript(__SECOND__);
+    return 'waiting for second';
+  }
+  const identities={
+    card:card()===state.card, row:row()===state.row, chain:chain()===state.chain,
+    thinking:thinking()===state.thinking, reasoning:reasoning()===state.reasoning, answer:answer()===state.answer
+  };
+  if(state.phase==='second'){
+    const result={phase:'second',identities,fadeStarts:state.fadeStarts,
+      tools:chain().querySelectorAll('.work-tool').length,reasoning:reasoning().textContent};
+    if(!Object.values(identities).every(Boolean)||result.fadeStarts!==0||result.tools!==1||
+       result.reasoning!=='先想第一步，再查证') return JSON.stringify(result);
+    state.tool=chain().querySelector('.work-tool');
+    state.phase='third';
+    window.setTranscript(__THIRD__);
+    return 'waiting for third';
+  }
+  if(state.phase==='third'){
+    const later={
+      card:card()===state.card, row:row()===state.row, chain:chain()===state.chain,
+      thinking:thinking()===state.thinking, reasoning:reasoning()===state.reasoning, answer:answer()===state.answer,
+      tool:chain().querySelector('.work-tool')===state.tool
+    };
+    const result={phase:'third',identities:later,fadeStarts:state.fadeStarts,
+      answer:answer()?.textContent.trim(),done:state.tool?.classList.contains('tool-done')};
+    if(!Object.values(later).every(Boolean)||result.fadeStarts!==0||
+       result.answer!=='已经写出一段回答'||!result.done) return JSON.stringify(result);
+    return window.__wrappedWorkResult=true;
+  }
+  return 'unknown wrapped work chain phase';
+})()"#
+            .replace("__SECOND__", &second_json.to_string())
+            .replace("__THIRD__", &third_json.to_string());
+        assert_page_ready("full", &html, &probe, (760, 760));
+    }
+
+    /// 小窗正文外还有 #current-answer 容器；流式更新同样不能退化成整段 innerHTML，
+    /// 否则工作链的淡入、旋转指示器和展开状态都会反复重置。
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_panel_current_answer_keeps_work_chain_nodes_while_streaming() {
+        use vault::{TurnMode, WorkItem, WorkState};
+        let thinking = |text: &str| WorkItem::Thinking { text: text.to_owned() };
+        let tool = |name: &str, state| WorkItem::Tool { name: name.to_owned(), state };
+        let first = vec![thinking("先想第一步")];
+        let second = vec![thinking("先想第一步，再查证"), tool("tavily_search", WorkState::Running)];
+        let third = vec![thinking("先想第一步，再查证"), tool("tavily_search", WorkState::Done)];
+        let turn = |work: &[WorkItem], answer: &str, status: Option<&str>| {
+            format!(
+                r#"<div id="current-answer">{}</div>"#,
+                full::turn_card(
+                    TurnMode::Search,
+                    "选区原文",
+                    None,
+                    &full::reply_with_work(answer, work, &[], "stream-chain", status, None, true),
+                    "stream-chain",
+                )
+            )
+        };
+        let html = design::panel_page(&design::PanelPage {
+            kind: design::PanelKind::Search,
+            target: "auto",
+            pinned: false,
+            conversation: &turn(&first, "", Some("")),
+        });
+        let second_json = serde_json::json!(turn(&second, "", Some("")));
+        let third_json = serde_json::json!(turn(&third, "已经写出一段回答", Some("回答中…")));
+        let probe = r#"(() => {
+  const content=document.getElementById('content');
+  const holder=()=>content.querySelector('#current-answer');
+  const card=()=>holder()?.querySelector('.search-turn[data-run="stream-chain"]');
+  const row=()=>card()?.querySelector('.assistant-row[data-run="stream-chain"]');
+  const chain=()=>row()?.querySelector(':scope > .response > .work-chain');
+  const thinking=()=>chain()?.querySelector('.work-thinking');
+  const reasoning=()=>thinking()?.querySelector('.reasoning-text');
+  const answer=()=>row()?.querySelector(':scope > .response > .answer-text');
+  if(typeof window.setAnswer!=='function'||!holder()||!card()||!row()||!chain()||!thinking()||!reasoning()) return '小窗工作链初始 DOM 没有挂载';
+  const state=window.__panelWorkCheck||(window.__panelWorkCheck={phase:'initial',fadeStarts:0});
+  if(state.phase==='initial'){
+    state.holder=holder(); state.card=card(); state.row=row(); state.chain=chain();
+    state.thinking=thinking(); state.reasoning=reasoning(); state.answer=answer();
+    content.addEventListener('animationstart',event=>{
+      if(state.counting&&event.animationName==='fade-in'&&event.target.classList.contains('reasoning-text')) state.fadeStarts++;
+    });
+    state.counting=true;
+    state.phase='second';
+    window.setAnswer(__SECOND__,'');
+    return 'waiting for second';
+  }
+  const identities={
+    holder:holder()===state.holder, card:card()===state.card, row:row()===state.row, chain:chain()===state.chain,
+    thinking:thinking()===state.thinking, reasoning:reasoning()===state.reasoning, answer:answer()===state.answer
+  };
+  if(state.phase==='second'){
+    const result={phase:'second',identities,fadeStarts:state.fadeStarts,
+      tools:chain().querySelectorAll('.work-tool').length,reasoning:reasoning().textContent};
+    if(!Object.values(identities).every(Boolean)||result.fadeStarts!==0||result.tools!==1||
+       result.reasoning!=='先想第一步，再查证') return JSON.stringify(result);
+    state.tool=chain().querySelector('.work-tool');
+    state.phase='third';
+    window.setAnswer(__THIRD__,'');
+    return 'waiting for third';
+  }
+  if(state.phase==='third'){
+    const later={
+      holder:holder()===state.holder, card:card()===state.card, row:row()===state.row, chain:chain()===state.chain,
+      thinking:thinking()===state.thinking, reasoning:reasoning()===state.reasoning, answer:answer()===state.answer,
+      tool:chain().querySelector('.work-tool')===state.tool
+    };
+    const result={phase:'third',identities:later,fadeStarts:state.fadeStarts,
+      answer:answer()?.textContent.trim(),done:state.tool?.classList.contains('tool-done')};
+    if(!Object.values(later).every(Boolean)||result.fadeStarts!==0||
+       result.answer!=='已经写出一段回答'||!result.done) return JSON.stringify(result);
+    return window.__panelWorkResult=true;
+  }
+  return 'unknown panel work chain phase';
+})()"#
+            .replace("__SECOND__", &second_json.to_string())
+            .replace("__THIRD__", &third_json.to_string());
+        assert_page_ready("result", &html, &probe, (480, 420));
+    }
+
     /// 提示块与三个 JSON 卡片走同一条本地渲染路径：合法块变 ready，坏 JSON
     /// 回退原文；边界样本在这里核对截断与类型规则，真实 WebView2 里
     /// DOM 确实生成、回退文案确实可见。
