@@ -24,8 +24,9 @@ rig-agent = "0.47.2"
 rig-web = "0.47.14"
 rig-tools = "0.47.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "time", "process", "io-util"] }
 futures = "0.3"
+process-wrap = { version = "11.1", features = ["tokio1"] }
 windows = { version = "0.62.2", features = [
     "ApplicationModel_DataTransfer", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Accessibility", "Win32_UI_Shell",
 ] }

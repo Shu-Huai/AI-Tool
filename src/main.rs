@@ -23,6 +23,7 @@ mod remote_window;
 mod selection;
 mod session;
 mod shell;
+mod terminal;
 mod tray;
 mod settings;
 mod sync;
