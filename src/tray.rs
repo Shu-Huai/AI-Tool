@@ -1,32 +1,20 @@
-//! 托盘图标：关闭窗口不退出应用，只有这里能真正退出。
+//! 托盘：使用 Tauri 内置的 tray 与原生菜单（原来是 Win32 自绘菜单）。
 //!
-//! 消息号占 `WM_APP + 16`，躲开主程序已用的 `WM_APP + 1/2`（鼠标钩子）。
+//! 这里只负责把菜单项点击翻成 [`Command`]，真正的窗口动作仍交回主线程的
+//! `App::command`——那里才握着打开窗口、退出事件循环需要的状态。
 
-use std::cell::RefCell;
-use std::mem::size_of;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Wry};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
-use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, HICON, LoadIconW, IDI_APPLICATION, WM_APP,
-};
+const TRAY_ID: &str = "ai-tool";
+const TITLE_ID: &str = "tray-title";
+const OPEN_ID: &str = "tray-open";
+const QUICK_ID: &str = "tray-quick";
+const SETTINGS_ID: &str = "tray-settings";
+const QUIT_ID: &str = "tray-quit";
 
-mod frame;
-mod menu;
-pub use menu::{menu_message, popup};
-
-/// 托盘图标发回窗口的消息号。
-pub const MESSAGE: u32 = WM_APP + 16;
-const ICON_ID: u32 = 1;
-pub const OPEN_ID: usize = 1001;
-pub const QUIT_ID: usize = 1002;
-pub const QUICK_ID: usize = 1003;
-pub const SETTINGS_ID: usize = 1004;
-
-/// 托盘菜单里的命令。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Open,
     Quick,
@@ -34,11 +22,9 @@ pub enum Command {
     Quit,
 }
 
-/// 把 `WM_RBUTTONUP` 的 lparam 解成菜单命令；不是已知命令返回 `None`。
-///
-/// 纯函数，不碰系统调用，测试直接喂值。
-pub fn command_from(lparam: LPARAM) -> Option<Command> {
-    match lparam as usize {
+/// 菜单项 id → 命令；未知 id（例如系统菜单）返回 None。
+pub fn command_for(id: &str) -> Option<Command> {
+    match id {
         OPEN_ID => Some(Command::Open),
         QUICK_ID => Some(Command::Quick),
         SETTINGS_ID => Some(Command::Settings),
@@ -47,74 +33,56 @@ pub fn command_from(lparam: LPARAM) -> Option<Command> {
     }
 }
 
-thread_local! {
-    /// 托盘图标只能有一个；重复 add 会留下一堆删不掉的僵尸。
-    static ADDED: RefCell<bool> = const { RefCell::new(false) };
-    static APP_ICON: HICON = load_icon();
+fn build_menu(app: &AppHandle, shortcut: Option<&str>) -> Result<Menu<Wry>, String> {
+    let describe = |error: tauri::Error| error.to_string();
+    let title = MenuItem::with_id(app, TITLE_ID, "AI Tool", false, None::<&str>).map_err(describe)?;
+    let open = MenuItem::with_id(app, OPEN_ID, "打开完整窗口", true, None::<&str>).map_err(describe)?;
+    let quick = MenuItem::with_id(app, QUICK_ID, "快捷聊天", true, shortcut).map_err(describe)?;
+    let settings = MenuItem::with_id(app, SETTINGS_ID, "设置", true, None::<&str>).map_err(describe)?;
+    let separator = PredefinedMenuItem::separator(app).map_err(describe)?;
+    let quit = MenuItem::with_id(app, QUIT_ID, "退出", true, None::<&str>).map_err(describe)?;
+    Menu::with_items(app, &[&title, &open, &quick, &settings, &separator, &quit]).map_err(describe)
 }
 
-fn load_icon() -> HICON {
-    // app.ico 只有一帧，22 字节的目录后是 Win32 图标资源。
-    let frame = &include_bytes!("../assets/app.ico")[22..];
-    unsafe {
-        let icon = CreateIconFromResourceEx(frame.as_ptr(), frame.len() as u32, 1, 0x0003_0000, 0, 0, 0);
-        if icon.is_null() {
-            LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
-        } else {
-            icon
-        }
-    }
+/// 回到主线程执行命令。菜单/托盘事件即便已经在主线程，排到下一拍再执行也更稳。
+fn schedule(app: &AppHandle, command: Command, dispatch: fn(Command)) {
+    let _ = app.run_on_main_thread(move || dispatch(command));
 }
 
-pub fn icon() -> HICON {
-    APP_ICON.with(|icon| *icon)
+/// 挂上托盘图标和原生菜单；`shortcut` 只用来在“快捷聊天”旁显示快捷键文字。
+pub fn attach(
+    app: &AppHandle,
+    shortcut: Option<&str>,
+    dispatch: fn(Command),
+) -> Result<(), String> {
+    let menu = build_menu(app, shortcut)?;
+    let icon = match app.default_window_icon().cloned() {
+        Some(icon) => icon,
+        None => tauri::image::Image::from_bytes(include_bytes!("../assets/app.ico"))
+            .map_err(|error| format!("找不到窗口图标：{error}"))?,
+    };
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon(icon)
+        .tooltip("AI Tool")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(move |app, event| {
+            if let Some(command) = command_for(event.id().as_ref()) {
+                schedule(app, command, dispatch);
+            }
+        })
+        .build(app)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn icon_data(window: HWND) -> NOTIFYICONDATAW {
-    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-    data.hWnd = window;
-    data.uID = ICON_ID;
-    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    data.uCallbackMessage = MESSAGE;
-    data.hIcon = icon();
-    let tip = wide(tooltip_default());
-    let take = tip.len().min(data.szTip.len());
-    data.szTip[..take].copy_from_slice(&tip[..take]);
-    data
-}
-
-/// 没配置标题时用这个，保证托盘图标不显示成空字符串。
-fn tooltip_default() -> &'static str {
-    "AI Tool"
-}
-
-/// 挂上托盘图标；成功返回 true。
-pub fn add(window: HWND) -> bool {
-    if ADDED.with(|added| *added.borrow()) {
-        return true;
-    }
-    let data = icon_data(window);
-    let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0;
-    if ok {
-        ADDED.with(|added| *added.borrow_mut() = true);
-    }
-    ok
-}
-
-/// 撤掉托盘图标。应用退出前必须调，否则任务栏里留一个点不动的图标。
-pub fn remove(window: HWND) {
-    if !ADDED.with(|added| *added.borrow()) {
-        return;
-    }
-    let mut data = icon_data(window);
-    data.uFlags = 0;
-    unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
-    ADDED.with(|added| *added.borrow_mut() = false);
+/// 快捷键变了以后重画托盘菜单里显示的快捷键文字。
+pub fn refresh_menu(app: &AppHandle, shortcut: Option<&str>) -> Result<(), String> {
+    let menu = build_menu(app, shortcut)?;
+    let tray = app
+        .tray_by_id(TRAY_ID)
+        .ok_or_else(|| "托盘还没有创建".to_owned())?;
+    tray.set_menu(Some(menu)).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -123,19 +91,16 @@ mod tests {
 
     #[test]
     fn known_ids_map_to_commands() {
-        assert_eq!(command_from(OPEN_ID as LPARAM), Some(Command::Open));
-        assert_eq!(command_from(QUIT_ID as LPARAM), Some(Command::Quit));
-        assert_eq!(command_from(QUICK_ID as LPARAM), Some(Command::Quick));
-        assert_eq!(
-            command_from(SETTINGS_ID as LPARAM),
-            Some(Command::Settings)
-        );
+        assert_eq!(command_for("tray-open"), Some(Command::Open));
+        assert_eq!(command_for("tray-quick"), Some(Command::Quick));
+        assert_eq!(command_for("tray-settings"), Some(Command::Settings));
+        assert_eq!(command_for("tray-quit"), Some(Command::Quit));
     }
 
     #[test]
-    fn cancel_and_unknown_ids_are_ignored() {
-        // TrackPopupMenu 取消时返回 0，别把它当成命令。
-        assert_eq!(command_from(0), None);
-        assert_eq!(command_from(4321), None);
+    fn title_and_unknown_ids_are_ignored() {
+        assert_eq!(command_for(TITLE_ID), None);
+        assert_eq!(command_for("tray-other"), None);
+        assert_eq!(command_for(""), None);
     }
 }

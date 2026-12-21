@@ -35,9 +35,13 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
 ] }
 pulldown-cmark = "0.13"
-# 小窗与完整窗口的渲染层。只取 wry 不取 Tauri：事件循环由我们自己跑
-# （tao 要独占主线程，`run_iteration` 已在 2.13 标了 deprecated）。
+# 仅剩 `#[ignore]` 的旧 WebView 测试路径（main.rs 的 build_view）还直接使用 wry；
+# 生产窗口已全部由 Tauri 承载。
 wry = "0.58"
 raw-window-handle = "0.6"
-# 窗口壳迁移到 Tauri 2；只取稳定版，托盘/图标特性用于原生托盘。
+# 窗口壳使用 Tauri 2；托盘/图标特性用于原生托盘。
 tauri = { version = "2.13", features = ["tray-icon", "image-png", "image-ico"] }
+# 常用桌面能力的官方插件：单实例、开机自启、全局快捷键。
+tauri-plugin-single-instance = "2.5"
+tauri-plugin-autostart = "2.7"
+tauri-plugin-global-shortcut = "2.4"

@@ -45,20 +45,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use theme::Theme;
 use tauri::Manager as _;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt as _, ShortcutState};
 use ui::Painter;
 use windows_sys::core::{w, PCWSTR};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: PCWSTR = w!("AiToolSelectionSpike");
-const CONTROL_TITLE: PCWSTR = w!("AI Tool 划词原型");
-const SHOW_INSTANCE: u32 = WM_APP + 7;
 const MOUSE_DOWN: u32 = WM_APP + 1;
 const MOUSE_UP: u32 = WM_APP + 2;
 const DEFERRED: u32 = WM_APP + 4;
@@ -76,7 +74,6 @@ const EXPLAIN: u16 = 103;
 const PIN: u16 = 104;
 const QUICK: u16 = 105;
 const EXIT: u16 = 106;
-const HOTKEY: i32 = 1;
 /// 界面层搬运流式事件的定时器。和划词轮的 30 毫秒节拍分开，各管各的。
 const STREAM_STEP: usize = 2;
 /// 刚打开的小窗，前台还没切过来的这段时间不算失去焦点。
@@ -377,7 +374,7 @@ struct App {
     painter: Painter,
     /// 启动时读到的配置；读不出来就为 None，点翻译时提示去建配置文件。
     settings: RefCell<Option<settings::Settings>>,
-    shortcut: Cell<Option<(i32, hotkey::Shortcut)>>,
+    shortcut: Cell<Option<hotkey::Shortcut>>,
     /// 当前这次生成在界面侧的状态。
     live: RefCell<Option<live::Live>>,
     /// 生成序号，用来丢弃上一轮迟到的增量。
@@ -448,17 +445,50 @@ fn main() {
     }
 }
 
-struct InstanceLock(HANDLE);
-
-impl Drop for InstanceLock {
-    fn drop(&mut self) {
-        unsafe { CloseHandle(self.0) };
-    }
+fn run_tray_command(command: tray::Command) {
+    APP.with(|slot| {
+        if let Some(app) = slot.get() {
+            unsafe { app.command(command); }
+        }
+    });
 }
 
 fn run(update_result: Option<&str>, login_launch: bool) -> std::io::Result<()> {
     let owned = update_result.map(str::to_owned);
     tauri::Builder::default()
+        // 单实例插件必须是链上的第一个插件；后开的进程把命令行转给已有实例后退出。
+        .plugin(tauri_plugin_single_instance::init(|_app, argv, _cwd| {
+            // 自启时已经有实例在跑：什么都不做，别把主界面顶到用户眼前。
+            if argv.iter().skip(1).any(|argument| argument == autostart::FLAG) {
+                return;
+            }
+            App::with(|app| unsafe { app.open_full(); });
+        }))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state != ShortcutState::Pressed {
+                        return;
+                    }
+                    // 插件的回调不在主线程：排回主线程再读 APP、开窗。
+                    let _ = app.run_on_main_thread(|| {
+                        App::with(|app| unsafe {
+                            if GetForegroundWindow() != app.preferences.window()
+                                || !app.preferences.capturing_shortcut()
+                            {
+                                app.open_quick();
+                            }
+                        });
+                    });
+                })
+                .build(),
+        )
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .app_name("AI Tool")
+                .arg(autostart::FLAG)
+                .build(),
+        )
         .register_uri_scheme_protocol("aitool", |_ctx, request| {
             let path = request.uri().path().trim_start_matches('/');
             let html = shell::page_for(path);
@@ -514,26 +544,6 @@ unsafe fn start_engine(
 ) -> std::io::Result<()> {
     let handle = tapp.handle().clone();
     unsafe {
-        let instance_lock = CreateMutexW(std::ptr::null(), 0, w!("Local\\AiTool.Selection.Instance"));
-        if instance_lock.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-        let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
-        let _instance_lock = InstanceLock(instance_lock);
-        if already_running {
-            // 自启时已经有实例在跑：什么都不做，别把主界面顶到用户眼前。
-            if !login_launch {
-                let existing = FindWindowW(CLASS, CONTROL_TITLE);
-                if !existing.is_null() {
-                    let mut pid = 0;
-                    GetWindowThreadProcessId(existing, &mut pid);
-                    AllowSetForegroundWindow(pid);
-                    PostMessageW(existing, SHOW_INSTANCE, 0, 0);
-                }
-            }
-            tapp.handle().exit(0);
-            return Ok(());
-        }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(std::ptr::null());
         let painter = Painter::new(Theme::system())
@@ -543,7 +553,7 @@ unsafe fn start_engine(
             hInstance: instance,
             lpszClassName: CLASS,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hIcon: tray::icon(),
+            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
             hbrBackground: painter.background_brush(),
             ..zeroed()
         };
@@ -560,7 +570,7 @@ unsafe fn start_engine(
         };
         // 启动项跟着配置走：程序升过级或换了位置，旧登记也要改成当前这份。
         if let Some(settings) = settings.as_ref() {
-            if let Err(error) = autostart::reconcile(settings.launch_at_login) {
+            if let Err(error) = autostart::reconcile(&handle, settings.launch_at_login) {
                 selection::diagnostic(&format!("开机自启没能对齐系统启动项：{error}"));
             }
         }
@@ -731,8 +741,8 @@ unsafe fn start_engine(
             let configured = app.settings().unwrap_or_default().quick_hotkey;
             for value in [configured.as_str(), hotkey::DEFAULT, hotkey::FALLBACK] {
                 let Ok(shortcut) = hotkey::Shortcut::parse(value) else { continue; };
-                if app.reserve_shortcut(HOTKEY, shortcut).is_ok() {
-                    app.shortcut.set(Some((HOTKEY, shortcut)));
+                if app.register_shortcut(shortcut).is_ok() {
+                    app.shortcut.set(Some(shortcut));
                     break;
                 }
             }
@@ -746,11 +756,14 @@ unsafe fn start_engine(
             let _ = UnhookWindowsHookEx(hook);
             return Err(std::io::Error::last_os_error());
         }
-        // 流式事件用单独的节拍搬运：30 毫秒一次，和划词轮互不影响。
         // 托盘图标挂不上不算致命：窗口还能用，只是退出得靠任务栏。
-        if !tray::add(control) {
-            selection::diagnostic("托盘图标挂不上，关闭窗口后只能用任务管理器退出");
+        let shortcut_label = App::with(|app| app.shortcut_label()).flatten();
+        if let Err(error) = tray::attach(&handle, shortcut_label.as_deref(), run_tray_command) {
+            selection::diagnostic(&format!(
+                "托盘图标挂不上，关闭窗口后只能用任务管理器退出（{error}）"
+            ));
         }
+        // 流式事件用单独的节拍搬运：30 毫秒一次，和划词轮互不影响。
         if SetTimer(control, STREAM_STEP, 30, None) == 0 {
             let _ = UnhookWindowsHookEx(hook);
             return Err(std::io::Error::last_os_error());
@@ -798,17 +811,21 @@ impl App {
     }
 
     fn shortcut_label(&self) -> Option<String> {
-        self.shortcut.get().map(|(_, shortcut)| shortcut.label())
+        self.shortcut.get().map(|shortcut| shortcut.label())
     }
 
-    fn reserve_shortcut(&self, id: i32, shortcut: hotkey::Shortcut) -> Result<(), String> {
-        let registered = unsafe {
-            RegisterHotKey(self.control, id, shortcut.modifiers | MOD_NOREPEAT, shortcut.key)
-        };
-        if registered != 0 {
-            Ok(())
-        } else {
-            Err(format!("无法注册 {}，可能已被其他程序占用。", shortcut.label()))
+    fn register_shortcut(&self, shortcut: hotkey::Shortcut) -> Result<(), String> {
+        let hotkey = shortcut.hotkey().ok_or_else(|| {
+            format!("无法注册 {}，可能已被其他程序占用。", shortcut.label())
+        })?;
+        self.tauri.global_shortcut().register(hotkey).map_err(|error| {
+            format!("无法注册 {}，可能已被其他程序占用。（{error}）", shortcut.label())
+        })
+    }
+
+    fn unregister_shortcut(&self, shortcut: hotkey::Shortcut) {
+        if let Some(hotkey) = shortcut.hotkey() {
+            let _ = self.tauri.global_shortcut().unregister(hotkey);
         }
     }
 
@@ -816,22 +833,26 @@ impl App {
         let shortcut = hotkey::Shortcut::parse(&settings.quick_hotkey)?;
         settings.quick_hotkey = shortcut.label();
         let previous = self.shortcut.get();
-        let next_id = if previous.is_some_and(|(id, _)| id == HOTKEY) { HOTKEY + 1 } else { HOTKEY };
-        let changed = !previous.is_some_and(|(_, active)| active == shortcut);
+        let changed = previous != Some(shortcut);
         if changed {
-            self.reserve_shortcut(next_id, shortcut)?;
+            self.register_shortcut(shortcut)?;
         }
         if let Err(error) = settings.save_to(&settings::Settings::path()) {
             if changed {
-                unsafe { UnregisterHotKey(self.control, next_id) };
+                self.unregister_shortcut(shortcut);
             }
             return Err(format!("保存失败：{error}"));
         }
         if changed {
-            if let Some((old_id, _)) = previous {
-                unsafe { UnregisterHotKey(self.control, old_id) };
+            if let Some(previous) = previous {
+                self.unregister_shortcut(previous);
             }
-            self.shortcut.set(Some((next_id, shortcut)));
+            self.shortcut.set(Some(shortcut));
+            if let Some(key) = self.shortcut_label() {
+                if let Err(error) = tray::refresh_menu(&self.tauri, Some(&key)) {
+                    selection::diagnostic(&format!("托盘菜单的快捷键文字没能更新：{error}"));
+                }
+            }
         }
         self.set_settings(settings);
         Ok(())
@@ -1053,7 +1074,7 @@ impl App {
     fn apply_synced_settings(&self, next: settings::Settings) -> Result<Option<String>, String> {
         // 别的设备改过开机自启：本机的系统启动项也跟着对齐。放在热键分支之前，
         // 免得同步里同时带了两项时，热键那条路提前返回、启动项没对上。
-        if let Err(error) = autostart::reconcile(next.launch_at_login) {
+        if let Err(error) = autostart::reconcile(&self.tauri, next.launch_at_login) {
             selection::diagnostic(&format!("同步的开机自启没能写进系统启动项：{error}"));
         }
         let warning = if self.settings().is_some_and(|local| local.quick_hotkey != next.quick_hotkey) {
@@ -1494,7 +1515,6 @@ impl App {
                 }
             }
             tray::Command::Quit => {
-                tray::remove(self.control);
                 self.tauri.exit(0);
             }
         }
@@ -3870,9 +3890,6 @@ unsafe extern "system" fn window_proc(
         let Some(app) = slot.get() else {
             return DefWindowProcW(window, message, wparam, lparam);
         };
-        if window == app.control && tray::menu_message(message, lparam) {
-            return 1;
-        }
         let low = wparam as u16;
         let panel = app.panel(window);
         match message {
@@ -3960,23 +3977,8 @@ unsafe extern "system" fn window_proc(
                 );
                 full::layout(app);
             }
-            SHOW_INSTANCE if window == app.control => app.open_full(),
-            tray::MESSAGE if window == app.control => match lparam as u32 {
-                WM_RBUTTONUP | WM_LBUTTONUP => {
-                    if let Some(command) = tray::popup(app.control, app.shortcut_label().as_deref()) {
-                        app.command(command);
-                    }
-                }
-                _ => return DefWindowProcW(window, message, wparam, lparam),
-            },
             WM_TIMER if window == app.control && wparam == 1 => app.tick(),
             WM_TIMER if window == app.control && wparam == STREAM_STEP => app.pump(),
-            WM_HOTKEY if window == app.control && app.shortcut.get()
-                .is_some_and(|(id, _)| wparam == id as usize) => {
-                if GetForegroundWindow() != app.preferences.window() || !app.preferences.capturing_shortcut() {
-                    app.open_quick();
-                }
-            }
             BAR_ACTION if window == app.control => match wparam {
                 BAR_TRANSLATE => app.open_result(TRANSLATE),
                 BAR_SEARCH => app.open_result(SEARCH),

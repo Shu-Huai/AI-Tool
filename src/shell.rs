@@ -2,8 +2,9 @@
 //! 页面经自定义协议 `aitool://localhost/<view>` 提供；Rust→页面用 `eval`，
 //! 页面→Rust 统一走 `page_message` command（初始化脚本给页面补的是 `window.aitoolIpc`）。
 //!
-//! 旧的 Win32 control 窗口仍留作消息泵：WM_TIMER / WM_HOTKEY / 托盘回调 /
-//! 低层钩子仍靠它，Tauri 的事件循环会顺手把它的消息派发掉。
+//! 旧的 Win32 control 窗口仍留作消息泵：WM_TIMER（30ms 划词节拍与流式搬运）
+//! 和低层键鼠钩子仍靠它；全局快捷键与托盘已改由 Tauri 插件/内置 tray 接管，
+//! Tauri 的事件循环会顺手把它的消息派发掉。
 
 use std::collections::HashMap;
 use std::path::PathBuf;

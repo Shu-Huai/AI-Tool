@@ -2,7 +2,7 @@
 
 面向 Windows 的 Rust 桌面 AI 工具。目标是在其他应用中划词翻译、搜索或解释，也能用快捷键打开聊天，并在完整窗口里浏览或继续同一条会话。
 
-界面窗口由 Tauri 2 承载（Windows 上使用 WebView2 渲染），取词、剪贴板、全局热键、托盘与低层消息循环仍直接调用 Win32；安装、数据目录与页面交互保持不变。
+界面窗口由 Tauri 2 承载（Windows 上使用 WebView2 渲染）；全局热键、开机自启、单实例与托盘菜单由 Tauri 官方插件/内置托盘提供。取词、剪贴板与低层消息循环仍直接调用 Win32；安装、数据目录与页面交互保持不变。
 
 ## 使用
 
@@ -51,4 +51,4 @@ cargo build --release --locked
 
 向 GitHub 推送与 Cargo 版本一致的稳定标签（例如 `v0.3.0`）时，发布工作流会运行测试，构建并验证安装包，然后上传到 GitHub Releases。应用内检测使用公开发布的 `AI-Tool-Setup-x64.exe`。
 
-应用内图标统一使用本地 SVG。按钮、折叠箭头、状态勾选和品牌标记禁止用字符或 Emoji 充当图标。WebView 按钮复用 `design::icon` 并提供可访问名称，托盘动作使用 [共享 SVG](assets/tray-icons.svg)。Windows 标题栏的系统按钮由操作系统绘制。
+应用内图标统一使用本地 SVG。按钮、折叠箭头、状态勾选和品牌标记禁止用字符或 Emoji 充当图标。WebView 按钮复用 `design::icon` 并提供可访问名称，[共享 SVG](assets/tray-icons.svg) 里的符号仍供界面图标复用；托盘菜单改用系统原生菜单，不再自绘图标。Windows 标题栏的系统按钮由操作系统绘制。

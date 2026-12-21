@@ -379,7 +379,7 @@ fn save(app: &App, message: &serde_json::Value) {
         let switched = page == "keys"
             && app.settings().is_some_and(|local| local.launch_at_login != settings.launch_at_login);
         if switched {
-            crate::autostart::reconcile(settings.launch_at_login)
+            crate::autostart::reconcile(&app.tauri, settings.launch_at_login)
                 .map_err(|error| format!("设置未保存：{error}"))?;
         }
         settings.save_to(&Settings::path()).map_err(|error| format!("保存失败：{error}"))?;
