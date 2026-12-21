@@ -47,7 +47,9 @@ pub(crate) const OFFICE_TOOLS: [&str; 4] = ["docx", "xlsx", "pptx", "pdf"];
 const SEARCH_QUERY_MAX_CHARS: usize = 400;
 const MAX_SEARCH_CALLS: usize = 8;
 const MAX_IMAGE_SEARCH_CALLS: usize = 2;
-const MAX_AGENT_TURNS: usize = 12;
+/// 一轮对话内允许的模型请求次数（工具调用往返也计入）。只作为防止死循环的保险丝；
+/// 读长文档、生成并回读校验 PPT 这类任务会远超十来次，所以给足空间。
+const MAX_AGENT_TURNS: usize = 100;
 const MODEL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const RERANK_TIMEOUT: Duration = Duration::from_secs(45);
 const INTENT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -2603,8 +2605,9 @@ mod tests {
         worker.join().unwrap();
         let requests: Vec<serde_json::Value> = received.try_iter().collect();
         assert!(error.contains("上限"), "错误要说明达到上限：{error}");
-        assert!(error.contains("6"), "错误要说明上限次数：{error}");
-        assert_eq!(queries.lock().unwrap().len(), MAX_AGENT_TURNS);
+        assert!(error.contains(&MAX_AGENT_TURNS.to_string()), "错误要说明上限次数：{error}");
+        // 检索工具每次回合另有 8 次上限；模型请求上限高于 8 时工具先停止真正检索。
+        assert_eq!(queries.lock().unwrap().len(), MAX_SEARCH_CALLS.min(MAX_AGENT_TURNS));
         assert_eq!(requests.len(), MAX_AGENT_TURNS);
     }
 
