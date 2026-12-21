@@ -201,7 +201,7 @@ fn composer(label: &str, hint: &str, thinking: bool) -> String {
 }
 
 const COMMON_SCRIPT: &str = r#"
-function post(value){ ipc.postMessage(JSON.stringify(value)); }
+	function post(value){ aitoolIpc.postMessage(JSON.stringify(value)); }
 (function(){
   var seen=new Set();
   function collect(root,mode){
@@ -912,12 +912,12 @@ const TOOLBAR_SCRIPT: &str = r#"(function(){
   document.addEventListener('keydown',function(event){
     if(event.key!=='Escape'){ return; }
     event.preventDefault();
-    ipc.postMessage(JSON.stringify({kind:'bar',action:'hide'}));
+		aitoolIpc.postMessage(JSON.stringify({kind:'bar',action:'hide'}));
   });
   document.addEventListener('click',function(event){
     var action=event.target.closest('[data-action]');
     if(!action){ return; }
-    ipc.postMessage(JSON.stringify({kind:'bar',action:action.getAttribute('data-action')}));
+		aitoolIpc.postMessage(JSON.stringify({kind:'bar',action:action.getAttribute('data-action')}));
   });
 })();"#;
 

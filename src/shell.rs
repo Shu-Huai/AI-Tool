@@ -1,6 +1,6 @@
 //! Tauri 窗口壳：五个窗口（bar/result/quick/full/settings）由 Tauri 管理，
 //! 页面经自定义协议 `aitool://localhost/<view>` 提供；Rust→页面用 `eval`，
-//! 页面→Rust 统一走 `page_message` command（页面上的 `window.ipc` 由初始化脚本补上）。
+//! 页面→Rust 统一走 `page_message` command（初始化脚本给页面补的是 `window.aitoolIpc`）。
 //!
 //! 旧的 Win32 control 窗口仍留作消息泵：WM_TIMER / WM_HOTKEY / 托盘回调 /
 //! 低层钩子仍靠它，Tauri 的事件循环会顺手把它的消息派发掉。
@@ -77,8 +77,10 @@ fn profile_dir() -> Option<PathBuf> {
         .map(|path| path.join("AI Tool").join("WebView2"))
 }
 
-/// 页面脚本统一依赖 `ipc.postMessage`。wry 以前自动提供；Tauri 里补一个同形状的桥。
-pub const IPC_SHIM: &str = "window.ipc = window.ipc || { postMessage: function(value){ try { var message = JSON.parse(value); window.__TAURI__.core.invoke('page_message', { message: message }).catch(function(error){ console.error('page_message failed', error); }); } catch (error) { console.error('bad page message', error); } } };";
+/// 页面脚本统一依赖 `aitoolIpc.postMessage`。不能覆盖 `window.ipc`：那是 wry 注入的
+/// 原生 IPC 桥，Tauri 自己的 invoke 还要走它（`window.__TAURI_INTERNALS__.postMessage`），
+/// 覆盖后会递归或让 Tauri 的调用失效。
+pub const IPC_SHIM: &str = "window.aitoolIpc = { postMessage: function(value){ try { var message = JSON.parse(value); window.__TAURI__.core.invoke('page_message', { message: message }).catch(function(error){ console.error('page_message failed', error); }); } catch (error) { console.error('bad page message', error); } } };";
 
 fn echarts_script() -> String {
     [
