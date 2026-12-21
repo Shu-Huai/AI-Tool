@@ -35,6 +35,7 @@ const ICONS: &[(&str, &str)] = &[
     ("globe", r#"<circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c3 2 3 14 0 16-3-2-3-14 0-16z"/>"#),
     ("language", r#"<path d="M3 6h11M8.5 3v3m3 0C11 11 7 14 4 15m2-6c1.3 2.5 3.1 4 5.6 5m.4 6 4-10 4 10m-6.5-3h5"/>"#),
     ("book", r#"<path d="M5 5h5a2 2 0 0 1 2 2v12a3 3 0 0 0-2-1H5zm14 0h-5a2 2 0 0 0-2 2v12a3 3 0 0 1 2-1h5z"/>"#),
+    ("bulb", r#"<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/>"#),
     ("terminal", r#"<rect x="4" y="5" width="16" height="14" rx="2"/><path d="m8 9 3 3-3 3m4 0h4"/>"#),
     ("keyboard", r#"<rect x="3.5" y="6" width="17" height="12" rx="2"/><path d="M7 10h1m3 0h1m3 0h1m-8 4h8"/>"#),
     ("sync", r#"<path d="M19 10a7 7 0 0 0-12-4L4 9m0-4v4h4m-3 5a7 7 0 0 0 12 4l3-3m0 4v-4h-4"/>"#),
@@ -1560,6 +1561,18 @@ mod tests {
         assert!(!CSS.contains("var(--px"), "页面不应再使用指针横坐标");
         assert!(!CSS.contains("var(--py"), "页面不应再使用指针纵坐标");
         assert!(!CSS.contains("var(--glow"), "页面不应再保留追光颜色令牌");
+    }
+
+    #[test]
+    fn thinking_bulb_does_not_rotate_as_the_expand_chevron() {
+        assert!(
+            CSS.contains(".response .work-chain .work-thinking > summary > .ico {"),
+            "思考行的灯泡不能沿用展开箭头的样式"
+        );
+        assert!(
+            CSS.contains(".response .work-chain .work-thinking[open] > summary > .ico {"),
+            "展开时只旋转思考行末尾的箭头"
+        );
     }
 
     #[test]

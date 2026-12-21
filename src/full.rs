@@ -926,9 +926,9 @@ fn work_chain(
                 let open = if active { " open" } else { "" };
                 rows.push_str(&format!(
                     "<details class=\"work-item work-thinking\" data-source-run=\"work-{run}-{index}\"{open}>\
-                     <summary><span class=\"work-dot\" aria-hidden=\"true\"></span><span>{label}</span>{}</summary>\
+                     <summary><span class=\"work-dot\" aria-hidden=\"true\"></span><span class=\"work-icon\">{}</span><span>{label}</span>{}</summary>\
                      <div class=\"reasoning-text\" tabindex=\"0\">{}</div></details>",
-                    design::icon("chevron"), escape(text.trim()), run = escape(run),
+                    design::icon("bulb"), design::icon("chevron"), escape(text.trim()), run = escape(run),
                 ));
             }
             WorkItem::Tool { name, state } => {
@@ -1505,6 +1505,28 @@ mod tests {
         assert!(!html.contains("class=\"reasoning\""), "旧的推理折叠块不再出现");
         assert!(html.contains(r#"data-source-run="work-8-0""#));
         assert!(html.contains(r#"data-source-run="work-8-2""#));
+    }
+
+    #[test]
+    fn thinking_work_rows_show_an_icon_before_the_label() {
+        use vault::WorkItem;
+        let finished = work_chain(
+            &[WorkItem::Thinking { text: "先想一想".to_owned() }],
+            &[], "9", false, false, true,
+        );
+        assert!(finished.contains(&format!(
+            r#"<span class="work-icon">{}</span><span>思考过程</span>"#,
+            crate::design::icon("bulb")
+        )), "{finished}");
+
+        let active = work_chain(
+            &[WorkItem::Thinking { text: "先想一想".to_owned() }],
+            &[], "9", true, false, true,
+        );
+        assert!(active.contains(&format!(
+            r#"<span class="work-icon">{}</span><span>思考中…</span>"#,
+            crate::design::icon("bulb")
+        )), "{active}");
     }
 
     #[test]
