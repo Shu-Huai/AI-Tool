@@ -956,15 +956,18 @@ fn work_chain(
                     _ => "terminal",
                 };
                 rows.push_str(&format!(
-                    "<div class=\"work-item work-tool tool-{status_class}\" data-tool=\"{}\">\
+                    "<div class=\"work-item work-tool tool-{status_class}\" data-work-key=\"work-{run}-{index}\" data-tool=\"{}\">\
                      <span class=\"work-icon\">{}</span><span class=\"work-label\">{label}</span><span class=\"work-state\">{mark}</span></div>",
-                    escape(name), design::icon(icon),
+                    escape(name), design::icon(icon), run = escape(run), index = *index,
                 ));
             }
             WorkItem::Text { text } => {
                 let text = text.trim();
                 let body = if sources.is_empty() { markdown(text) } else { cited_markdown(text, sources) };
-                rows.push_str(&format!("<div class=\"work-text\">{body}</div>"));
+                rows.push_str(&format!(
+                    "<div class=\"work-text\" data-work-key=\"work-{run}-{index}\">{body}</div>",
+                    run = escape(run), index = *index,
+                ));
             }
         }
     }
@@ -1505,6 +1508,22 @@ mod tests {
         assert!(!html.contains("class=\"reasoning\""), "旧的推理折叠块不再出现");
         assert!(html.contains(r#"data-source-run="work-8-0""#));
         assert!(html.contains(r#"data-source-run="work-8-2""#));
+    }
+
+    #[test]
+    fn work_chain_rows_expose_stable_keys_for_streaming_updates() {
+        use vault::{WorkItem, WorkState};
+        let work = vec![
+            WorkItem::Thinking { text: "先想一下".to_owned() },
+            WorkItem::Tool { name: "tavily_search".to_owned(), state: WorkState::Running },
+            WorkItem::Text { text: "中间说明".to_owned() },
+            WorkItem::Tool { name: "read".to_owned(), state: WorkState::Done },
+        ];
+        let html = work_chain(&work, &[], "9", true, false, true);
+        assert!(html.contains(r#"data-source-run="work-9-0""#), "{html}");
+        assert!(html.contains(r#"data-work-key="work-9-1""#), "{html}");
+        assert!(html.contains(r#"data-work-key="work-9-2""#), "{html}");
+        assert!(html.contains(r#"data-work-key="work-9-3""#), "{html}");
     }
 
     #[test]

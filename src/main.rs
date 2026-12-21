@@ -3590,6 +3590,145 @@ mod webview_tests {
         }
     }
 
+    /// 流式输出不能每来一批增量就把正在看的工作链整段拆掉重画：不然思考文字
+    /// 会反复播 fade-in，旋转指示器也会从头转。节点身份、工具状态、工作说明、
+    /// 回答文字都要原地更新，展开状态继续保留；这里直接验证同一个 DOM 节点没有被换掉。
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_work_chain_keeps_live_nodes_while_streaming() {
+        use vault::{WorkItem, WorkState};
+        let thinking = |text: &str| WorkItem::Thinking { text: text.to_owned() };
+        let text = |value: &str| WorkItem::Text { text: value.to_owned() };
+        let tool = |name: &str, state| WorkItem::Tool { name: name.to_owned(), state };
+        let first = vec![thinking("先想第一步")];
+        let second = vec![
+            thinking("先想第一步，再查证"),
+            tool("tavily_search", WorkState::Running),
+            text("正在整理资料"),
+            tool("read", WorkState::Running),
+        ];
+        let third = vec![
+            thinking("先想第一步，再查证"),
+            tool("tavily_search", WorkState::Done),
+            text("资料已整理"),
+            tool("read", WorkState::Done),
+        ];
+        let stream = |work: &[WorkItem], answer: &str, status: Option<&str>| {
+            full::reply_with_work(answer, work, &[], "stream-chain", status, None, true)
+        };
+        let older = full::reply_with_work(
+            "旧回答", &[thinking("旧回答的思考")], &[], "older-run", None, None, true,
+        );
+        let html = design::chat_page(&design::ChatPage {
+            model: "test",
+            history: "",
+            title: "工作链流式更新测试",
+            conversation: &format!("{older}{}", stream(&first, "", Some(""))),
+            hint: "",
+        });
+        let mut fourth_work = third.clone();
+        fourth_work.push(text("最终回答"));
+        let second_json = serde_json::json!(stream(&second, "", Some("")));
+        let third_json = serde_json::json!(stream(&third, "", Some("回答中…")));
+        let fourth_json = serde_json::json!(stream(&fourth_work, "", Some("回答中…")));
+        let probe = r#"(() => {
+  const content=document.getElementById('content');
+  const row=()=>content.querySelector('.assistant-row[data-run="stream-chain"]');
+  const chain=()=>row()?.querySelector(':scope > .response > .work-chain');
+  const thinking=()=>chain()?.querySelector('.work-thinking');
+  const reasoning=()=>thinking()?.querySelector('.reasoning-text');
+  const summary=()=>thinking()?.querySelector('summary');
+  const tools=()=>[...(chain()?.querySelectorAll('.work-tool')||[])];
+  const workText=()=>chain()?.querySelector('.work-text');
+  const answer=()=>row()?.querySelector(':scope > .response > .answer-text');
+  const progress=()=>row()?.querySelector(':scope > .response > .reply-progress');
+  const stream=()=>progress()?.querySelector(':scope > .stream');
+  if(typeof window.setTranscript!=='function'||!row()||!chain()||!thinking()||!reasoning()) return '工作链初始 DOM 没有挂载';
+  const state=window.__workChainCheck||(window.__workChainCheck={phase:'initial',starts:0});
+  if(state.phase==='initial'){
+    state.row=row(); state.chain=chain(); state.thinking=thinking(); state.reasoning=reasoning();
+    state.summary=summary(); state.answer=answer();
+    content.addEventListener('animationstart',event=>{
+      if(state.counting && event.animationName==='fade-in' && event.target!==state.reasoning &&
+         event.target.classList.contains('reasoning-text')) state.starts++;
+    });
+    state.counting=true;
+    state.phase='second';
+    window.setTranscript(__SECOND__);
+    return 'waiting for second';
+  }
+  const identities={
+    row:row()===state.row, chain:chain()===state.chain, thinking:thinking()===state.thinking,
+    reasoning:reasoning()===state.reasoning, summary:summary()===state.summary, answer:answer()===state.answer
+  };
+  const sameTools=()=>tools().length===state.tools.length && tools().every((node,index)=>node===state.tools[index]);
+  if(state.phase==='second'){
+    const nodes=tools(), textNode=workText();
+    if(nodes.length!==2||!textNode) return JSON.stringify({phase:'second',identities,tools:nodes.length,workText:!!textNode});
+    state.tools=nodes; state.workText=textNode;
+    const result={
+      phase:'second', identities, reasoningText:reasoning().textContent,
+      label:summary().querySelectorAll('span')[2]?.textContent,
+      running:nodes.every(node=>node.classList.contains('tool-running')),
+      workText:textNode.textContent.trim(),
+      count:chain().querySelector('.work-chain-count')?.textContent,
+      starts:state.starts
+    };
+    if(!Object.values(identities).every(Boolean)||result.reasoningText!=='先想第一步，再查证'||
+       result.label!=='思考过程'||!result.running||result.workText!=='正在整理资料'||
+       result.count!=='3 项') return JSON.stringify(result);
+    state.phase='third';
+    window.setTranscript(__THIRD__);
+    return 'waiting for third';
+  }
+  const laterIdentities={...identities,tool:sameTools(),workText:workText()===state.workText};
+  if(state.phase==='third'){
+    const progressNode=progress(), streamNode=stream();
+    const result={
+      phase:'third', identities:laterIdentities, reasoningText:reasoning().textContent,
+      done:tools().every(node=>node.classList.contains('tool-done')),
+      workText:workText()?.textContent.trim(),
+      progressText:progressNode?.textContent,
+      hasProgress:!!progressNode&&!!streamNode,
+      count:chain().querySelector('.work-chain-count')?.textContent,
+      starts:state.starts
+    };
+    if(!Object.values(laterIdentities).every(Boolean)||result.reasoningText!=='先想第一步，再查证'||
+       !result.done||result.workText!=='资料已整理'||!result.hasProgress||
+       result.progressText!=='回答中…'||result.count!=='3 项') return JSON.stringify(result);
+    state.progress=progressNode; state.stream=streamNode;
+    state.phase='fourth';
+    window.setTranscript(__FOURTH__);
+    return 'waiting for fourth';
+  }
+  if(state.phase==='fourth'){
+    const finalIdentities={
+      ...laterIdentities,tool:sameTools(),workText:workText()===state.workText,
+      progress:progress()===state.progress,stream:stream()===state.stream
+    };
+    const result={
+      phase:'fourth', identities:finalIdentities, answer:answer()?.textContent.trim(),
+      reasoningText:reasoning()?.textContent, label:summary().querySelectorAll('span')[2]?.textContent,
+      done:tools().every(node=>node.classList.contains('tool-done')),
+      workText:workText()?.textContent.trim(), progressText:progress()?.textContent,
+      count:chain().querySelector('.work-chain-count')?.textContent,
+      starts:state.starts, detailsOpen:thinking()?.open
+    };
+    if(!Object.values(finalIdentities).every(Boolean)||result.answer!=='最终回答'||
+       result.reasoningText!=='先想第一步，再查证'||result.label!=='思考过程'||!result.done||
+       result.workText!=='资料已整理'||result.progressText!=='回答中…'||
+       result.count!=='3 项'||!result.detailsOpen||
+       result.starts!==0) return JSON.stringify(result);
+    return window.__workChainResult=true;
+  }
+  return 'unknown work chain phase';
+})()"#
+            .replace("__SECOND__", &second_json.to_string())
+            .replace("__THIRD__", &third_json.to_string())
+            .replace("__FOURTH__", &fourth_json.to_string());
+        assert_page_ready("full", &html, &probe, (760, 760));
+    }
+
     /// 提示块与三个 JSON 卡片走同一条本地渲染路径：合法块变 ready，坏 JSON
     /// 回退原文；边界样本在这里核对截断与类型规则，真实 WebView2 里
     /// DOM 确实生成、回退文案确实可见。

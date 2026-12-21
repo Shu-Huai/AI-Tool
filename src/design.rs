@@ -611,6 +611,173 @@ function bindComposer(){
   };
   update();
 }
+  function workRowKey(row){
+    return row.getAttribute('data-work-key')||row.getAttribute('data-source-run')||'';
+  }
+  function adoptAttributes(live,fresh){
+    Array.from(live.attributes).forEach(function(attr){
+      if(!fresh.hasAttribute(attr.name)){ live.removeAttribute(attr.name); }
+    });
+    Array.from(fresh.attributes).forEach(function(attr){
+      if(live.getAttribute(attr.name)!==attr.value){ live.setAttribute(attr.name,attr.value); }
+    });
+  }
+  function reorderLiveChildren(parent,desired){
+    var cursor=parent.firstChild;
+    desired.forEach(function(node){
+      if(node===cursor){ cursor=cursor.nextSibling; }
+      else{ parent.insertBefore(node,cursor); }
+    });
+    while(cursor){
+      var next=cursor.nextSibling;
+      cursor.remove();
+      cursor=next;
+    }
+  }
+  function syncWorkRow(live,fresh){
+    if(live.className!==fresh.className){ live.className=fresh.className; }
+    if(live.matches('.work-tool')){
+      var liveLabel=live.querySelector('.work-label'), freshLabel=fresh.querySelector('.work-label');
+      if(liveLabel&&freshLabel&&liveLabel.textContent!==freshLabel.textContent){
+        liveLabel.textContent=freshLabel.textContent;
+      }
+      var liveState=live.querySelector('.work-state'), freshState=fresh.querySelector('.work-state');
+      if(liveState&&freshState&&liveState.innerHTML!==freshState.innerHTML){
+        liveState.innerHTML=freshState.innerHTML;
+      }
+      var liveIcon=live.querySelector('.work-icon'), freshIcon=fresh.querySelector('.work-icon');
+      if(liveIcon&&freshIcon&&liveIcon.innerHTML!==freshIcon.innerHTML){
+        liveIcon.innerHTML=freshIcon.innerHTML;
+      }
+      return true;
+    }
+    if(live.matches('.work-text')){
+      if(live.innerHTML!==fresh.innerHTML){ live.innerHTML=fresh.innerHTML; }
+      return true;
+    }
+    if(live.matches('.work-thinking')){
+      var liveSummary=live.querySelector(':scope > summary'), freshSummary=fresh.querySelector(':scope > summary');
+      var liveBody=live.querySelector(':scope > .reasoning-text'), freshBody=fresh.querySelector(':scope > .reasoning-text');
+      if(!liveSummary||!freshSummary||!liveBody||!freshBody){ return false; }
+      var liveSpans=liveSummary.querySelectorAll(':scope > span'), freshSpans=freshSummary.querySelectorAll(':scope > span');
+      var liveText=liveSpans[liveSpans.length-1], freshText=freshSpans[freshSpans.length-1];
+      if(liveText&&freshText&&liveText.textContent!==freshText.textContent){
+        liveText.textContent=freshText.textContent;
+      }
+      var liveIcon=liveSummary.querySelector('.work-icon'), freshIcon=freshSummary.querySelector('.work-icon');
+      if(liveIcon&&freshIcon&&liveIcon.innerHTML!==freshIcon.innerHTML){
+        liveIcon.innerHTML=freshIcon.innerHTML;
+      }
+      if(liveBody.textContent!==freshBody.textContent){ liveBody.textContent=freshBody.textContent; }
+      return true;
+    }
+    return false;
+  }
+  function syncWorkChain(live,fresh){
+    var liveCount=live.querySelector(':scope > .work-chain-head > .work-chain-count');
+    var freshCount=fresh.querySelector(':scope > .work-chain-head > .work-chain-count');
+    if(liveCount&&freshCount&&liveCount.textContent!==freshCount.textContent){
+      liveCount.textContent=freshCount.textContent;
+    }
+    var liveBody=live.querySelector(':scope > .work-chain-body');
+    var freshBody=fresh.querySelector(':scope > .work-chain-body');
+    if(!liveBody||!freshBody){ return false; }
+    var byKey=new Map();
+    Array.from(liveBody.children).forEach(function(row){
+      var key=workRowKey(row);
+      if(key){ byKey.set(key,row); }
+    });
+    var used=new Set(), desired=[];
+    Array.from(freshBody.children).forEach(function(freshRow){
+      var key=workRowKey(freshRow);
+      var liveRow=key?byKey.get(key):null;
+      if(liveRow&&!used.has(key)&&liveRow.tagName===freshRow.tagName&&
+         liveRow.matches('.work-tool')===freshRow.matches('.work-tool')&&
+         liveRow.matches('.work-text')===freshRow.matches('.work-text')&&
+         liveRow.matches('.work-thinking')===freshRow.matches('.work-thinking')){
+        used.add(key);
+        if(syncWorkRow(liveRow,freshRow)){ desired.push(liveRow); return; }
+      }
+      desired.push(freshRow);
+    });
+    reorderLiveChildren(liveBody,desired);
+    return true;
+  }
+  function responsePartKey(node){
+    if(!node||node.nodeType!==1){ return ''; }
+    if(node.matches('.work-chain')){ return 'chain'; }
+    if(node.matches('.answer-text')){ return 'answer'; }
+    if(node.matches('.reply-progress')){ return 'progress'; }
+    if(node.matches('.reply-note')){ return 'note'; }
+    if(node.matches('.lookup-label')){ return 'lookup'; }
+    if(node.matches('.response-toolbar')){ return 'toolbar'; }
+    return '';
+  }
+  function syncResponsePart(live,fresh){
+    if(live.matches('.work-chain')){ return syncWorkChain(live,fresh); }
+    adoptAttributes(live,fresh);
+    if(live.matches('.reply-progress')){
+      var stream=live.querySelector(':scope > .stream');
+      if(!stream){
+        var freshStream=fresh.querySelector(':scope > .stream');
+        if(freshStream){ stream=freshStream; live.appendChild(stream); }
+      }
+      Array.from(live.childNodes).forEach(function(child){
+        if(child!==stream){ child.remove(); }
+      });
+      var label=document.createTextNode(fresh.textContent);
+      if(stream){ live.insertBefore(label,stream); }
+      else{ live.appendChild(label); }
+      return true;
+    }
+    if(live.innerHTML!==fresh.innerHTML){ live.innerHTML=fresh.innerHTML; }
+    return true;
+  }
+  function patchLiveWorkRow(content,html){
+    var liveRow=null;
+    Array.from(content.children).forEach(function(row){
+      if(!row.matches('.assistant-row[data-run]')){ return; }
+      var response=row.querySelector(':scope > .response');
+      if(response&&response.querySelector(':scope > .work-chain')){ liveRow=row; }
+    });
+    if(!liveRow){ return false; }
+    var run=liveRow.getAttribute('data-run');
+    var liveResponse=liveRow.querySelector(':scope > .response');
+    if(!liveResponse){ return false; }
+    var template=document.createElement('template');
+    template.innerHTML=html;
+    var fresh=template.content, freshRow=null;
+    Array.from(fresh.children).forEach(function(row){
+      if(!freshRow&&row.matches('.assistant-row')&&row.getAttribute('data-run')===run){ freshRow=row; }
+    });
+    if(!freshRow){ return false; }
+    var freshResponse=freshRow.querySelector(':scope > .response');
+    if(!freshResponse||!freshResponse.querySelector(':scope > .work-chain')){ return false; }
+    var liveParts=new Map();
+    Array.from(liveResponse.children).forEach(function(node){
+      var key=responsePartKey(node);
+      if(key&&!liveParts.has(key)){ liveParts.set(key,node); }
+    });
+    var used=new Set(), desired=[];
+    Array.from(freshResponse.childNodes).forEach(function(node){
+      var key=responsePartKey(node), liveNode=key?liveParts.get(key):null;
+      if(liveNode&&!used.has(key)&&liveNode.tagName===node.tagName&&syncResponsePart(liveNode,node)){
+        used.add(key);
+        desired.push(liveNode);
+      }else{
+        desired.push(node);
+      }
+    });
+    if(!used.has('chain')||!used.has('answer')){ return false; }
+    adoptAttributes(liveResponse,freshResponse);
+    reorderLiveChildren(liveResponse,desired);
+    var freshIndex=Array.prototype.indexOf.call(fresh.childNodes,freshRow);
+    freshRow.remove();
+    var top=Array.from(fresh.childNodes);
+    top.splice(freshIndex,0,liveRow);
+    reorderLiveChildren(content,top);
+    return true;
+  }
 function followUpdate(scroller,content,html,force,resetSources){
   var follow=force||scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<30;
   var expanded=new Map(), positions=new Map(), focusedRun=null, focusedIndex=-1;
@@ -631,9 +798,10 @@ function followUpdate(scroller,content,html,force,resetSources){
       }
     });
   }
-  /* 流式期间这整段 innerHTML 每来一批增量就换一次。已经画好的富内容块不能跟着
-     被丢掉：同一类富内容、fallback 原文相同的块，把旧的已渲染节点搬到新位置复用
-     （ECharts 实例挂在节点上，搬走后仍有效）。切会话等整页切换不沿用。 */
+  /* 流式增量仍由服务端整段生成，但正在展示的工作链会按行键原地补丁，不拆掉
+     正在阅读的节点；无法原地补丁时才回退整段 innerHTML。已经画好的富内容块
+     也不能跟着被丢掉：同一类富内容、fallback 原文相同的块，把旧的已渲染节点
+     搬到新位置复用（ECharts 实例挂在节点上，搬走后仍有效）。切会话等整页切换不沿用。 */
   var reused=new Map();
   if(!force){
     content.querySelectorAll('figure.rich-block[data-rich-state="ready"]').forEach(function(block){
@@ -644,8 +812,15 @@ function followUpdate(scroller,content,html,force,resetSources){
       list.push(block);
     });
   }
-  content.innerHTML=html;
+  var patched=false;
+  if(!force&&!resetSources){ patched=patchLiveWorkRow(content,html); }
+  if(!patched){ content.innerHTML=html; }
   if(reused.size){
+    reused.forEach(function(list){
+      for(var index=list.length-1;index>=0;index--){
+        if(list[index].isConnected){ list.splice(index,1); }
+      }
+    });
     content.querySelectorAll('figure.rich-block').forEach(function(block){
       var code=block.querySelector('.rich-fallback code');
       var key=(block.getAttribute('data-rich')||'')+'\u0000'+(code?code.textContent:'');
