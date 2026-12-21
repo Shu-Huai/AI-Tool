@@ -2668,6 +2668,120 @@ mod webview_tests {
         assert!(!allow_webview_navigation("data:text/html,second", &initial));
     }
 
+    #[test]
+    #[ignore = "需要本机 WebView2 和 Windows 消息循环"]
+    fn webview2_layered_motion_keeps_state_synchronous() {
+        let chat = design::chat_page(&design::ChatPage {
+            model: "provider/test-model",
+            history: "<p>会话历史</p>",
+            title: "动效测试",
+            conversation: &design::welcome(),
+            hint: "",
+        });
+        let first = serde_json::json!(
+            full::user_message("第一问")
+                + &full::reply("第一答", &[], "turn", None, None)
+        );
+        let second = serde_json::json!(
+            full::user_message("第二问")
+                + &full::reply("第二答", &[], "turn", None, None)
+        );
+        let welcome = serde_json::json!(design::welcome());
+        let ready = r#"(() => { try {
+          if(window.__motionFailure) return window.__motionFailure;
+          const conversationNode=document.querySelector('.conversation');
+          const intro=document.querySelector('.feed .welcome');
+          if(!intro||!conversationNode||getComputedStyle(conversationNode).display!=='grid')
+            return JSON.stringify({waiting:true,intro:!!intro,ready:document.readyState,
+              display:conversationNode?getComputedStyle(conversationNode).display:'none',
+              html:document.getElementById('content')?.innerHTML.slice(0,120)});
+          const dialog=document.getElementById('delete-dialog');
+          const shell=document.querySelector('.compose-shell');
+          const composer=document.getElementById('composer');
+          if(!dialog||!shell||!composer||typeof setConversation!=='function') return 'hooks missing';
+          const opening=shell.getBoundingClientRect();
+          setConversation('第一段',__FIRST__,'one');
+          const moved=shell.getBoundingClientRect();
+          const welcomeGhost=!!document.querySelector('.welcome-ghost');
+          const composerGhost=!!document.querySelector('.compose-shell-ghost');
+          const docking=shell.classList.contains('is-docking');
+          const switching=document.querySelectorAll('.transcript > .is-switching').length;
+          if(!(welcomeGhost&&composerGhost&&docking&&switching>0&&moved.top>opening.top+10))
+            return (window.__motionFailure=JSON.stringify({welcomeGhost,composerGhost,docking,switching,opening:opening.top,moved:moved.top,
+              reduced:matchMedia('(prefers-reduced-motion: reduce)').matches,motion:window.motionOK(),
+              children:document.getElementById('content').children.length,welcome:document.querySelectorAll('.welcome').length,
+              shellClass:shell.className,innerHeight:window.innerHeight}));
+          document.querySelector('[data-action=confirm-delete]').click();
+          if(!dialog.open) return 'dialog did not open';
+          setConversation('第二段',__SECOND__,'two');
+          const dialogClosed=!dialog.open;
+          const dialogGhost=!!document.querySelector('.dialog-ghost')&&!!document.querySelector('.dialog-scrim-ghost');
+          if(!dialogClosed||!dialogGhost) return (window.__motionFailure=JSON.stringify({dialogClosed,dialogGhost}));
+          setConversation('全新',__WELCOME__,null);
+          const visible=document.querySelector('.feed .welcome');
+          const welcomeAnimation=visible?getComputedStyle(visible).animationName:'';
+          const movingBack=shell.classList.contains('is-docking')&&!!document.querySelector('.compose-shell-ghost');
+          if(!(visible&&welcomeAnimation==='welcome-in'&&movingBack))
+            return (window.__motionFailure=JSON.stringify({visible:!!visible,welcomeAnimation,movingBack}));
+          const post=window.post;
+          window.post=()=>{};
+          const draft=document.getElementById('draft');
+          draft.value='准备发送';
+          draft.dispatchEvent(new Event('input',{bubbles:true}));
+          composer.requestSubmit();
+          const launching=composer.classList.contains('is-launching');
+          window.post=post;
+          if(!launching) return (window.__motionFailure='composer did not launch');
+          return true;
+        } catch(error) { return (window.__motionFailure='motion test error: '+error+' at '+error.stack); } })()"#
+            .replace("__FIRST__", &first.to_string())
+            .replace("__SECOND__", &second.to_string())
+            .replace("__WELCOME__", &welcome.to_string());
+        assert_page_ready("full", &chat, &ready, (760, 520));
+
+        let settings = design::settings_page(&design::SettingsPage {
+            endpoint: "https://example.invalid",
+            api_key: "",
+            model: "test-model",
+            language: "auto",
+            source_language: "auto",
+            quick_hotkey: "Ctrl+F1",
+            restore_minutes: 3,
+            launch_at_login: false,
+            active_hotkey: None,
+            tavily_api_key: "",
+            tool_permission: crate::settings::ToolPermission::Auto,
+            webdav_state: "{}",
+            update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
+            status: "",
+        });
+        let settings_ready = r#"(() => { try {
+          if(window.__motionSettingsFailure) return window.__motionSettingsFailure;
+          if(typeof setProbeStatus!=='function'||typeof setUpdateState!=='function'||
+            !document.querySelector('[data-page=keys]')||document.readyState!=='complete') return 'waiting';
+          document.querySelector('[data-setting=keys]').click();
+          const page=document.querySelector('[data-page=keys]');
+          const pageShown=!page.hidden&&page.classList.contains('is-page-arriving');
+          const probe=document.querySelector('[data-probe-status=model]');
+          setProbeStatus('model','ok','检测成功');
+          const statusAnimated=probe.classList.contains('is-arriving')&&probe.textContent==='检测成功';
+          const sent=[], post=window.post;
+          window.post=message=>sent.push(message);
+          const update={automatic:true,version:'0.2.0',phase:'available',latest:'0.3.0',prompt:true};
+          setUpdateState(update);
+          const dialog=document.getElementById('update-dialog');
+          const opened=dialog.open;
+          dialog.dispatchEvent(new Event('cancel',{cancelable:true}));
+          const closed=!dialog.open;
+          const ghost=!!document.querySelector('.dialog-ghost')&&!!document.querySelector('.dialog-scrim-ghost');
+          window.post=post;
+          if(!(pageShown&&statusAnimated&&opened&&closed&&ghost))
+            return (window.__motionSettingsFailure=JSON.stringify({pageShown,statusAnimated,opened,closed,ghost,sent}));
+          return true;
+        } catch(error) { return (window.__motionSettingsFailure='motion settings error: '+error+' at '+error.stack); } })()"#;
+        assert_page_ready("settings", &settings, settings_ready, (760, 560));
+    }
+
     /// 走桌面程序使用的 Wry / WebView2 路径，窗口保持隐藏。
     #[test]
     #[ignore = "需要本机 WebView2 和 Windows 消息循环"]

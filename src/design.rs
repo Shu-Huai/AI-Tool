@@ -205,6 +205,74 @@ const COMMON_SCRIPT: &str = r#"
 	function post(value){ aitoolIpc.postMessage(JSON.stringify(value)); }
 (function(){
   var seen=new Set();
+  var reduced=window.matchMedia?window.matchMedia('(prefers-reduced-motion: reduce)'):null;
+  function motionOK(){ return !reduced||!reduced.matches; }
+  window.motionOK=motionOK;
+  window.replayMotion=function(node,className,index){
+    if(!node||!node.classList||!motionOK()){ return; }
+    var token=(node.__motionToken||0)+1;
+    node.__motionToken=token;
+    node.classList.remove(className);
+    if(index!==undefined){ node.style.setProperty('--motion-order',Math.max(0,index)); }
+    void node.offsetWidth;
+    node.classList.add(className);
+    var cleanup=function(event){
+      if(event.target!==node){ return; }
+      node.removeEventListener('animationend',cleanup);
+      if(node.__motionToken===token){ node.classList.remove(className); }
+    };
+    node.addEventListener('animationend',cleanup);
+  };
+  window.snapshotDialog=function(dialog){
+    if(!dialog||!dialog.open||!motionOK()){ return; }
+    var rect=dialog.getBoundingClientRect();
+    document.querySelectorAll('.dialog-ghost,.dialog-scrim-ghost').forEach(function(node){ node.remove(); });
+    var ghost=dialog.cloneNode(true),scrim=document.createElement('div');
+    ghost.removeAttribute('id');
+    ghost.removeAttribute('open');
+    ghost.querySelectorAll('[id]').forEach(function(node){ node.removeAttribute('id'); });
+    ghost.className='confirm-dialog dialog-ghost';
+    ghost.setAttribute('aria-hidden','true');
+    ghost.setAttribute('inert','');
+    ghost.inert=true;
+    ghost.style.left=rect.left+'px';
+    ghost.style.top=rect.top+'px';
+    ghost.style.width=rect.width+'px';
+    ghost.style.height=rect.height+'px';
+    scrim.className='dialog-scrim-ghost';
+    scrim.setAttribute('aria-hidden','true');
+    document.body.append(scrim,ghost);
+    var cleaned=false;
+    function cleanup(){
+      if(cleaned){ return; }
+      cleaned=true;
+      ghost.remove(); scrim.remove();
+    }
+    ghost.addEventListener('animationend',cleanup);
+    setTimeout(cleanup,500);
+  };
+  window.updateNotice=function(node,text){
+    if(!node){ return; }
+    clearTimeout(node.__noticeTimer);
+    if(!text){
+      if(node.hidden){ node.classList.remove('is-leaving'); return; }
+      if(!motionOK()){ node.hidden=true; node.classList.remove('is-leaving','is-arriving'); return; }
+      node.classList.remove('is-arriving');
+      node.classList.add('is-leaving');
+      node.__noticeTimer=setTimeout(function(){
+        if(node.classList.contains('is-leaving')){
+          node.hidden=true;
+          node.classList.remove('is-leaving');
+        }
+      },180);
+      return;
+    }
+    var changed=node.hidden||node.textContent!==text;
+    node.classList.remove('is-leaving');
+    node.textContent=text;
+    node.hidden=false;
+    if(changed){ window.replayMotion(node,'is-arriving'); }
+  };
   function collect(root,mode){
     if(!root||!root.querySelectorAll){ return; }
     var fresh=new Set(), nodes=[];
@@ -215,11 +283,16 @@ const COMMON_SCRIPT: &str = r#"
       seen.add(run);
       nodes.push(node);
     });
-    if(mode==='new'&&fresh.size){
+    if(mode==='new'&&fresh.size&&motionOK()){
       nodes.forEach(function(node){
         if(!fresh.has(node.getAttribute('data-run'))){ return; }
         node.classList.add('is-new');
-        node.addEventListener('animationend',function(){ node.classList.remove('is-new'); },{once:true});
+        var clearNew=function(event){
+          if(event.target!==node){ return; }
+          node.removeEventListener('animationend',clearNew);
+          node.classList.remove('is-new');
+        };
+        node.addEventListener('animationend',clearNew);
       });
     }
   }
@@ -499,6 +572,7 @@ function bindComposer(){
   var draftKey='', drafts=new Map();
   var pending=null, composing=false, running=false, picking=null, pickToken=0;
   var files=[];
+  var seenFiles=new WeakSet();
   function notice(text){
     var show=window.setPanelNotice||window.setNotice;
     if(show){ show(text); }
@@ -512,6 +586,8 @@ function bindComposer(){
     chips.hidden=!files.length;
     files.forEach(function(file,index){
       var chip=document.createElement('span'), title=document.createElement('span'), remove=document.createElement('button');
+      var fresh=!seenFiles.has(file);
+      seenFiles.add(file);
       chip.className='attachment-chip';
       title.textContent=file.name;
       title.setAttribute('data-tip',file.name);
@@ -527,6 +603,7 @@ function bindComposer(){
       });
       chip.append(title,remove);
       chips.append(chip);
+      if(fresh){ window.replayMotion(chip,'is-arriving',index); }
     });
     update();
   }
@@ -549,6 +626,7 @@ function bindComposer(){
     running=!!value;
     stop.hidden=!running;
     button.hidden=running;
+    if(running){ window.replayMotion(stop,'is-arriving'); }
     update();
   };
   stop.addEventListener('click',function(){post({kind:'stop'});});
@@ -561,6 +639,7 @@ function bindComposer(){
     var input=draft.value.trim();
     pending={key:draftKey,input:input,text:input||'请查看附件。'};
     renderFiles();
+    window.replayMotion(composer,'is-launching');
     post({kind:'send',text:pending.text,
       attachments:files.map(function(file){return {name:file.name,data:file.data};})});
   });
@@ -687,7 +766,7 @@ function bindComposer(){
       var key=workRowKey(row);
       if(key){ byKey.set(key,row); }
     });
-    var used=new Set(), desired=[];
+    var used=new Set(), desired=[], added=[];
     Array.from(freshBody.children).forEach(function(freshRow){
       var key=workRowKey(freshRow);
       var liveRow=key?byKey.get(key):null;
@@ -699,8 +778,10 @@ function bindComposer(){
         if(syncWorkRow(liveRow,freshRow)){ desired.push(liveRow); return; }
       }
       desired.push(freshRow);
+      added.push(freshRow);
     });
     reorderLiveChildren(liveBody,desired);
+    added.forEach(function(row,index){ window.replayMotion(row,'is-arriving',index); });
     return true;
   }
   function responsePartKey(node){
@@ -758,7 +839,7 @@ function bindComposer(){
       var key=responsePartKey(node);
       if(key&&!liveParts.has(key)){ liveParts.set(key,node); }
     });
-    var used=new Set(), desired=[];
+    var used=new Set(), desired=[], added=[];
     Array.from(freshResponse.childNodes).forEach(function(node){
       var key=responsePartKey(node), liveNode=key?liveParts.get(key):null;
       if(liveNode&&!used.has(key)&&liveNode.tagName===node.tagName&&syncResponsePart(liveNode,node)){
@@ -766,11 +847,13 @@ function bindComposer(){
         desired.push(liveNode);
       }else{
         desired.push(node);
+        if(node.nodeType===1){ added.push(node); }
       }
     });
     if(!used.has('chain')||!used.has('answer')){ return false; }
     adoptAttributes(liveResponse,freshResponse);
     reorderLiveChildren(liveResponse,desired);
+    added.forEach(function(node,index){ window.replayMotion(node,'is-arriving',index); });
     var freshIndex=Array.prototype.indexOf.call(fresh.childNodes,freshRow);
     freshRow.remove();
     var top=Array.from(fresh.childNodes);
@@ -1037,12 +1120,15 @@ const CHAT_SCRIPT: &str = r#"(function(){
   var deleteId=null;
   var deleteButton=document.querySelector('[data-action=confirm-delete]');
   var deleteDialog=document.getElementById('delete-dialog');
+  var composeShell=document.querySelector('.compose-shell');
   bindComposer();
   deleteDialog.querySelector('form').addEventListener('submit',function(event){
     if(event.submitter?.value==='delete'&&deleteId===currentConversation&&deleteId){
       post({kind:'delete-session',id:deleteId});
     }
   });
+  deleteDialog.addEventListener('submit',function(){ window.snapshotDialog(deleteDialog); });
+  deleteDialog.addEventListener('cancel',function(){ window.snapshotDialog(deleteDialog); });
   document.addEventListener('click',function(event){
     var item=event.target.closest('[data-history]');
     if(item){ post({kind:'open',id:item.getAttribute('data-history')}); return; }
@@ -1124,22 +1210,36 @@ const CHAT_SCRIPT: &str = r#"(function(){
     scroller.scrollTop=top;
     settleMore(more);
     observeMore();
+    var active=history.querySelector('[aria-current="true"]');
+    if(active){ window.replayMotion(active,'is-arriving'); }
   };
   window.appendHistory=function(html,more){
     if(html){
       var template=document.createElement('template');
       template.innerHTML=html;
+      var added=[];
       template.content.querySelectorAll('[data-history]').forEach(function(row){
         var group=row.getAttribute('data-group')==='today'?'today':'earlier';
         sectionFor(group).appendChild(row);
+        added.push(row);
       });
       filterHistory();
+      added.filter(function(row){ return !row.hidden; }).slice(0,5).forEach(function(row,index){
+        window.replayMotion(row,'is-arriving',index);
+      });
     }
     settleMore(more);
     if(hasMore){ observeMore(); }
   };
   window.setConversation=function(title,html,id){
-    if(id!==currentConversation&&deleteDialog.open){ deleteDialog.close('cancel'); }
+    var switched=id!==currentConversation;
+    var closing=feed.querySelector('.welcome');
+    var closingRect=closing?closing.getBoundingClientRect():null;
+    var before=composeShell.getBoundingClientRect();
+    if(switched&&deleteDialog.open){
+      window.snapshotDialog(deleteDialog);
+      deleteDialog.close('cancel');
+    }
     window.switchDraft(id);
     var heading=document.getElementById('title');
     var characters=Array.from(title);
@@ -1151,6 +1251,44 @@ const CHAT_SCRIPT: &str = r#"(function(){
     currentConversation=id;
     olderPending=false;
     olderMore=false;
+    var after=composeShell.getBoundingClientRect();
+    var motion=window.motionOK&&window.motionOK();
+    if(closing&&closingRect&&motion){
+      var welcome=closing.cloneNode(true);
+      welcome.className='welcome welcome-ghost';
+      welcome.setAttribute('aria-hidden','true');
+      welcome.removeAttribute('id');
+      welcome.style.left=closingRect.left+'px';
+      welcome.style.top=closingRect.top+'px';
+      welcome.style.width=closingRect.width+'px';
+      document.querySelectorAll('.welcome-ghost').forEach(function(node){ node.remove(); });
+      document.body.append(welcome);
+      welcome.addEventListener('animationend',function(){ welcome.remove(); },{once:true});
+      setTimeout(function(){ welcome.remove(); },600);
+    }
+    if(switched&&motion&&Math.abs(after.top-before.top)>2){
+      document.querySelectorAll('.compose-shell-ghost').forEach(function(node){ node.remove(); });
+      var ghost=composeShell.cloneNode(true);
+      ghost.removeAttribute('id');
+      ghost.querySelectorAll('[id]').forEach(function(node){ node.removeAttribute('id'); });
+      ghost.className='compose-shell compose-shell-ghost';
+      ghost.setAttribute('aria-hidden','true');
+      ghost.setAttribute('inert','');
+      ghost.inert=true;
+      ghost.style.left=before.left+'px';
+      ghost.style.top=before.top+'px';
+      ghost.style.width=before.width+'px';
+      ghost.style.setProperty('--dock-shift',(after.top-before.top)+'px');
+      document.body.append(ghost);
+      ghost.addEventListener('animationend',function(){ ghost.remove(); },{once:true});
+      setTimeout(function(){ ghost.remove(); },800);
+      window.replayMotion(composeShell,'is-docking');
+    }
+    if(switched&&!content.querySelector('.welcome')){
+      Array.from(content.children).slice(-6).forEach(function(node,index){
+        window.replayMotion(node,'is-switching',index);
+      });
+    }
   };
   window.setTranscript=function(html){ followUpdate(feed,content,html,false); };
   var olderPending=false, olderMore=false;
@@ -1159,10 +1297,14 @@ const CHAT_SCRIPT: &str = r#"(function(){
     var distance=content.scrollHeight-feed.scrollTop;
     var template=document.createElement('template');
     template.innerHTML=html;
+    var added=Array.from(template.content.children);
     content.insertBefore(template.content,content.firstChild);
     window.rememberRuns(content);
     if(window.enhanceRich){ window.enhanceRich(content); }
     feed.scrollTop=content.scrollHeight-distance;
+    added.slice(0,4).forEach(function(node,index){
+      window.replayMotion(node,'is-prepending',index);
+    });
     olderPending=false;
     olderMore=!!more;
   };
@@ -1173,9 +1315,7 @@ const CHAT_SCRIPT: &str = r#"(function(){
     }
   });
   window.setNotice=function(text){
-    var node=document.getElementById('hint');
-    node.textContent=text;
-    node.hidden=!text;
+    window.updateNotice(document.getElementById('hint'),text);
   };
   window.setModel=function(text){
     var model=document.getElementById('model');
@@ -1429,9 +1569,7 @@ const PANEL_SCRIPT: &str = r#"(function(){
     });
   }
   window.setPanelNotice=function(text){
-    var notice=document.getElementById('panel-notice');
-    notice.textContent=text;
-    notice.hidden=!text;
+    window.updateNotice(document.getElementById('panel-notice'),text);
   };
   window.setAnswer=function(html,reveal){
     if(reveal==='translation'){
@@ -1787,8 +1925,10 @@ const SETTINGS_SCRIPT: &str = r#"(function(){
   window.setWebDavState(JSON.parse(dav('initial').textContent||'{}'));
   function showStatus(){
     var value=statuses[current]||['',''];
+    var changed=status.textContent!==value[1];
     status.className='status '+value[0];
     status.textContent=value[1];
+    if(changed&&value[1]){ window.replayMotion(status,'is-arriving'); }
   }
   function activate(key){
     current=key;
@@ -1796,6 +1936,8 @@ const SETTINGS_SCRIPT: &str = r#"(function(){
       button.setAttribute('aria-current',button.dataset.setting===key?'true':'false');
     });
     document.querySelectorAll('[data-page]').forEach(function(page){page.hidden=page.dataset.page!==key;});
+    var page=document.querySelector('[data-page="'+key+'"]');
+    if(page){ window.replayMotion(page,'is-page-arriving'); }
     document.getElementById('settings-title').textContent=titles[key];
     document.querySelector('.preferences-scroll').scrollTop=0;
     footer.hidden=key==='sync'||key==='update';
@@ -1836,7 +1978,10 @@ const SETTINGS_SCRIPT: &str = r#"(function(){
     var feedback=updateNode('status');
     feedback.className='status'+(phase==='error'?' error':phase==='current'?' ok':'');
     var message=state.message||updateMessages[phase]||updateMessages.idle;
-    if(feedback.textContent!==message){ feedback.textContent=message; }
+    if(feedback.textContent!==message){
+      feedback.textContent=message;
+      window.replayMotion(feedback,'is-arriving');
+    }
     var downloading=phase==='downloading';
     updateNode('progress').hidden=!downloading;
     var percent=Number.isInteger(state.progress)?Math.max(0,Math.min(100,state.progress)):null;
@@ -1845,13 +1990,18 @@ const SETTINGS_SCRIPT: &str = r#"(function(){
     updateNode('detail').textContent=(updateLatest?'将下载并安装 '+updateLatest+'。':'将下载并安装新版本。')+'安装时应用将退出并重新启动。';
     if(!state.prompt){ handledPrompt=null; }
     if(updateReview.hidden){
-      if(updateDialog.open){ updateDialog.close(); }
+      if(updateDialog.open){ closeUpdateDialog(); }
     }else if(state.prompt&&handledPrompt!==updateLatest){
       window.openUpdatePage();
       showUpdateDialog();
     }
   };
   updateAuto.addEventListener('change',function(){ post({kind:'update-auto',enabled:updateAuto.checked}); });
+  function closeUpdateDialog(){
+    if(!updateDialog.open){ return; }
+    window.snapshotDialog(updateDialog);
+    updateDialog.close();
+  }
   function finishUpdateDialog(install){
     if(!updateDialog.open){ return; }
     handledPrompt=updateLatest;
@@ -1860,7 +2010,7 @@ const SETTINGS_SCRIPT: &str = r#"(function(){
       updateReview.disabled=true;
       updateCheck.disabled=true;
     }
-    updateDialog.close();
+    closeUpdateDialog();
     post({kind:install?'update-install':'update-dismiss'});
   }
   updateDialog.querySelector('form').addEventListener('submit',function(event){
@@ -1932,15 +2082,22 @@ const SETTINGS_SCRIPT: &str = r#"(function(){
     var result=document.querySelector('[data-probe-status='+probe+']');
     if(!button||!result){ return; }
     button.disabled=tone==='wait';
+    var changed=result.textContent!==text;
     result.className='status '+tone;
     result.textContent=text;
+    if(changed&&text){ window.replayMotion(result,'is-arriving'); }
   };
   window.setHotkey=function(key){
     shortcutPending=false;
     shortcut.value=key;
     shortcut.blur();
     baselines.set(shortcut,key);
-    document.getElementById('active-hotkey').textContent='当前生效：'+key;
+    var active=document.getElementById('active-hotkey');
+    var text='当前生效：'+key;
+    if(active.textContent!==text){
+      active.textContent=text;
+      window.replayMotion(active,'is-arriving');
+    }
   };
 })();"#;
 
@@ -2461,6 +2618,61 @@ mod tests {
         assert!(
             CSS.matches("background: var(--float-glass);").count() >= 2,
             "小窗和划词工具条都要使用浮窗染色层"
+        );
+    }
+
+    #[test]
+    fn motion_system_has_distinct_enter_exit_and_reduced_motion_layers() {
+        for rule in [
+            "--ease-enter: cubic-bezier(.16, 1, .3, 1);",
+            "--ease-exit: cubic-bezier(.4, 0, 1, 1);",
+            "--dur-enter: 260ms;",
+            "--dur-exit: 170ms;",
+            "@keyframes composer-float",
+            "@keyframes page-arrive",
+            "@keyframes dialog-out",
+            "@keyframes welcome-ghost-out",
+            ".dialog-ghost",
+            ".dialog-scrim-ghost",
+            ".compose-shell-ghost",
+        ] {
+            assert!(CSS.contains(rule), "分层动效系统缺少 {rule}");
+        }
+        let reduced = CSS
+            .split("@media (prefers-reduced-motion: reduce)")
+            .nth(1)
+            .expect("需要 reduced-motion 分支");
+        assert!(
+            reduced.contains(".dialog-ghost") && reduced.contains(".welcome-ghost"),
+            "关闭与迁移的临时浮层也必须尊重 reduced-motion"
+        );
+    }
+
+    #[test]
+    fn full_and_settings_motion_keep_state_changes_synchronous() {
+        for hook in [
+            "window.replayMotion",
+            "window.snapshotDialog",
+            "window.updateNotice",
+            "compose-shell-ghost",
+            "is-switching",
+            "is-page-arriving",
+            "deleteDialog.addEventListener('cancel'",
+        ] {
+            assert!(
+                CHAT_SCRIPT.contains(hook)
+                    || SETTINGS_SCRIPT.contains(hook)
+                    || COMMON_SCRIPT.contains(hook),
+                "动效钩子缺少 {hook}"
+            );
+        }
+        assert!(
+            CHAT_SCRIPT.contains("before=composeShell.getBoundingClientRect()"),
+            "输入区必须用同步 FLIP 快照，不能延迟真实布局"
+        );
+        assert!(
+            !CHAT_SCRIPT.contains("await ") && !SETTINGS_SCRIPT.contains("await "),
+            "动效不能把会话或设置状态改成异步"
         );
     }
 }
