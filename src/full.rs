@@ -879,6 +879,10 @@ fn tool_label(name: &str) -> &'static str {
         crate::chat::IMAGE_SEARCH_TOOL => "图片搜索",
         crate::chat::WEB_FETCH_TOOL => "读取网页",
         crate::chat::TERMINAL_TOOL => "运行命令",
+        "docx" => "处理 Word 文档",
+        "xlsx" => "处理 Excel 表格",
+        "pptx" => "处理 PPT 演示文稿",
+        "pdf" => "处理 PDF 文档",
         "read" => "读取文件",
         "write" => "写入文件",
         "edit" => "修改文件",
@@ -968,6 +972,10 @@ fn work_chain(
                     name if name == crate::chat::SEARCH_TOOL => "find",
                     name if name == crate::chat::WEB_FETCH_TOOL => "globe",
                     name if name == crate::chat::TERMINAL_TOOL => "terminal",
+                    "docx" => "book",
+                    "xlsx" => "folder",
+                    "pptx" => "clip",
+                    "pdf" => "download",
                     "read" => "book",
                     "write" => "download",
                     "edit" => "clip",
@@ -1653,6 +1661,27 @@ mod tests {
         }];
         let html = work_chain(&work, &[], "9", true, false, true);
         assert!(html.contains("运行命令失败"), "{html}");
+    }
+
+    #[test]
+    fn office_work_rows_use_document_labels_and_icons() {
+        let cases = [
+            ("docx", "处理 Word 文档", "book"),
+            ("xlsx", "处理 Excel 表格", "folder"),
+            ("pptx", "处理 PPT 演示文稿", "clip"),
+            ("pdf", "处理 PDF 文档", "download"),
+        ];
+        for (name, label, icon) in cases {
+            assert_eq!(tool_label(name), label);
+            let work = vec![vault::WorkItem::Tool { name: name.to_owned(), state: vault::WorkState::Running }];
+            let html = work_chain(&work, &[], "9", true, false, true);
+            assert!(html.contains(&format!("{label}中…")), "{html}");
+            assert!(html.contains(&format!("data-tool=\"{name}\"")), "{html}");
+            assert!(html.contains(&crate::design::icon(icon)), "{html}");
+            let work = vec![vault::WorkItem::Tool { name: name.to_owned(), state: vault::WorkState::Failed }];
+            let html = work_chain(&work, &[], "9", true, false, true);
+            assert!(html.contains(&format!("{label}失败")), "{html}");
+        }
     }
 
     #[test]

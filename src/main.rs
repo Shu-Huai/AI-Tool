@@ -8,6 +8,8 @@ mod chat;
 mod clipboard;
 mod dav;
 mod design;
+mod documents;
+mod docx_tool;
 mod full;
 mod hotkey;
 mod ia2;
@@ -16,7 +18,9 @@ mod java_bridge;
 mod java_worker;
 mod live;
 mod native_edit;
+mod pdf_tool;
 mod picker;
+mod pptx_tool;
 mod preferences;
 mod process;
 mod remote_window;
@@ -35,6 +39,7 @@ mod render;
 mod vault;
 mod vault_sync;
 mod webdav;
+mod xlsx_tool;
 
 use selection::{Outcome, Report, Request, Selection};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -413,6 +418,7 @@ struct Binding {
 }
 
 fn main() {
+    pdf_tool::configure_unicode_font();
     let mut arguments = std::env::args_os().skip(1);
     let command = arguments.next();
     let mut update_result = None;
