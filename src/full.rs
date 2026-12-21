@@ -1172,6 +1172,7 @@ mod tests {
             created_at: 1_000,
             updated_at: 2_000,
             thinking: None,
+            tool_permission: None,
             turns: Vec::new(),
             run: Run {
                 phase,

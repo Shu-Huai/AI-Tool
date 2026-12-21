@@ -12,25 +12,11 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::vault::ToolPermission;
+
 /// 配置文件的结构版本，与 WebDAV 同步的兼容性判断相关。
 pub const SCHEMA: u32 = 1;
 pub const DEFAULT_RESTORE_MINUTES: u32 = 3;
-
-/// 模型发起工具调用时如何决定放行。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ToolPermission {
-    /// 每次调用都停下来，等用户点允许或拒绝。
-    Ask,
-    /// 每次调用前让模型判断是否允许（默认）。
-    Auto,
-    /// 全部直接执行。
-    Full,
-}
-
-impl Default for ToolPermission {
-    fn default() -> Self { Self::Auto }
-}
 
 /// 写进配置里的默认端点。用户可以在 JSON 里改。
 const DEFAULT_ENDPOINT: &str = "https://api.commandcode.ai/provider/v1";

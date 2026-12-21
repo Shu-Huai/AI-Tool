@@ -8,9 +8,9 @@
 //! 但等于把 rig 已经做对的合并顺序和事件建模重写一遍，维护成本全落在
 //! 自己身上，所以换掉了。
 
-use crate::settings::{Settings, ToolPermission};
+use crate::settings::Settings;
 use crate::tavily::{Image, Source};
-use crate::vault::Reference;
+use crate::vault::{Reference, ToolPermission};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

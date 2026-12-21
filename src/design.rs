@@ -5,7 +5,7 @@
 //! 结构和文案能在普通单测里钉住；窗口、IPC、WebView 由各自模块负责。
 
 use crate::render::escape;
-use crate::settings::ToolPermission;
+use crate::vault::ToolPermission;
 
 /// 界面样式表。编译期嵌进二进制，运行时不依赖仓库目录。
 pub const CSS: &str = include_str!("../assets/ui.css");

@@ -2781,7 +2781,7 @@ mod webview_tests {
             launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "",
-            tool_permission: crate::settings::ToolPermission::Auto,
+            tool_permission: crate::vault::ToolPermission::Auto,
             webdav_state: "{}",
             update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
             status: "",
@@ -4300,6 +4300,7 @@ mod turn_tests {
             revision: 1,
             created_at: 1_000,
             updated_at: 2_000,
+            tool_permission: None,
             run: Run {
                 phase: RunPhase::Streaming,
                 run_id: "3".to_owned(),
