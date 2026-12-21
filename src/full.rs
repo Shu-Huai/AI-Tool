@@ -857,6 +857,7 @@ fn tool_label(name: &str) -> &'static str {
         crate::chat::SEARCH_TOOL => "搜索",
         crate::chat::IMAGE_SEARCH_TOOL => "图片搜索",
         crate::chat::WEB_FETCH_TOOL => "读取网页",
+        crate::chat::TERMINAL_TOOL => "运行命令",
         "read" => "读取文件",
         "write" => "写入文件",
         "edit" => "修改文件",
@@ -945,6 +946,7 @@ fn work_chain(
                     name if name == crate::chat::IMAGE_SEARCH_TOOL => "eye",
                     name if name == crate::chat::SEARCH_TOOL => "find",
                     name if name == crate::chat::WEB_FETCH_TOOL => "globe",
+                    name if name == crate::chat::TERMINAL_TOOL => "terminal",
                     "read" => "book",
                     "write" => "download",
                     "edit" => "clip",
@@ -1610,6 +1612,25 @@ mod tests {
         assert_eq!(tool_label("search"), "查找文件");
         assert_eq!(tool_label("list"), "查看目录");
         assert_eq!(tool_label("delete"), "删除文件");
+        assert_eq!(tool_label(crate::chat::TERMINAL_TOOL), "运行命令");
+    }
+
+    #[test]
+    fn terminal_work_row_uses_command_label_and_icon() {
+        let work = vec![vault::WorkItem::Tool {
+            name: crate::chat::TERMINAL_TOOL.to_owned(),
+            state: vault::WorkState::Running,
+        }];
+        let html = work_chain(&work, &[], "9", true, false, true);
+        assert!(html.contains("运行命令中…"), "{html}");
+        assert!(html.contains("data-tool=\"terminal\""), "{html}");
+        assert!(html.contains(&crate::design::icon("terminal")), "{html}");
+        let work = vec![vault::WorkItem::Tool {
+            name: crate::chat::TERMINAL_TOOL.to_owned(),
+            state: vault::WorkState::Failed,
+        }];
+        let html = work_chain(&work, &[], "9", true, false, true);
+        assert!(html.contains("运行命令失败"), "{html}");
     }
 
     #[test]

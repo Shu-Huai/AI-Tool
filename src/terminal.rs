@@ -351,6 +351,7 @@ fn shell_invocation_with(program: OsString, command: &str) -> (OsString, Vec<OsS
     )
 }
 
+#[cfg(test)]
 fn shell_invocation(command: &str) -> (OsString, Vec<OsString>) {
     shell_invocation_with(default_program(), command)
 }
