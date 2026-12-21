@@ -225,28 +225,6 @@ const COMMON_SCRIPT: &str = r#"
   window.markNewRuns=function(root){ collect(root,'new'); };
   window.rememberRuns=function(root){ collect(root,'seen'); };
   collect(document,'seen');
-  var reduced=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if(!reduced&&window.matchMedia&&window.matchMedia('(hover: hover)').matches){
-    var raf=0, gx=0, gy=0, lit=false, root=document.documentElement;
-    function show(){
-      raf=0;
-      root.style.setProperty('--px',gx+'px');
-      root.style.setProperty('--py',gy+'px');
-      root.classList.toggle('pointer-glow',lit);
-    }
-    function schedule(){
-      if(!raf){ raf=window.requestAnimationFrame(show); }
-    }
-    document.addEventListener('pointermove',function(event){
-      if(event.pointerType!=='mouse'){ return; }
-      gx=event.clientX;
-      gy=event.clientY;
-      lit=true;
-      schedule();
-    },{passive:true});
-    document.documentElement.addEventListener('mouseleave',function(){ lit=false; schedule(); });
-    window.addEventListener('blur',function(){ lit=false; schedule(); });
-  }
 })();
 function bindComposer(){
   var draft=document.getElementById('draft');
@@ -1571,6 +1549,17 @@ mod tests {
         let bar = toolbar_page(false);
         assert!(bar.contains(r#"aria-label="联网搜索""#), "划词浮条的搜索入口必须保留");
         assert!(bar.contains("window.setSearchAvailable"));
+    }
+
+    #[test]
+    fn interface_has_no_pointer_following_glow() {
+        assert!(!COMMON_SCRIPT.contains("pointermove"), "脚本不应再监听指针追光");
+        assert!(!COMMON_SCRIPT.contains("pointer-glow"), "脚本不应再切换追光状态");
+        assert!(!CSS.contains("pointer-glow"), "样式不应再响应追光状态");
+        assert!(!CSS.contains("body::after"), "页面不应再绘制跟随指针的覆盖层");
+        assert!(!CSS.contains("var(--px"), "页面不应再使用指针横坐标");
+        assert!(!CSS.contains("var(--py"), "页面不应再使用指针纵坐标");
+        assert!(!CSS.contains("var(--glow"), "页面不应再保留追光颜色令牌");
     }
 
     #[test]

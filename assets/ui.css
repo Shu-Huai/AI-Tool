@@ -75,7 +75,6 @@
   --shadow-3: 0 6px 14px var(--shadow-e), 0 24px 56px -18px var(--shadow-f);
   --shadow-4: 0 10px 24px var(--shadow-g), 0 40px 88px -28px var(--shadow-h);
   --shadow-brand: 0 6px 16px -6px var(--brand-glow), inset 0 1px 0 var(--solid-highlight);
-  --glow: light-dark(rgba(139, 117, 255, .16), rgba(141, 120, 255, .22));
 
   /* 模糊、圆角、间距、节奏 */
   --blur-1: 12px;
@@ -172,18 +171,6 @@ body {
     var(--canvas);
   background-attachment: fixed;
 }
-/* 指针追光：COMMON_SCRIPT 在 hover 时写入 --px/--py 并切 pointer-glow。 */
-body::after {
-  content: "";
-  position: fixed;
-  inset: 0;
-  z-index: 30;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity var(--dur-4) var(--ease-out);
-  background: radial-gradient(520px circle at var(--px, 50%) var(--py, 0%), var(--glow), transparent 64%);
-}
-html.pointer-glow body::after { opacity: 1; }
 
 ::selection { background: var(--selection); color: var(--ink); }
 
@@ -1604,7 +1591,6 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
     transition-duration: .01ms !important;
     scroll-behavior: auto !important;
   }
-  body::after { display: none; }
 }
 
 @media (forced-colors: active) {
