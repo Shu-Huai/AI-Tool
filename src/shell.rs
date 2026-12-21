@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use tauri::window::{Effect, EffectsBuilder};
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 fn pages() -> &'static Mutex<HashMap<&'static str, String>> {
@@ -117,6 +118,7 @@ pub fn create(app: &tauri::AppHandle, view: &'static str, login_launch: bool) ->
         .title(title)
         .inner_size(width, height)
         .visible(false)
+        .transparent(floating)
         .decorations(!floating)
         // 无边框窗口的原生阴影自带一圈 1px 边框；浮窗已有 CSS 描边和圆角，再叠一层就会出现双边缘。
         .shadow(!floating)
@@ -131,6 +133,10 @@ pub fn create(app: &tauri::AppHandle, view: &'static str, login_launch: bool) ->
             .initialization_script(echarts_script())
             .initialization_script(include_str!("../assets/vendor/mermaid.min.js"))
             .initialization_script(include_str!("../assets/rich.js"));
+    }
+    if floating {
+        // 系统实时亚克力会模糊窗口后面的真实内容；页面必须透明，只叠一层半透明染色。
+        builder = builder.effects(EffectsBuilder::new().effect(Effect::Acrylic).build());
     }
     if let Some(dir) = profile_dir() {
         let _ = std::fs::create_dir_all(&dir);
@@ -200,6 +206,24 @@ mod tests {
         assert!(
             source.contains(&undecorated) && source.contains(&without_shadow),
             "Tauri 的无边框阴影会额外画一圈 1px 边框，浮窗只保留页面自己的描边"
+        );
+    }
+
+    #[test]
+    fn floating_windows_use_a_transparent_acrylic_backdrop() {
+        let source = include_str!("shell.rs");
+        let transparent = [".transparent(", "floating)"].concat();
+        let acrylic = [
+            ".effects(EffectsBuilder::new().effect(Effect::Acrylic).build())",
+        ]
+        .concat();
+        assert!(
+            source.contains(&transparent),
+            "浮窗需要透明 WebView 才能露出系统亚克力底"
+        );
+        assert!(
+            source.contains(&acrylic),
+            "浮窗底要由 Windows Acrylic 实时模糊后面的窗口内容"
         );
     }
 }

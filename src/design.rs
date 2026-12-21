@@ -2268,4 +2268,24 @@ mod tests {
         assert!(icon("no-such-icon").contains("<svg"));
         assert!(icon("gear").contains("<circle"));
     }
+
+    #[test]
+    fn floating_windows_leave_their_background_to_native_acrylic() {
+        let transparent_body = [
+            "body:has(> .panel-page), body:has(> .selection-bar) { background: transparent; }",
+        ]
+        .concat();
+        assert!(
+            CSS.contains(&transparent_body),
+            "浮窗页面不能铺满不透明底色，否则系统模糊会被盖住"
+        );
+        assert!(
+            CSS.contains("--float-glass:"),
+            "浮窗需要独立于普通卡片的轻薄半透明染色层"
+        );
+        assert!(
+            CSS.matches("background: var(--float-glass);").count() >= 2,
+            "小窗和划词工具条都要使用浮窗染色层"
+        );
+    }
 }

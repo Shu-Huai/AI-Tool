@@ -46,6 +46,8 @@
   /* 玻璃 */
   --glass: light-dark(rgba(255, 255, 255, .62), rgba(21, 24, 47, .58));
   --glass-strong: light-dark(rgba(255, 255, 255, .82), rgba(26, 29, 56, .78));
+  /* 浮窗底下是系统 Acrylic，只叠轻薄染色，给后面的窗口内容留出透出来的余地。 */
+  --float-glass: light-dark(rgba(248, 250, 255, .64), rgba(18, 21, 42, .60));
   --glass-border: light-dark(rgba(77, 68, 138, .14), rgba(255, 255, 255, .10));
   --glass-highlight: light-dark(rgba(255, 255, 255, .90), rgba(255, 255, 255, .16));
 
@@ -171,6 +173,8 @@ body {
     var(--canvas);
   background-attachment: fixed;
 }
+/* 浮窗的模糊由系统 Acrylic 提供；不透明页面底会把窗口后面的内容盖住。 */
+body:has(> .panel-page), body:has(> .selection-bar) { background: transparent; }
 
 ::selection { background: var(--selection); color: var(--ink); }
 
@@ -1287,8 +1291,7 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
   overflow: hidden;
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-sm);
-  background: var(--glass-strong);
-  backdrop-filter: blur(var(--blur-3)) saturate(140%);
+  background: var(--float-glass);
   box-shadow: var(--shadow-3), inset 0 1px 0 var(--glass-highlight);
   background-clip: padding-box;
 }
@@ -1363,8 +1366,7 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
   padding: 0 7px;
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-sm);
-  background: var(--glass-strong);
-  backdrop-filter: blur(var(--blur-2)) saturate(130%);
+  background: var(--float-glass);
   box-shadow: var(--shadow-2), inset 0 1px 0 var(--glass-highlight);
 }
 .selection-bar > .mark { width: 22px; height: 22px; border-radius: 7px; margin-right: 3px; }
