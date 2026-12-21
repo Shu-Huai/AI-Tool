@@ -920,6 +920,12 @@ fn tool_label(name: &str) -> &'static str {
         crate::chat::SEARCH_TOOL => "搜索",
         crate::chat::IMAGE_SEARCH_TOOL => "图片搜索",
         crate::chat::WEB_FETCH_TOOL => "读取网页",
+        "read" => "读取文件",
+        "write" => "写入文件",
+        "edit" => "修改文件",
+        "search" => "查找文件",
+        "list" => "查看目录",
+        "delete" => "删除文件",
         _ => "工具",
     }
 }
@@ -998,14 +1004,17 @@ fn work_chain(
                     WorkState::Done => (format!("{base}完成"), "done", design::icon("check")),
                     WorkState::Failed => (format!("{base}失败"), "failed", design::icon("close")),
                 };
-                let icon = if name == crate::chat::IMAGE_SEARCH_TOOL {
-                    "eye"
-                } else if name == crate::chat::SEARCH_TOOL {
-                    "find"
-                } else if name == crate::chat::WEB_FETCH_TOOL {
-                    "globe"
-                } else {
-                    "terminal"
+                let icon = match name.as_str() {
+                    name if name == crate::chat::IMAGE_SEARCH_TOOL => "eye",
+                    name if name == crate::chat::SEARCH_TOOL => "find",
+                    name if name == crate::chat::WEB_FETCH_TOOL => "globe",
+                    "read" => "book",
+                    "write" => "download",
+                    "edit" => "clip",
+                    "search" => "find",
+                    "list" => "folder",
+                    "delete" => "trash",
+                    _ => "terminal",
                 };
                 rows.push_str(&format!(
                     "<div class=\"work-item work-tool tool-{status_class}\" data-tool=\"{}\">\
@@ -1658,6 +1667,12 @@ mod tests {
         assert!(html.contains("data-action=\"approval-allow\" data-token=\"42\""));
         assert!(!html.contains("btn primary"), "用现有的 solid 主按钮样式：{html}");
         assert_eq!(tool_label(crate::chat::WEB_FETCH_TOOL), "读取网页");
+        assert_eq!(tool_label("read"), "读取文件");
+        assert_eq!(tool_label("write"), "写入文件");
+        assert_eq!(tool_label("edit"), "修改文件");
+        assert_eq!(tool_label("search"), "查找文件");
+        assert_eq!(tool_label("list"), "查看目录");
+        assert_eq!(tool_label("delete"), "删除文件");
     }
 
     #[test]
