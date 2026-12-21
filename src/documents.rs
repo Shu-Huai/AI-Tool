@@ -103,13 +103,21 @@ pub fn clip_read(text: &str) -> (String, bool) {
     (clipped, true)
 }
 
-/// 省略 `~` / 绝对路径在 JSON 中的转义由 serde 负责；这里统一读结果结构。
-pub fn read_ok(path: &Path, text: &str, extra: Value) -> String {
-    let (text, truncated) = clip_read(text);
+/// 从 `offset`（按字符计）开始最多返回 [`MAX_READ_CHARS`] 个字符；多页文档用
+/// 返回的 `next_offset` 续读。
+pub fn read_ok_from(path: &Path, text: &str, offset: usize, extra: Value) -> String {
+    let total_chars = text.chars().count();
+    let start = offset.min(total_chars);
+    let content: String = text.chars().skip(start).take(MAX_READ_CHARS).collect();
+    let end = start + content.chars().count();
+    let truncated = end < total_chars;
     let mut value = json!({
         "path": path.display().to_string(),
-        "content": text,
+        "content": content,
         "truncated": truncated,
+        "offset": start,
+        "total_chars": total_chars,
+        "next_offset": if truncated { Some(end) } else { None },
     });
     if let (Some(target), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
         for (key, item) in extra {
@@ -179,5 +187,26 @@ mod tests {
     fn error_json_is_a_parseable_object() {
         let parsed: Value = serde_json::from_str(&error_json("bad")).unwrap();
         assert_eq!(parsed["error"], "bad");
+    }
+
+    #[test]
+    fn read_ok_from_pages_through_long_text() {
+        let path = std::env::temp_dir().join("aitool-paging.pdf");
+        let text = "字".repeat(MAX_READ_CHARS + 5);
+        let first: Value = serde_json::from_str(&read_ok_from(&path, &text, 0, json!({}))).unwrap();
+        assert_eq!(first["content"].as_str().unwrap().chars().count(), MAX_READ_CHARS);
+        assert_eq!(first["truncated"], json!(true));
+        assert_eq!(first["offset"], json!(0));
+        assert_eq!(first["total_chars"], json!(MAX_READ_CHARS + 5));
+        assert_eq!(first["next_offset"], json!(MAX_READ_CHARS));
+        let second: Value =
+            serde_json::from_str(&read_ok_from(&path, &text, MAX_READ_CHARS, json!({}))).unwrap();
+        assert_eq!(second["content"].as_str().unwrap(), "字字字字字");
+        assert_eq!(second["truncated"], json!(false));
+        assert_eq!(second["next_offset"], Value::Null);
+        let past: Value =
+            serde_json::from_str(&read_ok_from(&path, &text, usize::MAX, json!({}))).unwrap();
+        assert_eq!(past["content"].as_str().unwrap(), "");
+        assert_eq!(past["offset"], json!(MAX_READ_CHARS + 5));
     }
 }

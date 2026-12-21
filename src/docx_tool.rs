@@ -1,7 +1,7 @@
 //! `docx` 工具：读取 / 创建 / 修改 Word 文档（纯 Rust，经 zavora-docx）。
 
 use crate::documents::{
-    check_input_file, ensure_output_available, error_json, read_ok, resolve_typed_path, Action,
+    check_input_file, ensure_output_available, error_json, read_ok_from, resolve_typed_path, Action,
 };
 use rig_core::tool::{Tool, ToolContext};
 use serde::Deserialize;
@@ -12,7 +12,7 @@ use zavora_docx::Document;
 pub const DOCX_TOOL: &str = "docx";
 
 const DESCRIPTION: &str = "读取、创建或修改用户的 Word 文档（.docx）。\
-read：返回正文的 Markdown 文本（含标题与表格）。\
+read：返回正文的 Markdown 文本（含标题与表格）；每次最多 20,000 个字符，truncated=true 时把 next_offset 作为 offset 继续读。\
 create：用 markdown 生成新文档；支持 # 标题、普通段落、- 列表与管道表格（不会覆盖已有文件，除非 overwrite=true）。\
 edit：replace 做文本替换（[{\"from\":\"旧\",\"to\":\"新\"}]），append 在文末追加一段 Markdown。\
 path 可用绝对路径，或从用户主目录开始的相对路径（~ 也表示主目录）。\
@@ -30,6 +30,8 @@ pub struct DocxArgs {
     pub append: Option<String>,
     #[serde(default)]
     pub overwrite: Option<bool>,
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -56,7 +58,9 @@ impl DocxTool {
                     return error_json(error);
                 }
                 match Document::open(&path) {
-                    Ok(doc) => read_ok(&path, &doc.to_markdown(), json!({})),
+                    Ok(doc) => {
+                        read_ok_from(&path, &doc.to_markdown(), args.offset.unwrap_or(0), json!({}))
+                    }
                     Err(error) => error_json(format!("无法读取 Word 文档：{error}")),
                 }
             }
@@ -363,6 +367,26 @@ mod tests {
             assert!(content.contains(needle), "缺少 {needle}: {content}");
         }
         assert_eq!(read["truncated"], json!(false));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn read_offset_continues_from_the_requested_character() {
+        let path = temp_path("offset");
+        let _ = run(Action::Create, &path, json!({ "markdown": "Alpha Beta Gamma Delta." }));
+        let first = run(Action::Read, &path, json!({}));
+        let full = first["content"].as_str().unwrap().to_owned();
+        let chars = full.chars().count();
+        assert!(chars > 4, "{full}");
+        let offset = chars - 4;
+        let tail = run(Action::Read, &path, json!({ "offset": offset }));
+        assert_eq!(
+            tail["content"].as_str().unwrap(),
+            full.chars().skip(offset).collect::<String>()
+        );
+        assert_eq!(tail["offset"].as_u64().unwrap() as usize, offset);
+        assert_eq!(tail["total_chars"].as_u64().unwrap() as usize, chars);
+        assert_eq!(tail["truncated"], json!(false));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

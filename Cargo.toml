@@ -51,5 +51,6 @@ zavora-docx = "0.2.0"
 umya-spreadsheet = "4.0.0-beta.1"
 pptx-rs2 = "0.5"
 pdfrs = { version = "0.2.3", default-features = false }
+pdf-extract = "0.12"
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
