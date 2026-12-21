@@ -118,6 +118,8 @@ pub fn create(app: &tauri::AppHandle, view: &'static str, login_launch: bool) ->
         .inner_size(width, height)
         .visible(false)
         .decorations(!floating)
+        // 无边框窗口的原生阴影自带一圈 1px 边框；浮窗已有 CSS 描边和圆角，再叠一层就会出现双边缘。
+        .shadow(!floating)
         .resizable(true)
         .always_on_top(floating)
         .skip_taskbar(floating)
@@ -186,4 +188,18 @@ pub fn navigate(window: &WebviewWindow, view: &'static str) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn floating_windows_disable_the_tauri_shadow() {
+        let source = include_str!("shell.rs");
+        let undecorated = [".decorations(", "!floating)"].concat();
+        let without_shadow = [".shadow(", "!floating)"].concat();
+        assert!(
+            source.contains(&undecorated) && source.contains(&without_shadow),
+            "Tauri 的无边框阴影会额外画一圈 1px 边框，浮窗只保留页面自己的描边"
+        );
+    }
 }
