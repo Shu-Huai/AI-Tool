@@ -1267,20 +1267,16 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 }
 :is(.translation-turn, .search-turn, .explain-turn) .assistant-row > .mark { display: none; }
 :is(.translation-turn, .search-turn, .explain-turn) .answer-text { min-width: 0; }
-:is(.translation-turn, .search-turn, .explain-turn) .response:has(> .response-toolbar:not(.response-toolbar-sources)) {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  column-gap: 6px;
-  align-items: start;
+:is(.translation-turn, .search-turn, .explain-turn):has(> .assistant-row > .response > .response-toolbar:not(.response-toolbar-sources)) {
+  position: relative;
+  padding-bottom: 46px;
 }
-:is(.translation-turn, .search-turn, .explain-turn) .response:has(> .response-toolbar:not(.response-toolbar-sources)) > .response-toolbar {
-  grid-column: 2;
-  grid-row: 1;
-  margin: -2px -4px 0 0;
+:is(.translation-turn, .search-turn, .explain-turn) > .assistant-row > .response > .response-toolbar:not(.response-toolbar-sources) {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  margin: 0;
 }
-:is(.translation-turn, .search-turn, .explain-turn) :is(.response:has(> .reasoning), .response:has(> .work-chain)) > :is(.reasoning, .work-chain) { grid-column: 1 / -1; }
-:is(.translation-turn, .search-turn, .explain-turn) :is(.response:has(> .reasoning), .response:has(> .work-chain)):has(> .response-toolbar:not(.response-toolbar-sources)) > .response-toolbar { grid-row: 2; }
-:is(.translation-turn, .search-turn, .explain-turn) .reply-note { grid-column: 1 / -1; }
 
 /* ---------- 浮窗与浮条 ---------- */
 

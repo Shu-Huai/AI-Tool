@@ -2981,6 +2981,7 @@ mod webview_tests {
           const [first,second]=turns;
           const copy=first.querySelector('[data-action=copy]').getBoundingClientRect();
           const answer=first.querySelector('.answer-text').getBoundingClientRect();
+          const card=first.getBoundingClientRect();
           const feed=document.getElementById('float-body');
           const original=second.querySelector('details.translation-source');
           if(!original) return fail('missing source disclosure');
@@ -2988,8 +2989,11 @@ mod webview_tests {
           if(first.querySelector('.translation-direction').textContent!=='中文 译为 英语' ||
             second.querySelector('.translation-direction').textContent!=='自动识别 译为 简体中文' ||
             document.querySelector('#target').value!=='auto') return fail('initial language labels');
-          if(copy.width<=0 || Math.abs(copy.top-answer.top)>3 || answer.right>copy.left)
-            return fail('copy alignment '+JSON.stringify([copy.top,answer.top,answer.right,copy.left]));
+          const rightGap=card.right-copy.right, bottomGap=card.bottom-copy.bottom;
+          if(copy.width<=0 || copy.height<=0 || rightGap<8 || rightGap>12 || bottomGap<8 || bottomGap>12 ||
+            copy.top<answer.bottom+4 || copy.left<card.left || copy.bottom>card.bottom)
+            return fail('copy corner '+JSON.stringify({{rightGap,bottomGap,copyTop:copy.top,answerBottom:answer.bottom,
+              cardRight:card.right,cardBottom:card.bottom}}));
           if(feed.scrollWidth>feed.clientWidth+1)
             return fail('translation overflow '+JSON.stringify([feed.scrollWidth,feed.clientWidth]));
           const editor=document.getElementById('draft');
