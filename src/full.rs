@@ -96,6 +96,8 @@ pub fn open_at(app: &App, session_id: Option<&str>) -> bool {
             show(app, "新建会话", &design::welcome());
             let on = app.pending_thinking("full").unwrap_or(true);
             app.full.run_script(&format!("window.setThinking({on});"));
+            let permission = app.pending_permission("full").unwrap_or_default();
+            app.apply_permission_script("full", permission);
             render_history(app);
         }
     }
@@ -139,6 +141,7 @@ pub fn settle(app: &App, id: &str) {
 }
 
 fn draw_session(app: &App, id: &str, navigate: bool) {
+    app.clear_pending_permission("full");
     // 生成中的会话必须整段读：流式重画按轮取下标，缺了前面的消息会错位。
     // 已经结束的会话只读会话头和最后几段，往前的留给上滚。
     let (loaded, before) = {
@@ -170,6 +173,7 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
         app.full.session.replace(None);
         app.full.before.replace(None);
         set_running(app, false);
+        app.apply_permission_script("full", vault::ToolPermission::Auto);
         show(app, "会话不见了", r#"<p class="notice">本地已找不到该会话。</p>"#);
         render_history(app);
         return;
@@ -192,6 +196,7 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
     }
     let title = session_title(&session);
     let thinking = session.thinking.unwrap_or(true);
+    let permission = session.tool_permission.unwrap_or_default();
     let running = current_transcript.is_some();
     let html = current_transcript.unwrap_or_else(|| transcript_html(&session, None));
     app.full.current.replace(Some(session.id.clone()));
@@ -205,6 +210,7 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
     let more = app.full.before.borrow().is_some();
     app.full.run_script(&format!("window.setOlder({more});"));
     app.full.run_script(&format!("window.setThinking({thinking});"));
+    app.apply_permission_script("full", permission);
     set_running(app, running);
     render_history(app);
 }
@@ -273,6 +279,7 @@ pub fn update_references(app: &App, run: u64, references: &[vault::Reference]) {
 /// 清空右栏，回到「新建会话」。
 pub fn new_session(app: &App) {
     app.clear_pending_thinking("full");
+    app.clear_pending_permission("full");
     app.full.current.replace(None);
     app.full.session.replace(None);
     app.full.before.replace(None);
@@ -280,6 +287,7 @@ pub fn new_session(app: &App) {
     set_running(app, false);
     show(app, "新建会话", &design::welcome());
     app.full.run_script("window.setThinking(true);");
+    app.apply_permission_script("full", vault::ToolPermission::Auto);
     render_history(app);
     app.full.run_script("document.getElementById('draft').focus();");
 }
@@ -354,6 +362,17 @@ pub fn handle(app: &App, message: &serde_json::Value) {
         Some("thinking") => {
             app.set_thinking("full", message["on"].as_bool().unwrap_or(false));
         }
+        Some("tool-permission") => match message["value"]
+            .as_str()
+            .and_then(vault::ToolPermission::parse)
+        {
+            Some(permission) => {
+                app.set_tool_permission("full", permission);
+            }
+            None => {
+                app.reapply_tool_permission("full");
+            }
+        },
         Some("approval") => {
             let token = message["token"].as_u64().unwrap_or(0);
             let allow = message["allow"].as_bool().unwrap_or(false);

@@ -107,6 +107,7 @@ pub fn chat_page(page: &ChatPage<'_>) -> String {
 }
 
 /// 完整窗口的思考按钮初始状态由会话决定（新会话默认开启）。旧调用方按自动审批展示。
+#[cfg(test)]
 pub fn chat_page_with_thinking(page: &ChatPage<'_>, thinking: bool) -> String {
     chat_page_with_state(page, thinking, ToolPermission::Auto)
 }
@@ -729,6 +730,7 @@ pub fn panel_page(page: &PanelPage<'_>) -> String {
 }
 
 /// 小窗的思考按钮初始状态：新会话默认关闭，旧会话有记录时以会话为准。旧调用方按自动审批展示。
+#[cfg(test)]
 pub fn panel_page_with_thinking(page: &PanelPage<'_>, thinking: bool) -> String {
     panel_page_with_state(page, thinking, ToolPermission::Auto)
 }

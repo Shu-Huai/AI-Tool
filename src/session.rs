@@ -33,6 +33,7 @@ pub fn title(text: &str) -> String {
 /// 顺序是「先定本轮 `run_id`，再追加用户消息」：`vault.append` 用会话当前的
 /// `run.run_id` 给消息盖章，先追加再开跑会让本轮的用户消息带上上一轮的 id。
 /// 把开跑合进来而不是留给调用方，是为了让写错顺序的调用不可能出现。
+#[cfg(test)]
 pub fn begin(
     vault: &mut Vault,
     entry: Entry,
@@ -46,6 +47,7 @@ pub fn begin(
 
 /// 与 `begin` 相同，但新建会话时可以带上窗口的默认思考开关。
 /// 续到旧会话时保持旧会话自己的设置，不用这次的窗口默认去改它。
+#[cfg(test)]
 pub fn begin_with_thinking(
     vault: &mut Vault,
     entry: Entry,
