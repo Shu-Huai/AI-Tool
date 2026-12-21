@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "AI Tool",
+  "version": "0.3.0",
+  "identifier": "com.shuhuai.ai-tool",
+  "mainBinaryName": "selection-spike",
+  "build": {
+    "frontendDist": "assets/tauri"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["assets/app.ico"]
+  }
+}

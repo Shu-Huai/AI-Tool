@@ -6,24 +6,24 @@
 //! 与两个小窗的差别：完整窗口是正常激活的普通窗口，关闭只隐藏；
 //! 从历史点开一个会话只建立订阅，不重新发起生成；继续输入续在同一个会话上。
 
-use super::{build_view, create_window, place_process_window, App, ViewScripts, CLASS};
+use super::{App, ViewScripts};
+use crate::shell;
 use crate::design::{self, ChatPage};
 use crate::selection;
 use crate::vault::{self, Entry, Role, RunPhase, Session, SessionSummary, TurnMode};
 use std::cell::{Cell, RefCell};
-use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// 完整窗口的初始逻辑尺寸：原型里窗口宽 1120，左栏 242。
-const SIZE: (i32, i32) = (1120, 760);
+pub(super) const SIZE: (i32, i32) = (1120, 760);
 
 /// 完整窗口本体：一个窗口 + 一层 WebView。没有原生 `EDIT` 兜底——
 /// 这里的画面（历史列表 + 分栏）没有纯文本等价物，起不来就直接报错。
 pub struct Full {
     window: Cell<HWND>,
-    view: RefCell<Option<wry::WebView>>,
+    view: RefCell<Option<tauri::WebviewWindow>>,
     /// 页面文档加载完成前排队的脚本。
     scripts: ViewScripts,
     /// 右侧当前打开的是哪个会话。
@@ -35,10 +35,10 @@ pub struct Full {
 }
 
 impl Full {
-    pub fn new() -> Self {
+    pub fn new(window: tauri::WebviewWindow) -> Self {
         Self {
-            window: Cell::new(null_mut()),
-            view: RefCell::new(None),
+            window: Cell::new(shell::window_handle(&window)),
+            view: RefCell::new(Some(window)),
             scripts: ViewScripts::default(),
             current: RefCell::new(None),
             session: RefCell::new(None),
@@ -61,7 +61,7 @@ impl Full {
             return;
         };
         if self.scripts.push(script.to_owned()) {
-            let _ = view.evaluate_script(script);
+            let _ = view.eval(script);
         }
     }
 
@@ -73,7 +73,7 @@ impl Full {
             return;
         };
         for script in pending {
-            let _ = view.evaluate_script(&script);
+            let _ = view.eval(&script);
         }
     }
 }
@@ -85,10 +85,8 @@ pub fn open(app: &App) -> bool {
 
 pub fn open_at(app: &App, session_id: Option<&str>) -> bool {
     let full = &app.full;
-    unsafe {
-        if full.window.get().is_null() && !create(app) {
-            return false;
-        }
+    if full.window.get().is_null() {
+        return false;
     }
     let previous = full.current.borrow().clone();
     let current = session_id.map(str::to_owned).or_else(|| previous.clone());
@@ -389,52 +387,11 @@ pub fn notice(app: &App, text: &str) {
     app.full.run_script(&format!("window.setNotice({literal});"));
 }
 
-/// 窗口尺寸变了或换屏了，把渲染层贴回客户区。
-pub fn layout(app: &App) {
-    let full = &app.full;
-    unsafe {
-        let window = full.window.get();
-        if window.is_null() {
-            return;
-        }
-        let slot = full.view.borrow();
-        let Some(view) = slot.as_ref() else {
-            return;
-        };
-        let mut client = RECT::default();
-        GetClientRect(window, &mut client);
-        let _ = view.set_bounds(wry::Rect {
-            position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(0, 0)),
-            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(
-                client.right.max(1) as u32,
-                client.bottom.max(1) as u32,
-            )),
-        });
-    }
-}
+/// Tauri 窗口由 WebView 自己铺满，不再需要按客户区贴边。
+pub fn layout(_app: &App) {}
 
-/// 建窗口并挂上渲染层。渲染层起不来时给出可诊断的提示，不留白屏。
-unsafe fn create(app: &App) -> bool {
-    let window = match create_window(
-        0,
-        CLASS,
-        "AI Tool",
-        WS_OVERLAPPEDWINDOW,
-        [CW_USEDEFAULT, CW_USEDEFAULT, 1, 1],
-        null_mut(),
-    ) {
-        Ok(window) => window,
-        Err(error) => {
-            selection::diagnostic(&format!("完整窗口建不出来：{error}"));
-            return false;
-        }
-    };
-    // 窗口建出来才知道它在哪块屏；先按逻辑尺寸放大再居中。
-    place_process_window(window, SIZE);
-    // 标题栏也按界面的浅色处理，否则深色标题挂在浅色页面上很跳。
-    app.painter.apply_title_bar(window);
-    let mut client = RECT::default();
-    GetClientRect(window, &mut client);
+/// setup 里装好 App 之后，把完整窗口的初始页面挂上（页面表 → 导航 → 等 on_page_load 回放脚本）。
+pub(super) fn mount(app: &App) {
     let history = history_html(
         &sessions_page(app, 0, HISTORY_BATCH).sessions,
         None,
@@ -450,29 +407,9 @@ unsafe fn create(app: &App) -> bool {
         hint: &hint,
     });
     app.full.scripts.reset();
-    match build_view(window, &html, client.right, client.bottom, "full") {
-        Ok(view) => {
-            *app.full.view.borrow_mut() = Some(view);
-            app.full.window.set(window);
-            true
-        }
-        Err(error) => {
-            let runtime = match wry::webview_version() {
-                Ok(version) => format!("已检测到 WebView2 {version}。"),
-                Err(error) => format!("无法检测到 WebView2 运行时。检测错误：{error}"),
-            };
-            let text = super::wide(&format!(
-                "完整窗口初始化失败。{runtime}\n\n初始化错误：{error}"
-            ));
-            MessageBoxW(
-                null_mut(),
-                text.as_ptr(),
-                super::wide("完整窗口无法显示").as_ptr(),
-                MB_ICONERROR | MB_OK,
-            );
-            DestroyWindow(window);
-            false
-        }
+    shell::set_page("full", &html);
+    if let Some(view) = app.full.view.borrow().as_ref() {
+        shell::navigate(view, "full");
     }
 }
 

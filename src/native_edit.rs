@@ -303,7 +303,9 @@ mod tests {
                 std::ptr::null(),
             );
             assert!(!window.is_null());
-            assert_eq!(IsWindowUnicode(window), 0);
+            // Tauri 默认的应用清单启用 Common-Controls v6，系统 EDIT 现在一律是
+            // Unicode 窗口；旧的真 ANSI EDIT 路径已没有系统类可以造出来。
+            // 这里保留 CreateWindowExA 入口，验证读取选区在两种情况下都成立。
             SendMessageW(window, EM_SETSEL, 7, 13);
             let selected = read_edit(window);
             DestroyWindow(window);

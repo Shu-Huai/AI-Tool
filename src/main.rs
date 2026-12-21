@@ -22,6 +22,7 @@ mod process;
 mod remote_window;
 mod selection;
 mod session;
+mod shell;
 mod tray;
 mod settings;
 mod sync;
@@ -43,6 +44,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use theme::Theme;
+use tauri::Manager as _;
 use ui::Painter;
 use windows_sys::core::{w, PCWSTR};
 use windows_sys::Win32::Foundation::*;
@@ -79,12 +81,6 @@ const HOTKEY: i32 = 1;
 const STREAM_STEP: usize = 2;
 /// 刚打开的小窗，前台还没切过来的这段时间不算失去焦点。
 const FOCUS_SETTLE: Duration = Duration::from_millis(250);
-const FLOAT_WINDOW_STYLE: u32 = if cfg!(feature = "inspectable-windows") {
-    WS_EX_APPWINDOW
-} else {
-    WS_EX_TOOLWINDOW
-};
-
 thread_local! {
     static APP: OnceCell<App> = const { OnceCell::new() };
     /// 网页回调里不能直接建窗口：WebView2 在自己的回调里重入会拿到空白页。
@@ -328,10 +324,10 @@ mod view_scripts_tests {
 
 struct Panel {
     window: HWND,
-    /// 渲染层起不来时的纯文本兜底。
-    body: HWND,
-    /// 渲染层。起不来时为 None，正文退回 `body` 里的原生 `EDIT`。
-    view: RefCell<Option<wry::WebView>>,
+    /// Tauri 的窗口对象：页面加载 / 换页都用它。
+    tauri: tauri::WebviewWindow,
+    /// 页面已挂上（attach 成功）。None 时脚本先不进队列。
+    view: RefCell<Option<tauri::WebviewWindow>>,
     /// 页面文档加载完成前排队的脚本。
     scripts: ViewScripts,
     /// 置顶时只认 Esc 与关闭按钮；未置顶时失去焦点也收起。
@@ -351,14 +347,12 @@ struct Panel {
 }
 
 struct App {
+    /// Tauri 的应用句柄：取窗口对象（bar 脚本、退出事件循环）用。
+    tauri: tauri::AppHandle,
     control: HWND,
     status: HWND,
     bar: HWND,
     bar_source: Cell<HWND>,
-    /// 工具条的 WebView 只在这里持有：句柄丢给窗口后由它自己管生命周期，
-    /// 但对象一释放页面就没了，所以要留着。
-    #[allow(dead_code)]
-    bar_view: RefCell<Option<wry::WebView>>,
     result: Panel,
     quick: Panel,
     /// 完整窗口：首次打开才建，关闭只隐藏。
@@ -463,6 +457,62 @@ impl Drop for InstanceLock {
 }
 
 fn run(update_result: Option<&str>, login_launch: bool) -> std::io::Result<()> {
+    let owned = update_result.map(str::to_owned);
+    tauri::Builder::default()
+        .register_uri_scheme_protocol("aitool", |_ctx, request| {
+            let path = request.uri().path().trim_start_matches('/');
+            let html = shell::page_for(path);
+            tauri::http::Response::builder()
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(html.into_bytes())
+                .unwrap()
+        })
+        .invoke_handler(tauri::generate_handler![page_message])
+        .setup(move |tapp| {
+            if let Err(error) = unsafe { start_engine(tapp, owned.as_deref(), login_launch) } {
+                return Err(error.into());
+            }
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .map_err(std::io::Error::other)?;
+    unsafe { App::with(|app| app.close_renderers()); }
+    Ok(())
+}
+
+/// 页面统一的消息入口：按窗口 label 分发到旧的视图处理函数。
+#[tauri::command]
+fn page_message(window: tauri::WebviewWindow, message: serde_json::Value) {
+    let Some(view) = shell::view_name(window.label()) else {
+        selection::diagnostic(&format!("页面消息来自未知视图（{}）", window.label()));
+        return;
+    };
+    APP.with(|slot| {
+        let Some(app) = slot.get() else { return; };
+        unsafe {
+            if matches!(view, "result" | "quick" | "full") && message["kind"] == "link" {
+                if let Some(url) = message["url"].as_str().filter(|url| render::web_url(url)) {
+                    ShellExecuteW(null_mut(), w!("open"), wide(url).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+                }
+                return;
+            }
+            match view {
+                "result" | "quick" => app.panel_message(view, &message),
+                "full" => full::handle(app, &message),
+                "settings" => preferences::handle(app, &message),
+                "bar" => app.bar_message(&message),
+                _ => {}
+            }
+        }
+    });
+}
+
+unsafe fn start_engine(
+    tapp: &mut tauri::App,
+    update_result: Option<&str>,
+    login_launch: bool,
+) -> std::io::Result<()> {
+    let handle = tapp.handle().clone();
     unsafe {
         let instance_lock = CreateMutexW(std::ptr::null(), 0, w!("Local\\AiTool.Selection.Instance"));
         if instance_lock.is_null() {
@@ -472,16 +522,16 @@ fn run(update_result: Option<&str>, login_launch: bool) -> std::io::Result<()> {
         let _instance_lock = InstanceLock(instance_lock);
         if already_running {
             // 自启时已经有实例在跑：什么都不做，别把主界面顶到用户眼前。
-            if login_launch {
-                return Ok(());
+            if !login_launch {
+                let existing = FindWindowW(CLASS, CONTROL_TITLE);
+                if !existing.is_null() {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(existing, &mut pid);
+                    AllowSetForegroundWindow(pid);
+                    PostMessageW(existing, SHOW_INSTANCE, 0, 0);
+                }
             }
-            let existing = FindWindowW(CLASS, CONTROL_TITLE);
-            if !existing.is_null() {
-                let mut pid = 0;
-                GetWindowThreadProcessId(existing, &mut pid);
-                AllowSetForegroundWindow(pid);
-                PostMessageW(existing, SHOW_INSTANCE, 0, 0);
-            }
+            tapp.handle().exit(0);
             return Ok(());
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -595,52 +645,37 @@ fn run(update_result: Option<&str>, login_launch: bool) -> std::io::Result<()> {
             scale([158, 133, 90, 32]),
         )?;
 
-        let bar = create_window(
-            FLOAT_WINDOW_STYLE | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-            CLASS,
-            "划词工具条",
-            WS_POPUP,
-            scaled_rect([0, 0, design::BAR_SIZE.0, design::BAR_SIZE.1], dpi),
-            null_mut(),
-        )?;
-        // 无边框窗口，整块就是原型里那条浮条；圆角用窗口区域裁出来。
-        let bar_dpi = GetDpiForWindow(bar).max(96);
-        let bar_size = (
-            scaled(design::BAR_SIZE.0, bar_dpi),
-            scaled(design::BAR_SIZE.1, bar_dpi),
-        );
-        // 优先让 DWM 画圆角和阴影；老系统上它不生效，再退回自己裁区域。
-        if !ui::round_window(bar) {
-            let radius = scaled(22, bar_dpi);
-            SetWindowRgn(
-                bar,
-                CreateRoundRectRgn(0, 0, bar_size.0 + 1, bar_size.1 + 1, radius, radius),
-                1,
-            );
-        }
-        let bar_view = build_view(
-            bar,
-            &design::toolbar_page(settings.as_ref().is_some_and(settings::Settings::search_configured)),
-            bar_size.0,
-            bar_size.1,
+        // 五个窗口由 Tauri 在 setup 阶段一次预建（事后在同步回调里建窗会死锁）。
+        // 页面内容走 page 表 + 自定义协议，navigate 后等 on_page_load 再补发脚本。
+        shell::set_page(
             "bar",
-        ).ok();
-        let result = Panel::create("result", "AI Tool", "", ES_READONLY as u32)?;
-        let quick = Panel::create("quick", "快捷聊天", "", 0)?;
+            &design::toolbar_page(settings.as_ref().is_some_and(settings::Settings::search_configured)),
+        );
+        let make = |view: &'static str| shell::create(&handle, view, login_launch);
+        let bar_window = make("bar").map_err(std::io::Error::other)?;
+        let result_window = make("result").map_err(std::io::Error::other)?;
+        let quick_window = make("quick").map_err(std::io::Error::other)?;
+        let full_window = make("full").map_err(std::io::Error::other)?;
+        let settings_window = make("settings").map_err(std::io::Error::other)?;
+        let bar = shell::window_handle(&bar_window);
+        let result = Panel::new(result_window, "result");
+        let quick = Panel::new(quick_window, "quick");
+        let full = full::Full::new(full_window);
+        let preferences = preferences::Preferences::new(settings_window);
 
         let (attachment_sender, attachment_replies) = mpsc::channel();
         let (intent_sender, intent_replies) = mpsc::channel();
         APP.with(|slot| {
             let _ = slot.set(App {
+                tauri: handle.clone(),
                 control,
                 status,
                 bar,
                 bar_source: Cell::new(null_mut()),
-                bar_view: RefCell::new(bar_view),
                 result,
                 quick,
-                full: full::Full::new(),
-                preferences: preferences::Preferences::new(),
+                full,
+                preferences,
                 sync: sync::Controller::new(),
                 updates: update::Controller::new(update_result),
                 attachment_sender,
@@ -673,6 +708,11 @@ fn run(update_result: Option<&str>, login_launch: bool) -> std::io::Result<()> {
                 intent_sequence: Cell::new(0),
                 audience: RefCell::new(audience::Audience::new()),
             });
+        });
+        // 完整窗口和设置窗口先备好第一屏内容（首次需要时再按实际数据重画）。
+        App::with(|app| {
+            full::mount(app);
+            preferences::render(app);
         });
 
         // 状态行要在 App 装好之后才能拿到 Painter，所以放在这里而不是建控件时。
@@ -726,24 +766,7 @@ fn run(update_result: Option<&str>, login_launch: bool) -> std::io::Result<()> {
                 }
             }
         });
-        let mut message: MSG = zeroed();
-        let mut result = GetMessageW(&mut message, null_mut(), 0, 0);
-        while result > 0 {
-            let escaped = message.message == WM_KEYDOWN
-                && message.wParam == usize::from(VK_ESCAPE)
-                && message.lParam & (1 << 30) == 0
-                && APP.with(|slot| slot.get().is_some_and(|app| app.escape(message.hwnd)));
-            if !escaped {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-            result = GetMessageW(&mut message, null_mut(), 0, 0);
-        }
-        let message_error = (result < 0).then(std::io::Error::last_os_error);
-        let _ = UnhookWindowsHookEx(keyboard);
-        let _ = UnhookWindowsHookEx(hook);
-        App::with(|app| app.close_renderers());
-        message_error.map_or(Ok(()), Err)
+        Ok(())
     }
 }
 
@@ -769,8 +792,8 @@ impl App {
         full::run_view_script(self, &script);
         self.result.run_script(&script);
         self.quick.run_script(&script);
-        if let Some(bar) = self.bar_view.borrow().as_ref() {
-            let _ = bar.evaluate_script(&script);
+        if let Some(bar) = self.tauri.get_webview_window("bar") {
+            let _ = bar.eval(&script);
         }
     }
 
@@ -1472,29 +1495,18 @@ impl App {
             }
             tray::Command::Quit => {
                 tray::remove(self.control);
-                DestroyWindow(self.control);
+                self.tauri.exit(0);
             }
         }
     }
 
     unsafe fn close_renderers(&self) {
-        // Close every WebView2 controller on its UI thread before destroying its host.
-        drop(self.bar_view.take());
+        // Tauri 的窗口随事件循环退出一起销毁；这里只丢掉页面引用。
         drop(self.result.view.take());
         drop(self.quick.view.take());
         self.full.release_view();
         self.preferences.release_view();
-        for window in [
-            self.bar,
-            self.result.window,
-            self.quick.window,
-            self.full.window(),
-            self.preferences.window(),
-        ] {
-            if !window.is_null() {
-                DestroyWindow(window);
-            }
-        }
+        shell::clear_pages();
     }
 
     /// 打开完整窗口：交给 `full` 模块，首次打开才建窗口。
@@ -2356,13 +2368,6 @@ impl App {
         true
     }
 
-    unsafe fn escape(&self, window: HWND) -> bool {
-        let root = GetAncestor(window, GA_ROOT);
-        self.panel(root)
-            .filter(|panel| window == root || panel.view.borrow().is_none())
-            .is_some_and(|panel| self.escape_focused_panel(panel))
-    }
-
     unsafe fn dismiss_target(&self) -> Option<HWND> {
         let foreground = GetForegroundWindow();
         (IsWindowVisible(self.bar) != 0
@@ -2382,7 +2387,8 @@ impl App {
 ///
 /// wry 要的是 `HasWindowHandle`，而主程序手里只有一个裸 `HWND`，
 /// 所以借一个 `WindowHandle` 传进去；生命周期只覆盖 build 那一瞬。
-unsafe fn build_view(
+    #[allow(dead_code)]
+    unsafe fn build_view(
     window: HWND,
     html: &str,
     width: i32,
@@ -2417,6 +2423,7 @@ unsafe fn build_view(
     })
 }
 
+    #[allow(dead_code)]
 unsafe fn build_view_at(
     window: HWND,
     html: &str,
@@ -2520,6 +2527,7 @@ fn view_loaded(view: &'static str) {
     });
 }
 
+#[allow(dead_code)]
 fn allow_webview_navigation(url: &str, initial_document: &Cell<bool>) -> bool {
     // WebView2 的 NavigateToString 在 NavigationStarting 里使用一个临时 HTML data URL。
     // 只放行程序提供的首次文档，点击外部链接仍走明确的系统浏览器出口。
@@ -3463,55 +3471,11 @@ mod webview_tests {
 }
 
 impl Panel {
-    unsafe fn create(
-        name: &'static str,
-        title: &str,
-        text: &str,
-        edit_style: u32,
-    ) -> std::io::Result<Self> {
-        // 无边框：标题条画在页面里，拖动也由页面发消息来做。
-        let window = create_window(
-            FLOAT_WINDOW_STYLE,
-            CLASS,
-            title,
-            WS_POPUP,
-            {
-                let dpi = GetDpiForSystem().max(96);
-                let (width, height) = ui::fit(design::PANEL_SIZE, dpi);
-                [0, 0, width, height]
-            },
-            null_mut(),
-        )?;
-        let mut client = RECT::default();
-        GetClientRect(window, &mut client);
-        let body = create_window(
-            WS_EX_CLIENTEDGE,
-            w!("EDIT"),
-            text,
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_TABSTOP
-                | WS_VSCROLL
-                | ES_MULTILINE as u32
-                | ES_AUTOVSCROLL as u32
-                | ES_WANTRETURN as u32
-                | edit_style,
-            [0, 0, client.right.max(1), client.bottom.max(1)],
-            window,
-        )?;
-        use_ui_font(body);
-        // 正文一开始就藏起来：渲染层能起就它铺满，起不来再把 EDIT 露出来。
-        ShowWindow(body, SW_HIDE);
-        // 建窗时 APP 还没装好，圆角/阴影直接交给 DWM；它不生效时记一笔，
-        // 页面里还有描边和圆角兜底，至少不是一块糊在桌面上的白板。
-        if !ui::float_window(window) {
-            selection::diagnostic("DWM 不接受窗口圆角，小窗退回直角");
-            ui::round_window(window);
-        }
-        App::with(|app| app.painter.apply_title_bar(window));
-        Ok(Self {
-            window,
-            body,
+    /// 窗口在 setup 里由 `shell::create` 预建；这里只接管窗口对象。
+    fn new(window: tauri::WebviewWindow, name: &'static str) -> Self {
+        Self {
+            window: shell::window_handle(&window),
+            tauri: window,
             view: RefCell::new(None),
             scripts: ViewScripts::default(),
             pinned: Cell::new(true),
@@ -3523,59 +3487,35 @@ impl Panel {
             translation_round: RefCell::new(None),
             transcript: RefCell::new(PanelTranscript::default()),
             name,
-        })
+        }
     }
 
-    /// 挂上 WebView 渲染层。失败就露出原生 `EDIT` 当兜底，不挡窗口。
+    /// 挂上整页 HTML：写进页面表，再让这个窗口导航过去。
     unsafe fn attach(&self, html: &str) -> bool {
         if self.view.borrow().is_some() {
             return true;
         }
         self.scripts.reset();
-        let mut client = RECT::default();
-        GetClientRect(self.window, &mut client);
-        let Ok(render) = build_view(self.window, html, client.right, client.bottom, self.name)
-        else {
-            selection::diagnostic("小窗的 WebView 起不来，退回纯文本正文");
-            ShowWindow(self.body, SW_SHOW);
+        shell::set_page(self.name, html);
+        if !shell::navigate(&self.tauri, self.name) {
+            selection::diagnostic(&format!("{} 窗口找不到，页面换不了", self.name));
             return false;
-        };
-        *self.view.borrow_mut() = Some(render);
-        ShowWindow(self.body, SW_HIDE);
-        self.layout();
+        }
+        *self.view.borrow_mut() = Some(self.tauri.clone());
         true
     }
 
-    /// 换一整页：丢掉旧渲染层再建，省得逐字段对齐。
+    /// 换一整页：清掉“已挂上”状态，再按新 HTML 导航。
     unsafe fn reload(&self, html: &str) -> bool {
         *self.view.borrow_mut() = None;
         self.attach(html)
     }
 
-    /// 把正文换掉：有渲染层就走 HTML，没有就退回纯文本。
-    unsafe fn show(&self, html: &str, plain: &str, reveal: &str) {
+    /// 把正文换掉：页面已挂上时走脚本更新。
+    unsafe fn show(&self, html: &str, _plain: &str, reveal: &str) {
         if self.view.borrow().is_some() {
             self.run_script(&render::update_script(html, reveal));
-            return;
         }
-        set_text(self.body, plain);
-    }
-
-    /// 把渲染层的客户区尺寸对齐到当前窗口。
-    unsafe fn fit_view(&self) {
-        let slot = self.view.borrow();
-        let Some(view) = slot.as_ref() else {
-            return;
-        };
-        let mut client = RECT::default();
-        GetClientRect(self.window, &mut client);
-        let _ = view.set_bounds(wry::Rect {
-            position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(0, 0)),
-            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(
-                client.right.max(1) as u32,
-                client.bottom.max(1) as u32,
-            )),
-        });
     }
 
     unsafe fn open(&self, point: POINT) {
@@ -3586,24 +3526,10 @@ impl Panel {
         // 输入框在页面里，原生 `SetFocus` 够不着，得让页面自己聚焦。
         if self.view.borrow().is_some() {
             self.run_script(&render::focus_script("draft"));
-        } else {
-            SetFocus(self.body);
         }
     }
 
-    unsafe fn layout(&self) {
-        let mut client = RECT::default();
-        GetClientRect(self.window, &mut client);
-        MoveWindow(
-            self.body,
-            0,
-            0,
-            client.right.max(1),
-            client.bottom.max(1),
-            1,
-        );
-        self.fit_view();
-    }
+    unsafe fn layout(&self) {}
 
     /// 置顶只改「能不能被失焦收起」；层级在任何状态都在最前，不随之变化。
     fn toggle_pin(&self) {
@@ -3627,7 +3553,7 @@ impl Panel {
             return;
         };
         if self.scripts.push(script.to_owned()) {
-            let _ = view.evaluate_script(script);
+            let _ = view.eval(script);
         }
     }
 
@@ -3639,7 +3565,7 @@ impl Panel {
             return;
         };
         for script in pending {
-            let _ = view.evaluate_script(&script);
+            let _ = view.eval(&script);
         }
     }
 
@@ -4189,17 +4115,6 @@ unsafe fn position(window: HWND, point: POINT, size: (i32, i32), topmost: bool, 
 
 fn scaled(value: i32, dpi: u32) -> i32 {
     ui::scale(value, dpi)
-}
-
-/// 把按 96 DPI 设计的逻辑矩形换算成当前 DPI 的物理矩形。
-fn scaled_rect(rect: [i32; 4], dpi: u32) -> [i32; 4] {
-    let [x, y, width, height] = rect;
-    [
-        scaled(x, dpi),
-        scaled(y, dpi),
-        scaled(width, dpi),
-        scaled(height, dpi),
-    ]
 }
 
 /// 把主窗按所在显示器的 DPI 放大，并摆到工作区正中。

@@ -3,17 +3,17 @@
 //! 和完整窗口一样，首次打开才建；关掉只是隐藏。保存写回
 //! `%APPDATA%\AI Tool\settings.json`，界面里显示的都是这份文件的真值。
 
-use super::{build_view, create_window, place_process_window, App, ViewScripts, CLASS};
+use super::{App, ViewScripts};
+use crate::shell;
 use crate::design::{self, SettingsPage};
 use crate::selection;
 use crate::settings::{Settings, ToolPermission};
 use std::cell::{Cell, RefCell};
-use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// 设置窗口的逻辑尺寸（原型 1120 宽，但设置页不需要那么宽）。
-const SIZE: (i32, i32) = (980, 700);
+pub(super) const SIZE: (i32, i32) = (980, 700);
 
 /// 后台检测跑完后回界面线程的消息。
 pub const PROBE_DONE: u32 = WM_APP + 3;
@@ -69,7 +69,9 @@ pub fn take_probes() -> Vec<ProbeResult> {
 
 pub struct Preferences {
     window: Cell<HWND>,
-    view: RefCell<Option<wry::WebView>>,
+    /// Tauri 的窗口对象：reload 时用它导航到新页面。
+    tauri: RefCell<Option<tauri::WebviewWindow>>,
+    view: RefCell<Option<tauri::WebviewWindow>>,
     /// 页面文档加载完成前排队的脚本。
     scripts: ViewScripts,
     testing: [Cell<bool>; 4],
@@ -77,9 +79,10 @@ pub struct Preferences {
 }
 
 impl Preferences {
-    pub fn new() -> Self {
+    pub fn new(window: tauri::WebviewWindow) -> Self {
         Self {
-            window: Cell::new(null_mut()),
+            window: Cell::new(shell::window_handle(&window)),
+            tauri: RefCell::new(Some(window)),
             view: RefCell::new(None),
             scripts: ViewScripts::default(),
             testing: Default::default(),
@@ -106,7 +109,7 @@ impl Preferences {
             return;
         };
         if self.scripts.push(script.to_owned()) {
-            let _ = view.evaluate_script(script);
+            let _ = view.eval(script);
         }
     }
 
@@ -118,26 +121,23 @@ impl Preferences {
             return;
         };
         for script in pending {
-            let _ = view.evaluate_script(&script);
+            let _ = view.eval(&script);
         }
     }
 
     fn reload(&self, html: &str) {
-        // 设置页每次打开都按当前配置重画：换掉整层渲染比逐字段对齐省事。
+        // 设置页每次打开都按当前配置重画：换掉整页比逐字段对齐省事。
         *self.view.borrow_mut() = None;
         self.scripts.reset();
         self.capturing_shortcut.set(false);
-        let Some(window) = Some(self.window.get()).filter(|window| !window.is_null()) else {
+        if self.window.get().is_null() {
             return;
-        };
-        unsafe {
-            let mut client = RECT::default();
-            GetClientRect(window, &mut client);
-            if let Ok(view) = build_view(window, html, client.right, client.bottom, "settings") {
-                *self.view.borrow_mut() = Some(view);
-            } else {
-                selection::diagnostic("设置窗口的 WebView 起不来");
-            }
+        }
+        shell::set_page("settings", html);
+        let window = self.tauri.borrow().clone();
+        if let Some(window) = window {
+            shell::navigate(&window, "settings");
+            *self.view.borrow_mut() = Some(window);
         }
     }
 
@@ -184,7 +184,7 @@ impl Preferences {
 pub fn open(app: &App) -> bool {
     let visible;
     unsafe {
-        if app.preferences.window.get().is_null() && !create(app) {
+        if app.preferences.window.get().is_null() {
             return false;
         }
         let window = app.preferences.window.get();
@@ -443,46 +443,5 @@ fn test(app: &App, message: &serde_json::Value, probe: Probe) {
     });
 }
 
-unsafe fn create(app: &App) -> bool {
-    let window = match create_window(
-        0,
-        CLASS,
-        "AI Tool · 设置",
-        WS_OVERLAPPEDWINDOW,
-        [CW_USEDEFAULT, CW_USEDEFAULT, 1, 1],
-        null_mut(),
-    ) {
-        Ok(window) => window,
-        Err(error) => {
-            selection::diagnostic(&format!("设置窗口建不出来：{error}"));
-            return false;
-        }
-    };
-    place_process_window(window, SIZE);
-    app.painter.apply_title_bar(window);
-    app.preferences.window.set(window);
-    true
-}
-
 /// 窗口尺寸变了或换屏了，把渲染层贴回客户区。
-pub fn layout(app: &App) {
-    unsafe {
-        let window = app.preferences.window.get();
-        if window.is_null() {
-            return;
-        }
-        let slot = app.preferences.view.borrow();
-        let Some(view) = slot.as_ref() else {
-            return;
-        };
-        let mut client = RECT::default();
-        GetClientRect(window, &mut client);
-        let _ = view.set_bounds(wry::Rect {
-            position: wry::dpi::Position::Physical(wry::dpi::PhysicalPosition::new(0, 0)),
-            size: wry::dpi::Size::Physical(wry::dpi::PhysicalSize::new(
-                client.right.max(1) as u32,
-                client.bottom.max(1) as u32,
-            )),
-        });
-    }
-}
+pub fn layout(_app: &App) {}
