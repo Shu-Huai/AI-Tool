@@ -2716,9 +2716,9 @@ mod webview_tests {
           dialog.close('cancel');
           const docked=composer.getBoundingClientRect().bottom>window.innerHeight-42;
           const translationShown=!!document.querySelector('.user-bubble') &&
-            !!document.querySelector('.assistant-row .mark svg') && heading.title===title &&
+            !!document.querySelector('.assistant-row .mark svg') && heading.dataset.tip===title &&
             heading.textContent.length<=29 && model.textContent==='test-model' &&
-            model.title==='provider/test-model';
+            model.dataset.tip==='provider/test-model';
           setConversation('有来源的回答',{searched},'lookup');
           const attribution=document.querySelectorAll('.lookup-label');
           const lead=document.querySelector('.sourced-reply .answer-text > p');
@@ -3021,6 +3021,113 @@ mod webview_tests {
           }} catch(error) {{ return fail(String(error)); }}
         }})()"#);
         assert_page_ready("result", &page, &ready, (320, 420));
+    }
+
+    /// 自绘提示层必须接管 title / alt，长路径要换行收在窗口内，原生提示不再出现。
+    #[test]
+    #[ignore = "需要本机 WebView2 和 Windows 消息循环"]
+    fn webview2_shows_a_custom_tooltip_for_titles_and_image_alts() {
+        let history = r#"<button class="side-row" type="button" data-history="long" title="Z:\学习资料\研究生学习资料\Weighted Prediction of Multimodal Documents for a Very Long File Name That Should Wrap Comfortably">路径历史</button><img class="tip-test-image" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" alt="DeepSeek 模型">"#;
+        let page = design::chat_page(&design::ChatPage {
+            model: "provider/test-model",
+            history,
+            title: "提示层测试",
+            conversation: "",
+            hint: "",
+        });
+        let ready = r#"(() => {
+          const row=document.querySelector('[data-history=long]');
+          const image=document.querySelector('.tip-test-image');
+          const tip=document.querySelector('.aitool-tip');
+          if(!row || !image || !tip) return JSON.stringify({row:!!row,image:!!image,tip:!!tip});
+          const state=window.__tooltipCheck||(window.__tooltipCheck={phase:'initial'});
+          const visible=tip.classList.contains('is-visible') && getComputedStyle(tip).visibility==='visible';
+          if(state.phase==='initial'){
+            const nativeLeft=document.querySelectorAll('[title]').length;
+            const initialOk=!!row.dataset.tip && row.dataset.tip.includes('Weighted Prediction of Multimodal Documents') &&
+              !row.hasAttribute('title') && row.dataset.tip.length>100 && nativeLeft===0 &&
+              image.dataset.tip==='DeepSeek 模型' && image.alt==='DeepSeek 模型' && !image.hasAttribute('title') &&
+              !visible && getComputedStyle(tip).visibility==='hidden';
+            if(!initialOk) return JSON.stringify({nativeLeft,rowTip:row.dataset.tip?.length,rowHasTitle:row.hasAttribute('title'),
+              imageTip:image.dataset.tip,alt:image.alt,visible,visibility:getComputedStyle(tip).visibility});
+            row.dispatchEvent(new PointerEvent('pointerover',{bubbles:true,relatedTarget:document.body}));
+            state.phase='row';
+            return 'waiting for the row tooltip';
+          }
+          if(state.phase==='row'){
+            if(!visible) return 'waiting for the row tooltip';
+            const rect=tip.getBoundingClientRect(), target=row.getBoundingClientRect(), style=getComputedStyle(tip);
+            const anchored=tip.dataset.placement==='top' ? rect.bottom<=target.top+.5 : rect.top>=target.bottom-.5;
+            const styled=style.position==='fixed' && style.pointerEvents==='none' &&
+              style.backgroundImage!=='none' && style.backdropFilter.includes('blur') &&
+              parseFloat(style.borderTopWidth)>=1 && style.boxShadow!=='none' &&
+              parseFloat(style.borderTopLeftRadius)>=12 && rect.width<=362;
+            const contained=rect.left>=8 && rect.right<=innerWidth-8 && rect.top>=8 &&
+              rect.bottom<=innerHeight-8 && tip.scrollWidth<=tip.clientWidth+1 && anchored;
+            if(!(tip.textContent===row.dataset.tip && styled && contained))
+              return JSON.stringify({text:tip.textContent===row.dataset.tip,styled,contained,anchored,
+                placement:tip.dataset.placement,rect:{left:rect.left,right:rect.right,top:rect.top,bottom:rect.bottom,width:rect.width},
+                target:{top:target.top,bottom:target.bottom},viewport:{w:innerWidth,h:innerHeight},
+                overflow:tip.scrollWidth-tip.clientWidth,style:{position:style.position,pointerEvents:style.pointerEvents,
+                  backgroundImage:style.backgroundImage,backdropFilter:style.backdropFilter,border:style.borderTopWidth,
+                  shadow:style.boxShadow,radius:style.borderTopLeftRadius}});
+            row.dispatchEvent(new PointerEvent('pointerout',{bubbles:true,relatedTarget:document.body}));
+            state.phase='closed';
+            return 'waiting for the row tooltip to hide';
+          }
+          if(state.phase==='closed'){
+            if(visible) return 'waiting for the row tooltip to hide';
+            image.dispatchEvent(new PointerEvent('pointerover',{bubbles:true,relatedTarget:document.body}));
+            state.phase='image';
+            return 'waiting for the image tooltip';
+          }
+          if(state.phase==='image'){
+            if(!visible) return 'waiting for the image tooltip';
+            if(tip.textContent!=='DeepSeek 模型') return 'image tip text: '+tip.textContent;
+            const probe=document.createElement('img');
+            probe.className='tip-probe';
+            probe.alt='动态添加的模型说明';
+            probe.src=image.src;
+            document.body.append(probe);
+            state.phase='dynamic';
+            return 'waiting for the image alt to sync';
+          }
+          if(state.phase==='dynamic'){
+            const probe=document.querySelector('.tip-probe');
+            if(!probe || probe.dataset.tip!=='动态添加的模型说明') return 'waiting for the image alt to sync';
+            const ok=probe.alt==='动态添加的模型说明' && !probe.hasAttribute('title');
+            return ok || 'image alt changed';
+          }
+          return 'unknown tooltip phase';
+        })()"#;
+        assert_page_ready("full", &page, ready, (760, 560));
+        let bar_ready = r#"(() => {
+          const search=document.querySelector('[data-action=search]');
+          const tip=document.querySelector('.aitool-tip');
+          if(!search || !tip) return JSON.stringify({search:!!search,tip:!!tip});
+          const state=window.__barTipCheck||(window.__barTipCheck={phase:'initial'});
+          const visible=tip.classList.contains('is-visible') && getComputedStyle(tip).visibility==='visible';
+          if(state.phase==='initial'){
+            if(!search.dataset.tip || search.hasAttribute('title') || document.querySelectorAll('[title]').length)
+              return JSON.stringify({tip:search.dataset.tip,title:search.hasAttribute('title'),
+                native:document.querySelectorAll('[title]').length});
+            search.dispatchEvent(new PointerEvent('pointerover',{bubbles:true,relatedTarget:document.body}));
+            state.phase='open';
+            return 'waiting for the compact tooltip';
+          }
+          if(state.phase==='open'){
+            if(!visible) return 'waiting for the compact tooltip';
+            const rect=tip.getBoundingClientRect();
+            const ok=tip.classList.contains('is-compact') && tip.textContent===search.dataset.tip &&
+              rect.left>=4 && rect.right<=innerWidth-4 && rect.top>=4 && rect.bottom<=innerHeight-4 &&
+              rect.width<=innerWidth-8 && rect.height<=innerHeight-8;
+            return ok || JSON.stringify({text:tip.textContent,compact:tip.classList.contains('is-compact'),
+              rect:{left:rect.left,right:rect.right,top:rect.top,bottom:rect.bottom,width:rect.width,height:rect.height},
+              viewport:{width:innerWidth,height:innerHeight}});
+          }
+          return 'unknown compact tooltip phase';
+        })()"#;
+        assert_page_ready("bar", &design::toolbar_page(false), bar_ready, (274, 38));
     }
 
     fn assert_page_ready(name: &'static str, html: &str, ready: &str, (width, height): (i32, i32)) {

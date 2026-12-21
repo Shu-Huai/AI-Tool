@@ -252,7 +252,7 @@ function bindComposer(){
       var chip=document.createElement('span'), title=document.createElement('span'), remove=document.createElement('button');
       chip.className='attachment-chip';
       title.textContent=file.name;
-      title.title=file.name;
+      title.setAttribute('data-tip',file.name);
       remove.type='button';
       remove.className='icon-btn';
       remove.append(composer.querySelector('#remove-attachment-icon').content.cloneNode(true));
@@ -438,8 +438,157 @@ window.setThinking=function(on){
   if(!button){ return; }
   button.setAttribute('aria-pressed', on?'true':'false');
   button.setAttribute('aria-label', on?'思考已开启':'思考已关闭');
-  button.title=on?'已开启思考：下一轮会请求并展示思考过程':'已关闭思考：下一轮不请求思考过程';
+  button.setAttribute('data-tip', on?'已开启思考：下一轮会请求并展示思考过程':'已关闭思考：下一轮不请求思考过程');
 };
+(function(){
+  var layer=null, target=null, timer=0, frame=0;
+  function layerNode(){
+    if(layer){ return layer; }
+    layer=document.createElement('div');
+    layer.id='aitool-tip';
+    layer.className='aitool-tip';
+    layer.setAttribute('role','tooltip');
+    layer.setAttribute('aria-hidden','true');
+    var mark=document.createElement('span');
+    mark.className='aitool-tip-mark';
+    mark.setAttribute('aria-hidden','true');
+    var text=document.createElement('span');
+    text.className='aitool-tip-text';
+    layer.append(mark,text);
+    document.body.append(layer);
+    return layer;
+  }
+  function place(){
+    if(!target || !layer || !target.isConnected){ return; }
+    var compact=window.innerHeight<100;
+    layer.classList.toggle('is-compact',compact);
+    var anchor=target.getBoundingClientRect(), pad=10, gap=9;
+    var box=layer.getBoundingClientRect(), width=box.width, height=box.height;
+    if(compact){
+      var edge=8;
+      layer.dataset.placement='center';
+      layer.style.left=Math.round(Math.min(Math.max(edge, anchor.left+anchor.width/2-width/2), Math.max(edge, window.innerWidth-width-edge)))+'px';
+      layer.style.top=Math.round(Math.max(4, Math.min(window.innerHeight-height-4, anchor.top+anchor.height/2-height/2)))+'px';
+      return;
+    }
+    var left=Math.min(Math.max(pad, anchor.left+anchor.width/2-width/2), Math.max(pad, window.innerWidth-width-pad));
+    var top=anchor.top-height-gap, placement='top';
+    if(top<pad){
+      top=anchor.bottom+gap;
+      placement='bottom';
+      if(top+height>window.innerHeight-pad){ top=Math.max(pad, window.innerHeight-height-pad); }
+    }
+    layer.dataset.placement=placement;
+    layer.style.left=Math.round(left)+'px';
+    layer.style.top=Math.round(top)+'px';
+  }
+  function paint(){
+    if(!target || !target.isConnected || !target.dataset.tip){ hideNow(); return; }
+    var node=layerNode();
+    node.querySelector('.aitool-tip-text').textContent=target.dataset.tip;
+    var compact=window.innerHeight<100;
+    node.style.maxWidth=Math.min(360, Math.max(compact?120:180, window.innerWidth-(compact?16:20)))+'px';
+    node.setAttribute('aria-hidden','false');
+    node.classList.add('is-visible');
+    place();
+  }
+  function hideNow(){
+    clearTimeout(timer); timer=0;
+    target=null;
+    if(!layer){ return; }
+    layer.classList.remove('is-visible');
+    layer.setAttribute('aria-hidden','true');
+  }
+  function show(node, immediate){
+    if(!node || !node.dataset.tip){ return; }
+    if(target===node){
+      if(layer && layer.classList.contains('is-visible')){ place(); }
+      return;
+    }
+    hideNow();
+    target=node;
+    if(immediate){ paint(); }
+    else { timer=setTimeout(function(){ timer=0; if(target===node){ paint(); } },260); }
+  }
+  function reposition(){
+    if(!target || !layer || !layer.classList.contains('is-visible') || frame){ return; }
+    frame=requestAnimationFrame(function(){ frame=0; if(target && layer.classList.contains('is-visible')){ place(); } });
+  }
+  function syncNode(node){
+    var title=node.getAttribute('title');
+    if(title!==null){
+      if(title.trim()){ node.setAttribute('data-tip',title.trim()); }
+      node.removeAttribute('title');
+    }
+    if(node.tagName==='IMG' && !node.hasAttribute('data-tip')){
+      var alt=node.getAttribute('alt');
+      if(alt && alt.trim()){ node.setAttribute('data-tip',alt.trim()); }
+    }
+  }
+  function sync(root){
+    if(!root){ return; }
+    if(root.nodeType===1 && (root.hasAttribute('title') || (root.tagName==='IMG' && root.hasAttribute('alt')))){
+      syncNode(root);
+    }
+    if(root.querySelectorAll){
+      root.querySelectorAll('[title], img[alt]').forEach(syncNode);
+    }
+  }
+  var observer=new MutationObserver(function(records){
+    var relevant=false;
+    for(var index=0; index<records.length && !relevant; index++){
+      var record=records[index];
+      if(record.type==='attributes'){
+        var changed=record.target;
+        if(changed && (changed.hasAttribute('title') || (changed.tagName==='IMG' && changed.hasAttribute('alt')))){ relevant=true; }
+      }else{
+        for(var next=0; next<record.addedNodes.length; next++){
+          var added=record.addedNodes[next];
+          if(added.nodeType!==1){ continue; }
+          if(added.hasAttribute('title') || (added.tagName==='IMG' && added.hasAttribute('alt')) ||
+             (added.querySelector && added.querySelector('[title], img[alt]'))){ relevant=true; break; }
+        }
+      }
+    }
+    if(!relevant){ return; }
+    sync(document.body);
+    if(!target){ return; }
+    if(!target.isConnected || !target.dataset.tip){ hideNow(); return; }
+    if(layer && layer.classList.contains('is-visible')){
+      if(layer.querySelector('.aitool-tip-text').textContent!==target.dataset.tip){ paint(); }
+      else { place(); }
+    }
+  });
+  document.addEventListener('pointerover',function(event){
+    var node=event.target.closest && event.target.closest('[data-tip]');
+    if(node){ show(node,false); }
+  });
+  document.addEventListener('pointerout',function(event){
+    var node=event.target.closest && event.target.closest('[data-tip]');
+    if(!node || node!==target){ return; }
+    var next=event.relatedTarget;
+    if(next && node.contains(next)){ return; }
+    hideNow();
+  });
+  document.addEventListener('pointerdown',hideNow,true);
+  document.addEventListener('focusin',function(event){
+    var node=event.target.closest && event.target.closest('[data-tip]');
+    if(node && node.matches && node.matches(':focus-visible')){ show(node,true); }
+  });
+  document.addEventListener('focusout',function(event){
+    var node=event.target.closest && event.target.closest('[data-tip]');
+    if(node && node===target){ hideNow(); }
+  });
+  document.addEventListener('keydown',function(event){ if(event.key==='Escape'){ hideNow(); } });
+  window.addEventListener('blur',hideNow);
+  window.addEventListener('resize',reposition);
+  document.addEventListener('scroll',reposition,true);
+  if(document.body){
+    sync(document.body);
+    layerNode();
+    observer.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:['title','alt']});
+  }
+})();
 "#;
 
 const CHAT_SCRIPT: &str = r#"(function(){
@@ -558,7 +707,7 @@ const CHAT_SCRIPT: &str = r#"(function(){
     var heading=document.getElementById('title');
     var characters=Array.from(title);
     heading.textContent=characters.length>28?characters.slice(0,28).join('').trimEnd()+'…':title;
-    heading.title=title;
+    heading.setAttribute('data-tip',title);
     deleteButton.hidden=!id;
     window.setNotice('');
     followUpdate(feed,content,html,true,id!==currentConversation);
@@ -594,7 +743,7 @@ const CHAT_SCRIPT: &str = r#"(function(){
   window.setModel=function(text){
     var model=document.getElementById('model');
     model.textContent=text.split('/').pop()||text;
-    model.title=text;
+    model.setAttribute('data-tip',text);
   };
   window.setModel(document.getElementById('model').textContent);
   document.getElementById('draft').focus();
@@ -886,7 +1035,7 @@ const TOOLBAR_SCRIPT: &str = r#"(function(){
   window.setSearchAvailable=function(available){
     var search=document.querySelector('[data-action=search]');
     search.disabled=!available;
-    search.title=available?'联网搜索':'请在设置中填写 Tavily API Key';
+    search.setAttribute('data-tip',available?'联网搜索':'请在设置中填写 Tavily API Key');
   };
   document.addEventListener('keydown',function(event){
     if(event.key!=='Escape'){ return; }
@@ -1561,6 +1710,20 @@ mod tests {
         assert!(!CSS.contains("var(--px"), "页面不应再使用指针横坐标");
         assert!(!CSS.contains("var(--py"), "页面不应再使用指针纵坐标");
         assert!(!CSS.contains("var(--glow"), "页面不应再保留追光颜色令牌");
+    }
+
+    #[test]
+    fn every_page_gets_the_custom_tooltip_layer() {
+        for selector in [".aitool-tip {", ".aitool-tip.is-visible", ".aitool-tip-mark", "@media (forced-colors: active)"] {
+            assert!(CSS.contains(selector), "提示层缺少样式：{selector}");
+        }
+        assert!(CSS.contains("backdrop-filter: blur(var(--blur-2)) saturate(165%)"), "提示层应延续玻璃质感");
+        for hook in ["data-tip", "aitool-tip", "MutationObserver", "pointerover", "focusin"] {
+            assert!(COMMON_SCRIPT.contains(hook), "公共脚本缺少自定义提示逻辑：{hook}");
+        }
+        assert!(CSS.contains(".aitool-tip.is-compact {"), "划词工具条需要单行紧凑提示");
+        assert!(CSS.contains("text-overflow: ellipsis"), "紧凑提示应在窗口内省略而不能被裁切");
+        assert!(COMMON_SCRIPT.contains("is-compact"), "提示脚本应识别窄小窗口并切换紧凑样式");
     }
 
     #[test]
