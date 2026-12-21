@@ -103,11 +103,16 @@ pub struct ChatPage<'a> {
 
 /// 完整窗口：左栏历史、右栏对话与输入框。
 pub fn chat_page(page: &ChatPage<'_>) -> String {
-    chat_page_with_thinking(page, true)
+    chat_page_with_state(page, true, ToolPermission::Auto)
 }
 
-/// 完整窗口的思考按钮初始状态由会话决定（新会话默认开启）。
+/// 完整窗口的思考按钮初始状态由会话决定（新会话默认开启）。旧调用方按自动审批展示。
 pub fn chat_page_with_thinking(page: &ChatPage<'_>, thinking: bool) -> String {
+    chat_page_with_state(page, thinking, ToolPermission::Auto)
+}
+
+/// 完整窗口的思考按钮与审批方式初始状态由会话决定。
+pub fn chat_page_with_state(page: &ChatPage<'_>, thinking: bool, permission: ToolPermission) -> String {
     let hint = if page.hint.is_empty() {
         r#"<span id="hint" hidden></span>"#.to_owned()
     } else {
@@ -154,7 +159,7 @@ pub fn chat_page_with_thinking(page: &ChatPage<'_>, thinking: bool) -> String {
         ),
         gear = icon("gear"),
         trash = icon("trash"),
-        composer = composer("消息输入", "", thinking),
+        composer = composer("消息输入", "", thinking, permission),
         title = escape(page.title),
         model = escape(page.model),
         history = page.history,
@@ -176,7 +181,7 @@ pub fn welcome() -> String {
     r#"<h2 class="welcome">想聊点什么？</h2>"#.to_owned()
 }
 
-fn composer(label: &str, hint: &str, thinking: bool) -> String {
+fn composer(label: &str, hint: &str, thinking: bool, permission: ToolPermission) -> String {
     let placeholder = if hint.is_empty() {
         String::new()
     } else {
@@ -190,6 +195,7 @@ fn composer(label: &str, hint: &str, thinking: bool) -> String {
   <div class="compose-actions"><div>
     <button class="icon-btn" type="button" id="pick-attachments" title="添加附件" aria-label="添加附件">{clip}</button>
     {thinking}
+    {permission}
   </div><div>
     <button class="btn line-btn" type="button" id="stop-run" hidden>停止</button>
     <button class="btn solid send" type="submit" disabled aria-label="发送" title="发送">{up}</button>
@@ -197,6 +203,10 @@ fn composer(label: &str, hint: &str, thinking: bool) -> String {
 </form>"#,
         clip = icon("clip"), up = icon("up"), close = icon("close"),
         thinking = thinking_button(thinking),
+        permission = select(
+            r#"id="tool-permission" aria-label="工具审批方式" title="工具审批方式：下一轮生效，生成中不可修改""#,
+            &permission_options(permission),
+        ),
     )
 }
 
@@ -255,6 +265,7 @@ function bindComposer(){
   var stop=document.getElementById('stop-run');
   var pick=document.getElementById('pick-attachments');
   var chips=document.getElementById('attachment-chips');
+  var permission=document.getElementById('tool-permission');
   var draftKey='', drafts=new Map();
   var pending=null, composing=false, running=false, picking=null, pickToken=0;
   var files=[];
@@ -265,6 +276,7 @@ function bindComposer(){
   function update(){
     button.disabled=running||!!pending||!!picking||(!draft.value.trim()&&!files.length);
     pick.disabled=!!pending||!!picking||files.length>=4;
+    if(permission){ permission.disabled=running||!!pending; }
   }
   function renderFiles(){
     chips.textContent='';
@@ -310,6 +322,11 @@ function bindComposer(){
     button.hidden=running;
     update();
   };
+  if(permission){
+    permission.addEventListener('change',function(){
+      post({kind:'tool-permission',value:permission.value});
+    });
+  }
   stop.addEventListener('click',function(){post({kind:'stop'});});
   draft.addEventListener('input',update);
   draft.addEventListener('compositionstart',function(){ composing=true; });
@@ -460,6 +477,10 @@ window.setThinking=function(on){
   button.setAttribute('aria-pressed', on?'true':'false');
   button.setAttribute('aria-label', on?'思考已开启':'思考已关闭');
   button.title=on?'已开启思考：下一轮会请求并展示思考过程':'已关闭思考：下一轮不请求思考过程';
+};
+window.setPermission=function(value){
+  var select=document.getElementById('tool-permission');
+  if(select&&value){ select.value=value; }
 };
 "#;
 
@@ -704,11 +725,16 @@ pub struct PanelPage<'a> {
 
 /// 小窗：标题栏、会话消息、追问区和底栏。
 pub fn panel_page(page: &PanelPage<'_>) -> String {
-    panel_page_with_thinking(page, false)
+    panel_page_with_state(page, false, ToolPermission::Auto)
 }
 
-/// 小窗的思考按钮初始状态：新会话默认关闭，旧会话有记录时以会话为准。
+/// 小窗的思考按钮初始状态：新会话默认关闭，旧会话有记录时以会话为准。旧调用方按自动审批展示。
 pub fn panel_page_with_thinking(page: &PanelPage<'_>, thinking: bool) -> String {
+    panel_page_with_state(page, thinking, ToolPermission::Auto)
+}
+
+/// 小窗的思考按钮与审批方式初始状态由会话决定。
+pub fn panel_page_with_state(page: &PanelPage<'_>, thinking: bool, permission: ToolPermission) -> String {
     let pinned = if page.pinned {
         "true"
     } else {
@@ -763,9 +789,9 @@ pub fn panel_page_with_thinking(page: &PanelPage<'_>, thinking: bool) -> String 
         open = icon("open"),
         close = icon("close"),
         composer = match page.kind {
-            PanelKind::Quick => composer("消息输入", "", thinking),
-            PanelKind::Search => composer("追问", "继续追问…", thinking),
-            _ => composer("追问", "", thinking),
+            PanelKind::Quick => composer("消息输入", "", thinking, permission),
+            PanelKind::Search => composer("追问", "继续追问…", thinking, permission),
+            _ => composer("追问", "", thinking, permission),
         },
         languages = languages,
         conversation = page.conversation,
@@ -934,7 +960,6 @@ pub struct SettingsPage<'a> {
     pub launch_at_login: bool,
     pub active_hotkey: Option<&'a str>,
     pub tavily_api_key: &'a str,
-    pub tool_permission: ToolPermission,
     pub webdav_state: &'a str,
     pub update_state: &'a str,
     /// 页面打开时显示的状态提示（例如保存成功）。
@@ -984,8 +1009,6 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
   <label class="field"><div>API 端点</div><div><input data-field="endpoint" type="url" value="{endpoint}" placeholder="https://api.example.com/v1"></div></label>
   <label class="field"><div>API Key</div><div class="field-control"><input data-field="api_key" type="password" value="{key}"><button class="btn line-btn" type="button" data-action="reveal">显示</button></div></label>
   <label class="field"><div>模型</div><div><input data-field="model" value="{model}" placeholder="deepseek-chat"></div></label>
-  <label class="field"><div>工具权限<small>用户审批——每次工具调用都要你允许；自动审批——由模型在每次工具调用前判断是否允许；完全控制——所有工具直接执行。</small></div>
-    <div>{tool_permission}</div></label>
   <div class="settings-info">{model_probe}{vision_probe}</div>
 </section>
 <section class="settings-section"><h2>联网搜索</h2>
@@ -996,7 +1019,6 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
         endpoint = escape(page.endpoint),
         key = escape(page.api_key),
         model = escape(page.model),
-        tool_permission = select(r#"data-field="tool_permission""#, &permission_options(page.tool_permission)),
         model_probe = probe("model", "检测模型连通性"),
         vision_probe = probe("vision", "检测多模态（图片）"),
         search_probe = probe("search", "检测搜索连通性"),
@@ -1519,7 +1541,6 @@ mod tests {
             launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "".into(),
-            tool_permission: ToolPermission::Auto,
             webdav_state: "".into(),
             update_state: "".into(),
             status: "".into(),
@@ -1527,6 +1548,72 @@ mod tests {
         let page = settings_page(&settings);
         assert!(!page.contains("quick_disable_thinking"), "{page}");
         assert!(!page.contains("快捷功能禁用思考"), "{page}");
+    }
+
+    #[test]
+    fn composer_carries_a_compact_permission_select() {
+        let chat = ChatPage {
+            model: "deepseek-chat",
+            history: "",
+            title: "",
+            conversation: "",
+            hint: "",
+        };
+        for (permission, value, label) in [
+            (ToolPermission::Ask, "ask", "用户审批"),
+            (ToolPermission::Auto, "auto", "自动审批"),
+            (ToolPermission::Full, "full", "完全控制"),
+        ] {
+            let html = chat_page_with_state(&chat, true, permission);
+            assert!(html.contains(r#"id="tool-permission""#), "{html}");
+            assert!(html.contains(r#"aria-label="工具审批方式""#), "{html}");
+            assert!(
+                html.contains(&format!(r#"<option value="{value}" selected>{label}</option>"#)),
+                "当前审批方式应选中：{html}"
+            );
+            assert!(html.contains("permission.addEventListener('change'"), "{html}");
+            assert!(html.contains("permission.disabled=running"), "{html}");
+            assert!(html.contains("window.setPermission=function"), "{html}");
+        }
+        let quick = PanelPage {
+            kind: PanelKind::Quick,
+            target: "",
+            pinned: false,
+            conversation: "",
+        };
+        let small = panel_page_with_state(&quick, false, ToolPermission::Full);
+        assert!(small.contains(r#"<option value="full" selected>完全控制</option>"#), "{small}");
+        assert!(small.contains("window.setPermission=function"), "{small}");
+        // 下拉放在输入框工具栏的左侧按钮组里，紧跟思考按钮。
+        let composer = small
+            .split("<div class=\"compose-actions\"><div>")
+            .nth(1)
+            .and_then(|rest| rest.split("</div><div>").next())
+            .unwrap_or("");
+        assert!(composer.contains(r#"data-action="thinking""#), "{composer}");
+        assert!(composer.contains(r#"id="tool-permission""#), "审批下拉应在输入框工具栏：{composer}");
+    }
+
+    #[test]
+    fn settings_page_no_longer_offers_tool_permission() {
+        let page = settings_page(&SettingsPage {
+            endpoint: "https://example.com",
+            api_key: "",
+            model: "m",
+            language: "简体中文",
+            source_language: "自动识别",
+            quick_hotkey: "Alt+Q",
+            restore_minutes: 3,
+            launch_at_login: false,
+            active_hotkey: None,
+            tavily_api_key: "",
+            webdav_state: "",
+            update_state: "",
+            status: "",
+        });
+        assert!(!page.contains(r#"data-field="tool_permission""#), "{page}");
+        assert!(!page.contains("工具权限"), "{page}");
+        assert!(!page.contains("用户审批——每次工具调用都要你允许"), "{page}");
     }
 
     #[test]
@@ -1666,7 +1753,6 @@ mod tests {
             launch_at_login: false,
             active_hotkey: Some("Ctrl+F1"),
             tavily_api_key: "",
-            tool_permission: ToolPermission::Auto,
             webdav_state: "{}",
             update_state: r#"{"message":"</script><script>alert(1)</script>"}"#,
             status: "",
@@ -1714,7 +1800,6 @@ mod tests {
             launch_at_login: true,
             active_hotkey: None,
             tavily_api_key: "",
-            tool_permission: ToolPermission::Auto,
             webdav_state: "{}",
             update_state: "{}",
             status: "",

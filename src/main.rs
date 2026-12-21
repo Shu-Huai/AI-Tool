@@ -1441,7 +1441,7 @@ impl App {
         *self.approval_answer.borrow_mut() = Some(decision_sender);
         self.approval_answered.set(None);
         let approval = chat::ApprovalGate::new(
-            sender.clone(), id, settings.tool_permission, decision_receiver,
+            sender.clone(), id, vault::ToolPermission::Auto, decision_receiver,
             settings.clone(), text.to_owned(), context.clone(),
         );
         let stop = Arc::new(AtomicBool::new(false));
@@ -2781,7 +2781,6 @@ mod webview_tests {
             launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "",
-            tool_permission: crate::vault::ToolPermission::Auto,
             webdav_state: "{}",
             update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
             status: "",
