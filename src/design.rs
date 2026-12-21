@@ -1564,6 +1564,38 @@ mod tests {
     }
 
     #[test]
+    fn full_window_reading_column_is_wider() {
+        let value = CSS
+            .split_once("--reading-w: ")
+            .expect("应保留阅读列宽度令牌")
+            .1
+            .split(';')
+            .next()
+            .expect("阅读列令牌应有结尾");
+        let width: u32 = value
+            .trim_end_matches("px")
+            .parse()
+            .expect("阅读列宽度应是像素值");
+        assert!(width >= 800, "阅读列太窄了：{width}px");
+    }
+
+    #[test]
+    fn work_chain_fills_the_reading_column() {
+        let start = CSS.find(".work-chain {").expect("应有工作链样式块");
+        let block = &CSS[start..start + CSS[start..].find('}').expect("工作链样式块应有结尾")];
+        let limits = block
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("max-width:"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            limits,
+            vec!["max-width: 100%;"],
+            "工作链不应再被更窄的 max-width 限制"
+        );
+    }
+
+    #[test]
     fn thinking_bulb_does_not_rotate_as_the_expand_chevron() {
         assert!(
             CSS.contains(".response .work-chain .work-thinking > summary > .ico {"),

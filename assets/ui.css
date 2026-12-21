@@ -110,7 +110,7 @@
   --topline-h: 52px;
   --panel-title-h: 46px;
   --float-footer-h: 46px;
-  --reading-w: 640px;
+  --reading-w: 840px;
   --font-sans: "Segoe UI Variable Text", "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "Cascadia Code", "Cascadia Mono", Consolas, monospace;
 
@@ -868,7 +868,7 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 .work-chain {
   width: 100%;
   min-width: 0;
-  max-width: 560px;
+  max-width: 100%;
   margin: 2px 0 12px;
 }
 .work-chain-head {
