@@ -215,6 +215,7 @@ const COMMON_SCRIPT: &str = r#"
 	function post(value){ aitoolIpc.postMessage(JSON.stringify(value)); }
 (function(){
   var seen=new Set();
+  var permissionConfirmed='';
   function collect(root,mode){
     if(!root||!root.querySelectorAll){ return; }
     var fresh=new Set(), nodes=[];
@@ -267,6 +268,7 @@ function bindComposer(){
   var pick=document.getElementById('pick-attachments');
   var chips=document.getElementById('attachment-chips');
   var permission=document.getElementById('tool-permission');
+  var permissionBusy=false;
   var draftKey='', drafts=new Map();
   var pending=null, composing=false, running=false, picking=null, pickToken=0;
   var files=[];
@@ -277,7 +279,7 @@ function bindComposer(){
   function update(){
     button.disabled=running||!!pending||!!picking||(!draft.value.trim()&&!files.length);
     pick.disabled=!!pending||!!picking||files.length>=4;
-    if(permission){ permission.disabled=running||!!pending; }
+    if(permission){ permission.disabled=running||!!pending||permissionBusy; }
   }
   function renderFiles(){
     chips.textContent='';
@@ -323,7 +325,12 @@ function bindComposer(){
     button.hidden=running;
     update();
   };
+  window.setPermissionBusy=function(value){
+    permissionBusy=!!value;
+    update();
+  };
   if(permission){
+    permissionConfirmed=permission.value;
     permission.addEventListener('change',function(){
       post({kind:'tool-permission',value:permission.value});
     });
@@ -482,6 +489,11 @@ window.setThinking=function(on){
 window.setPermission=function(value){
   var select=document.getElementById('tool-permission');
   if(select&&value){ select.value=value; }
+  if(value){ permissionConfirmed=value; }
+};
+window.revertPermission=function(){
+  var select=document.getElementById('tool-permission');
+  if(select&&permissionConfirmed){ select.value=permissionConfirmed; }
 };
 "#;
 
@@ -1575,7 +1587,11 @@ mod tests {
             );
             assert!(html.contains("permission.addEventListener('change'"), "{html}");
             assert!(html.contains("permission.disabled=running"), "{html}");
+            assert!(html.contains("permissionBusy"), "{html}");
             assert!(html.contains("window.setPermission=function"), "{html}");
+            assert!(html.contains("window.setPermissionBusy=function"), "{html}");
+            assert!(html.contains("window.revertPermission=function"), "{html}");
+            assert!(html.contains("permissionConfirmed=permission.value"), "{html}");
         }
         let quick = PanelPage {
             kind: PanelKind::Quick,

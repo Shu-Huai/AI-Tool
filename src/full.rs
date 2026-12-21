@@ -202,6 +202,7 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
     app.full.current.replace(Some(session.id.clone()));
     app.full.session.replace(Some(session));
     app.full.before.replace(before);
+    app.full.run_script("window.setPermissionBusy(false);");
     if navigate {
         show(app, &title, &html);
     } else {
@@ -285,6 +286,7 @@ pub fn new_session(app: &App) {
     app.full.before.replace(None);
     app.audience.borrow_mut().release("full");
     set_running(app, false);
+    app.full.run_script("window.setPermissionBusy(false);");
     show(app, "新建会话", &design::welcome());
     app.full.run_script("window.setThinking(true);");
     app.apply_permission_script("full", vault::ToolPermission::Auto);
@@ -370,7 +372,7 @@ pub fn handle(app: &App, message: &serde_json::Value) {
                 app.set_tool_permission("full", permission);
             }
             None => {
-                app.reapply_tool_permission("full");
+                app.revert_tool_permission("full");
             }
         },
         Some("approval") => {

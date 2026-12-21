@@ -1295,21 +1295,26 @@ impl App {
         true
     }
 
-    /// 把视图的下拉改回它当前真正生效的审批方式（会话值优先，其次待用值，最后 Auto）。
-    fn reapply_tool_permission(&self, view: &str) -> bool {
-        let id = if view == "full" {
-            full::current_id(self)
+    /// 让视图把下拉拨回服务端最后确认过的值；保存失败或这一轮被锁时不猜值。
+    fn revert_tool_permission(&self, view: &str) -> bool {
+        let script = "window.revertPermission&&window.revertPermission();";
+        if view == "full" {
+            self.full.run_script(script);
         } else {
-            self.view_panel(view).session_id.borrow().clone()
-        };
-        let permission = match id.as_deref() {
-            Some(id) => self
-                .load_session(id)
-                .and_then(|session| session.tool_permission)
-                .unwrap_or_default(),
-            None => self.pending_permission(view).unwrap_or_default(),
-        };
-        self.apply_permission_script(view, permission)
+            self.view_panel(view).run_script(script);
+        }
+        true
+    }
+
+    /// 另一个视图里同一会话正在生成：只禁用它的下拉，不把 running 状态画过去。
+    fn set_permission_busy(&self, view: &str, busy: bool) -> bool {
+        let script = format!("window.setPermissionBusy&&window.setPermissionBusy({busy});");
+        if view == "full" {
+            self.full.run_script(&script);
+        } else {
+            self.view_panel(view).run_script(&script);
+        }
+        true
     }
 
     fn tool_permission_notice(&self, view: &str, reason: &str) {
@@ -1345,7 +1350,7 @@ impl App {
             }
             PermissionAction::Reject => {
                 self.tool_permission_notice(view, "这一轮还在生成，结束后才能修改审批方式。");
-                self.reapply_tool_permission(view);
+                self.revert_tool_permission(view);
                 false
             }
             PermissionAction::Save => {
@@ -1359,11 +1364,11 @@ impl App {
                     Some(Ok(())) => {}
                     Some(Err(error)) => {
                         selection::diagnostic(&format!("保存审批方式失败：{error}"));
-                        self.reapply_tool_permission(view);
+                        self.revert_tool_permission(view);
                         return false;
                     }
                     None => {
-                        self.reapply_tool_permission(view);
+                        self.revert_tool_permission(view);
                         return false;
                     }
                 }
@@ -1627,6 +1632,21 @@ impl App {
             let reply = full::reply("", &[], &run_id, Some(ask.placeholder()), None);
             panel.show_answer(&reply, ask.placeholder(), true);
             panel.run_script("window.setRunning(true);");
+        }
+        if let Some(id) = session.as_deref() {
+            let full_id = full::current_id(self);
+            let quick_id = self.quick.session_id.borrow().clone();
+            let result_id = self.result.session_id.borrow().clone();
+            for target in permission_views(
+                id,
+                full_id.as_deref(),
+                quick_id.as_deref(),
+                result_id.as_deref(),
+            ) {
+                if target != view {
+                    self.set_permission_busy(target, true);
+                }
+            }
         }
         let question = text.to_owned();
         let vault_root = self.vault.borrow().as_ref().map(|vault| vault.root().to_owned());
@@ -1948,6 +1968,9 @@ impl App {
     }
 
     fn release_run_views(&self, run: u64) {
+        for view in ["full", "quick", "result"] {
+            self.set_permission_busy(view, false);
+        }
         for view in self.audience.borrow().listening(run) {
             if view == "full" {
                 full::set_running(self, false);
@@ -2180,7 +2203,7 @@ impl App {
                     self.set_tool_permission(view, permission);
                 }
                 None => {
-                    self.reapply_tool_permission(view);
+                    self.revert_tool_permission(view);
                 }
             },
             Some("approval") => {
