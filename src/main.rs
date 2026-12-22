@@ -768,7 +768,7 @@ unsafe fn start_engine(
         }
         // 托盘图标挂不上不算致命：窗口还能用，只是退出得靠任务栏。
         let shortcut_label = App::with(|app| app.shortcut_label()).flatten();
-        if let Err(error) = tray::attach(&handle, shortcut_label.as_deref(), run_tray_command) {
+        if let Err(error) = tray::attach(&handle, control, shortcut_label.as_deref(), run_tray_command) {
             selection::diagnostic(&format!(
                 "托盘图标挂不上，关闭窗口后只能用任务管理器退出（{error}）"
             ));
@@ -4826,6 +4826,10 @@ unsafe extern "system" fn window_proc(
         let Some(app) = slot.get() else {
             return DefWindowProcW(window, message, wparam, lparam);
         };
+        // 自绘托盘菜单是 owner-draw 的：尺寸和绘制消息发给菜单的 owner 窗口。
+        if window == app.control && tray::menu_message(message, lparam) {
+            return 1;
+        }
         let low = wparam as u16;
         let panel = app.panel(window);
         match message {
