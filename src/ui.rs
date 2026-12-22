@@ -4,15 +4,10 @@
 //! 具体用哪个颜色画、用哪号字体，一律由 [`Painter`] 按 [`Theme`] 决定。
 //! 想换皮肤就换 `Theme`，不必去改每个绘制分支。
 
-#![allow(dead_code)]
-
 use crate::theme::{Mode, Theme, Token};
 use std::mem::size_of;
 use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
-};
-use windows_sys::Win32::UI::Controls::MARGINS;
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW, WM_SETFONT};
@@ -20,22 +15,26 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW, W
 /// 间距与尺寸令牌。单位是按 96 DPI 设计的逻辑像素，
 /// 真正落到窗口时由 [`scale`] 按 DPI 换算，避免不同缩放比例下比例失真。
 pub mod metric {
-    /// 4 的倍数，最小刻度。
+    /// 4 的倍数，最小刻度。SPACE_1..=SPACE_5 只在设计令牌测试里使用。
+    #[cfg(test)]
     pub const SPACE_1: i32 = 4;
+    #[cfg(test)]
     pub const SPACE_2: i32 = 8;
+    #[cfg(test)]
     pub const SPACE_3: i32 = 12;
+    #[cfg(test)]
     pub const SPACE_4: i32 = 16;
+    #[cfg(test)]
     pub const SPACE_5: i32 = 24;
     pub const SPACE_6: i32 = 32;
 
     /// 圆角，仅用于自绘元素。
+    #[cfg(test)]
     pub const RADIUS: i32 = 8;
 
     /// 交互元素最小边长，低于这个值鼠标命中会明显变难。
+    #[cfg(test)]
     pub const MIN_TARGET: i32 = 28;
-
-    /// 正文行高倍率，行距 = 字号 × 该倍率。
-    pub const LINE_HEIGHT: f32 = 1.6;
 
     pub const FONT_BODY: i32 = 14;
     pub const FONT_TITLE: i32 = 15;
@@ -45,20 +44,6 @@ pub mod metric {
     /// 在 200% 缩放下只有一半大小，三行说明会被截断。
     pub const CONTROL_SIZE: (i32, i32) = (540, 250);
 
-    /// 划词浮条的逻辑尺寸，三个按钮各占一格。
-    pub const BAR_SIZE: (i32, i32) = (244, 46);
-
-    /// 结果窗/快捷聊天窗的初始逻辑尺寸。
-    pub const PANEL_SIZE: (i32, i32) = (420, 280);
-
-    /// 面板内边距。
-    pub const PANEL_INSET: i32 = 10;
-
-    /// 面板顶部工具行高度（固定按钮所在行）。
-    pub const PANEL_ROW: i32 = 43;
-
-    /// 固定按钮的逻辑宽度。
-    pub const PANEL_PIN_WIDTH: i32 = 88;
 }
 
 /// 按某块屏幕的 DPI 换算「逻辑尺寸 → 物理尺寸」。
@@ -106,7 +91,6 @@ pub struct Painter {
     theme: Theme,
     background: HBRUSH,
     surface: HBRUSH,
-    code: HBRUSH,
 }
 
 impl Painter {
@@ -119,13 +103,8 @@ impl Painter {
         Some(Self {
             background: brush(Token::Background)?,
             surface: brush(Token::Surface)?,
-            code: brush(Token::CodeBackground)?,
             theme,
         })
-    }
-
-    pub fn theme(&self) -> &Theme {
-        &self.theme
     }
 
     /// 换一套令牌：先造好新画刷再删旧的；创建失败时保持原样，不会留下半套颜色。
@@ -140,13 +119,12 @@ impl Painter {
         let next = (
             brush(Token::Background),
             brush(Token::Surface),
-            brush(Token::CodeBackground),
         );
-        let (background, surface, code) = match next {
-            (Some(background), Some(surface), Some(code)) => (background, surface, code),
-            (background, surface, code) => {
+        let (background, surface) = match next {
+            (Some(background), Some(surface)) => (background, surface),
+            (background, surface) => {
                 unsafe {
-                    for brush in [background, surface, code].into_iter().flatten() {
+                    for brush in [background, surface].into_iter().flatten() {
                         DeleteObject(brush as *mut core::ffi::c_void);
                     }
                 }
@@ -154,13 +132,12 @@ impl Painter {
             }
         };
         unsafe {
-            for brush in [self.background, self.surface, self.code] {
+            for brush in [self.background, self.surface] {
                 DeleteObject(brush as *mut core::ffi::c_void);
             }
         }
         self.background = background;
         self.surface = surface;
-        self.code = code;
         self.theme = theme;
         true
     }
@@ -168,32 +145,6 @@ impl Painter {
     /// 窗口底色画刷，配合 `WM_ERASEBKGND` 使用。
     pub fn background_brush(&self) -> HBRUSH {
         self.background
-    }
-
-    /// 输入区、结果窗正文区的底色画刷。
-    pub fn surface_brush(&self) -> HBRUSH {
-        self.surface
-    }
-
-    /// 代码块、引用块底色画刷。
-    pub fn code_brush(&self) -> HBRUSH {
-        self.code
-    }
-
-    pub fn foreground(&self) -> u32 {
-        self.theme.colorref(Token::Foreground)
-    }
-
-    pub fn muted(&self) -> u32 {
-        self.theme.colorref(Token::ForegroundMuted)
-    }
-
-    pub fn primary(&self) -> u32 {
-        self.theme.colorref(Token::PrimaryText)
-    }
-
-    pub fn destructive(&self) -> u32 {
-        self.theme.colorref(Token::Destructive)
     }
 
     /// 用窗口底色填满整个客户区。返回是否已处理。
@@ -264,14 +215,6 @@ impl Painter {
         }
     }
 
-    /// 面板标题栏后缀。深色主题下标题栏被刷成深色，补一句提示避免用户以为窗口坏了。
-    pub fn title(&self, base: &str) -> String {
-        match self.theme.mode() {
-            Mode::Dark => format!("{base} · 深色"),
-            Mode::Light => base.to_owned(),
-        }
-    }
-
     /// 深色标题栏。浅色模式下显式关掉，避免跟随系统亮色反转。
     pub fn apply_title_bar(&self, window: HWND) {
         let dark: i32 = if self.theme.mode() == Mode::Dark {
@@ -289,30 +232,6 @@ impl Painter {
         }
     }
 
-    /// 让 DWM 负责无边框窗口的圆角与阴影。
-    ///
-    /// 页面里的 `border-radius` 只能把内容画圆，窗口本身还是方块：四周会露出
-    /// 底色，也没有投影。这里把边框内嵌 1px 玻璃，DWM 才会给窗口投阴影，
-    /// 再让窗口按 Win11 的圆角画。返回是否生效，失败时调用方还能自己裁区域。
-    pub fn floating(&self, window: HWND) -> bool {
-        float_window(window)
-    }
-
-    /// 只给窗口设圆角偏好。带边框的常规窗口用它，阴影由系统自己画。
-    pub fn rounded(&self, window: HWND) -> bool {
-        round_window(window)
-    }
-
-    /// 释放画刷。窗口销毁时调用，顺序必须在所有绘制之后。
-    pub fn release(&self) {
-        unsafe {
-            for brush in [self.background, self.surface, self.code] {
-                if !brush.is_null() {
-                    DeleteObject(brush as *mut core::ffi::c_void);
-                }
-            }
-        }
-    }
 }
 
 fn utf16(text: &str) -> Vec<u16> {
@@ -420,25 +339,6 @@ mod tests {
         assert!(metric::MIN_TARGET >= 24, "可点击元素过小会难以命中");
         assert!(metric::SPACE_2 >= 8, "相邻可点击元素至少留 8 像素间隔");
     }
-}
-
-/// 让 DWM 负责无边框窗口的圆角与阴影。
-///
-/// 页面里的 `border-radius` 只能把内容画圆，窗口本身还是方块：四周会露出
-/// 底色，也没有投影。这里把边框内嵌 1px 玻璃，DWM 才会给窗口投阴影，
-/// 再让窗口按 Win11 的圆角画。返回是否生效，失败时调用方还能自己裁区域。
-pub fn float_window(window: HWND) -> bool {
-    // 边缘留给 DWM，内容区仍由 WebView 绘制。
-    let margins = MARGINS {
-        cxLeftWidth: 1,
-        cxRightWidth: 1,
-        cyTopHeight: 1,
-        cyBottomHeight: 1,
-    };
-    unsafe {
-        DwmExtendFrameIntoClientArea(window, &margins);
-    }
-    round_window(window)
 }
 
 /// 只给窗口设圆角偏好。带边框的常规窗口用它，阴影由系统自己画。

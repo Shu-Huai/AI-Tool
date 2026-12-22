@@ -13,8 +13,6 @@
 //! - 写入走「临时文件 + 原子替换」，中途崩溃不会留下半个文件；
 //! - 旧版扁平文件 `sessions/<id>.json` 在打开数据目录时自动迁移。
 
-#![allow(dead_code)]
-
 use crate::attachments::{self, Upload};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -78,13 +76,6 @@ pub enum Entry {
 }
 
 impl Entry {
-    pub const ALL: [Entry; 4] = [
-        Entry::Translate,
-        Entry::Search,
-        Entry::Explain,
-        Entry::Quick,
-    ];
-
     /// 槽位名，同时也是会话文件里的稳定标识。
     pub fn slot(self) -> &'static str {
         match self {
@@ -553,6 +544,7 @@ pub struct SessionManifest {
     pub attachments: Vec<String>,
 }
 
+#[cfg(test)]
 impl Transcript {
     pub fn has_more(&self) -> bool {
         self.before.is_some()
@@ -666,6 +658,7 @@ impl Vault {
 
     /// 自本次打开以来从磁盘读了多少文件、多少字节。
     /// 懒加载的验收靠它：打开一个长会话不该读完所有段。
+    #[cfg(test)]
     pub fn read_stats(&self) -> (usize, u64) {
         self.reads.get()
     }
@@ -740,20 +733,10 @@ impl Vault {
         Ok(self.sessions_dir().join(format!("{id}.json")))
     }
 
-    /// 新建一个空会话并立刻落盘，返回可直接编辑的结构。
+    /// 新建一个空会话并立刻落盘，返回可直接编辑的结构。测试用便捷入口。
+    #[cfg(test)]
     pub fn create(&mut self, entry: Entry, title: &str, at: u64) -> Result<Session> {
-        self.create_with_thinking(entry, title, at, None)
-    }
-
-    /// 新建会话并可带上默认思考开关；旧调用方走 `create`，保持语义不变。
-    pub fn create_with_thinking(
-        &mut self,
-        entry: Entry,
-        title: &str,
-        at: u64,
-        thinking: Option<bool>,
-    ) -> Result<Session> {
-        self.create_with_state(entry, title, at, thinking, None)
+        self.create_with_state(entry, title, at, None, None)
     }
 
     /// 新建会话并可带上默认思考开关与工具审批方式。
@@ -1531,7 +1514,8 @@ impl Vault {
         Ok(session)
     }
 
-    /// 改名。只动头部，不碰消息段。
+    /// 改名。只动头部，不碰消息段。测试用。
+    #[cfg(test)]
     pub fn rename(&mut self, id: &str, title: &str, at: u64) -> Result<()> {
         let mut session = self
             .load(id)?
@@ -2758,7 +2742,7 @@ mod tests {
         let mut scratch = Scratch::new();
         let session = scratch
             .vault
-            .create_with_thinking(Entry::Quick, "会话", 1_000, Some(true))
+            .create_with_state(Entry::Quick, "会话", 1_000, Some(true), None)
             .unwrap();
         assert_eq!(session.schema, SCHEMA);
         assert_eq!(session.thinking, Some(true));

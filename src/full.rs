@@ -559,10 +559,6 @@ pub fn messages_html(session: &Session, messages: &[vault::Message]) -> String {
     messages_html_with(session, messages, true)
 }
 
-pub fn messages_html_without_reasoning(session: &Session, messages: &[vault::Message]) -> String {
-    messages_html_with(session, messages, false)
-}
-
 /// 把一段消息按每一轮保存的 `mode` 渲染成对应的卡片。
 ///
 /// `legacy_show_reasoning` 是旧会话没有逐轮记录时的默认：完整窗口看得到推理，
@@ -605,10 +601,6 @@ fn messages_html_with(session: &Session, messages: &[vault::Message], legacy_sho
         });
     }
     out
-}
-
-pub fn session_messages(session: &Session, messages: &[vault::Message]) -> String {
-    messages_html_with(session, messages, true)
 }
 
 pub fn session_messages_without_reasoning(session: &Session, messages: &[vault::Message]) -> String {
@@ -1282,7 +1274,7 @@ mod tests {
         assert!(!html.contains("class=\"user-bubble\""));
         assert!(html.contains("`代码` 怎么读"), "卡片顶部是原文：{html}");
         assert!(html.contains(design::mark()));
-        assert!(session_messages(&session, &session.messages).contains("class=\"translation-turn\""));
+        assert!(messages_html(&session, &session.messages).contains("class=\"translation-turn\""));
     }
 
     #[test]
@@ -1476,7 +1468,7 @@ mod tests {
         let mut session = sample_session(Entry::Search, RunPhase::Completed);
         session.messages[1].reasoning = "内部推理".to_owned();
         let full = messages_html(&session, &session.messages);
-        let hidden = messages_html_without_reasoning(&session, &session.messages);
+        let hidden = session_messages_without_reasoning(&session, &session.messages);
         assert!(full.contains("内部推理"));
         assert!(!hidden.contains("内部推理"));
         assert!(hidden.contains("<strong>这样</strong>"));
@@ -1668,7 +1660,7 @@ mod tests {
         session.messages[1].reasoning = "旧的推理".to_owned();
         let html = messages_html(&session, &session.messages);
         assert!(html.contains("旧的推理") && html.contains("class=\"work-item work-thinking\""));
-        let hidden = messages_html_without_reasoning(&session, &session.messages);
+        let hidden = session_messages_without_reasoning(&session, &session.messages);
         assert!(!hidden.contains("旧的推理"));
     }
 

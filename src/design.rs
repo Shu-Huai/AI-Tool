@@ -1788,6 +1788,7 @@ pub struct PanelPage<'a> {
 }
 
 /// 小窗：标题栏、会话消息、追问区和底栏。
+#[cfg(test)]
 pub fn panel_page(page: &PanelPage<'_>) -> String {
     panel_page_with_state(page, false, ToolPermission::Auto)
 }

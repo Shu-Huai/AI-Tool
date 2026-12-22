@@ -10,8 +10,6 @@
 //! - 边框在白底上对比度天然很低，它只用于装饰性分隔，
 //!   任何需要被「看见」的边界应改用带足够对比的 `border_strong`。
 
-#![allow(dead_code)]
-
 use std::fmt;
 
 /// 一个不透明 RGB 颜色。宁可自己定义也不用外部 crate，保证令牌层无依赖。
@@ -28,6 +26,7 @@ impl Rgb {
     }
 
     /// 解析 `#RRGGBB`。只接受这一个形式，避免 `#RGB`、颜色名等歧义写法。
+    #[cfg(test)]
     pub fn parse(value: &str) -> Option<Self> {
         let hex = value.strip_prefix('#')?;
         if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -43,6 +42,7 @@ impl Rgb {
     }
 
     /// WCAG 相对亮度，输入分量已按 sRGB 反伽马校正。
+    #[cfg(test)]
     pub fn luminance(self) -> f32 {
         fn channel(value: u8) -> f32 {
             let value = f32::from(value) / 255.0;
@@ -63,6 +63,7 @@ impl fmt::Display for Rgb {
 }
 
 /// WCAG 2.x 对比度，1.0 为同色，21.0 为黑白极值。
+#[cfg(test)]
 pub fn contrast(left: Rgb, right: Rgb) -> f32 {
     let first = left.luminance();
     let second = right.luminance();
@@ -143,6 +144,8 @@ pub fn themed_html(html: &str, preference: &str) -> String {
 }
 
 /// 令牌名。界面只认这些名字，具体色值集中在 [`Theme`] 里。
+// 其中一部分令牌只用于对齐 ui.css 和对比度校验，原生绘制并不直接取用。
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Token {
     Background,
@@ -165,6 +168,7 @@ pub enum Token {
     CodeBackground,
 }
 
+#[cfg(test)]
 impl Token {
     pub const ALL: [Token; 18] = [
         Token::Background,
@@ -213,12 +217,14 @@ impl Token {
 }
 
 /// 一段「前景色压在背景色上」的正文组合，必须达到 4.5:1。
+#[cfg(test)]
 pub struct TextPair {
     pub foreground: Token,
     pub background: Token,
 }
 
 /// 装饰性但需要可辨识的边界，按非文本对比 3:1 要求。
+#[cfg(test)]
 pub struct LinePair {
     pub line: Token,
     pub background: Token,
@@ -316,6 +322,7 @@ impl Palette {
     }
 
     /// 必须达到 4.5:1 的正文组合（WCAG AA 普通字号）。
+    #[cfg(test)]
     pub fn text_pairs(&self) -> Vec<TextPair> {
         use Token::*;
         vec![
@@ -383,6 +390,7 @@ impl Palette {
     }
 
     /// 需要被看见的边界（输入框、结果窗边框、焦点框），按非文本 3:1 要求。
+    #[cfg(test)]
     pub fn line_pairs(&self) -> Vec<LinePair> {
         use Token::*;
         vec![
@@ -448,10 +456,6 @@ impl Theme {
         self.mode
     }
 
-    pub fn palette(&self) -> Palette {
-        self.palette
-    }
-
     pub fn color(&self, token: Token) -> Rgb {
         self.palette.get(token)
     }
@@ -461,6 +465,7 @@ impl Theme {
     }
 
     /// 对比度不达标项。空结果表示这套令牌可以交付。
+    #[cfg(test)]
     pub fn contrast_failures(&self) -> Vec<String> {
         let mut failures = Vec::new();
         for pair in self.palette.text_pairs() {

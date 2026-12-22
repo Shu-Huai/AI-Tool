@@ -1,6 +1,7 @@
 /* AI Tool · Aurora Glass 视觉系统
-   令牌单源在本文件的 :root；组件只引用 var()/color-mix()。规格见
-   docs/superpowers/specs/2026-12-20-aurora-glass-design.md。 */
+   令牌单源在本文件的 :root；组件只引用 var()/color-mix()。现行视觉说明见
+   docs/技术设计.md 的「界面与视觉系统」；docs/superpowers/specs/2026-12-20-aurora-glass-design.md
+   是最初提案（配色、阅读宽度等已被当前实现取代），仅作历史参考。 */
 
 :root {
   color-scheme: light;
