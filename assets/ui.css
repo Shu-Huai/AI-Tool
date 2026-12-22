@@ -741,16 +741,18 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 .response hr { margin: 20px 0; border: 0; height: 1px; background: linear-gradient(90deg, transparent, var(--line-strong) 18%, var(--line-strong) 82%, transparent); }
 .response a { color: var(--brand-strong); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--brand) 38%, transparent); text-decoration-thickness: 1px; text-underline-offset: 3px; transition: color var(--dur-2) var(--ease-out), text-decoration-color var(--dur-2) var(--ease-out); }
 .response a:hover { color: var(--brand-hover); text-decoration-color: currentColor; }
-.response table {
-  display: block;
+.response .table-scroll {
   max-width: 100%;
   margin: 12px 0;
   overflow-x: auto;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+}
+.response table {
+  width: 100%;
   border-collapse: separate;
   border-spacing: 0;
-  background: var(--surface-raised);
 }
 .response th, .response td { padding: 8px 11px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; font-size: 13px; }
 .response th { background: linear-gradient(180deg, color-mix(in srgb, var(--brand-soft) 46%, var(--surface-raised)), var(--surface-sunken)); color: var(--ink-muted); font-size: 11.5px; font-weight: 650; }
@@ -822,7 +824,7 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
   font-weight: 600;
   white-space: nowrap;
 }
-.response :is(pre, table)::-webkit-scrollbar { height: 8px; }
+.response :is(pre, .table-scroll)::-webkit-scrollbar { height: 8px; }
 
 .reply-progress, .reply-note { color: var(--ink-muted); font-size: 12px; }
 .reply-progress { display: flex; align-items: center; gap: 6px; min-height: 25px; }

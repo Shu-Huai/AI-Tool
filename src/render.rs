@@ -54,7 +54,42 @@ pub fn cited_markdown(source: &str, references: &[&crate::vault::Reference]) -> 
     let events = transform_callouts(events, 0);
     let mut output = String::new();
     html::push_html(&mut output, events.into_iter());
-    if needs_filter { safe_html(&output, references) } else { output }
+    let output = if needs_filter { safe_html(&output, references) } else { output };
+    wrap_tables(&output)
+}
+
+/// 给每张表套一层横向滚动容器。
+///
+/// 滚动与外框不能都压在 table 上：table 一旦 `display:block`，外框会撑满
+/// 正文宽，里面的匿名表格却按内容收缩，表头底色和行分隔线只画到一半。
+/// 所以 div 负责外框和滚动，table 保持表格布局并吃满容器宽度。
+fn wrap_tables(html: &str) -> String {
+    const SCROLL: &str = "<div class=\"table-scroll\">";
+    let mut output = String::with_capacity(html.len() + 64);
+    let mut rest = html;
+    while !rest.is_empty() {
+        let start = rest.find("<table");
+        let end = rest.find("</table>");
+        match (start, end) {
+            (Some(start), Some(end)) if start < end => {
+                output.push_str(&rest[..start]);
+                let tag_end = rest[start..].find('>').map_or(rest.len(), |offset| start + offset + 1);
+                output.push_str(SCROLL);
+                output.push_str(&rest[start..tag_end]);
+                rest = &rest[tag_end..];
+            }
+            (_, Some(end)) => {
+                output.push_str(&rest[..end]);
+                output.push_str("</table></div>");
+                rest = &rest[end + "</table>".len()..];
+            }
+            _ => {
+                output.push_str(rest);
+                break;
+            }
+        }
+    }
+    output
 }
 
 /// 约定的围栏块：`chart` 的正文是 ECharts option JSON，`mermaid` 的正文是流程图源码，
@@ -456,6 +491,18 @@ mod tests {
     #[test]
     fn bold_becomes_strong() {
         assert_eq!(markdown("**hi**").trim(), "<p><strong>hi</strong></p>");
+    }
+
+    #[test]
+    fn tables_get_their_own_scroll_box() {
+        let html = markdown("| 项目 | 内容 |\n| --- | --- |\n| 部门 | PMT 云平台开发部 |\n");
+        assert!(html.contains("<div class=\"table-scroll\"><table>"), "{html}");
+        assert!(html.contains("</table></div>"), "{html}");
+        // 带链接时走 safe_html 过滤，外层的类名不能被过滤掉。
+        let filtered = markdown("| 列 |\n| --- |\n| [官网](https://example.com) |\n");
+        assert!(filtered.contains("<div class=\"table-scroll\"><table>"), "{filtered}");
+        assert!(filtered.contains("</table></div>"), "{filtered}");
+        assert!(!filtered.contains("<table class"), "{filtered}");
     }
 
     #[test]
