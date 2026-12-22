@@ -14,15 +14,7 @@ pub(crate) unsafe fn contains(window: HWND) -> bool {
     let mut previous_pid = 0;
     while !ancestor.is_null() {
         let class = crate::native_edit::window_class(ancestor);
-        if matches!(
-            class.as_str(),
-            "TscShellContainerClass"
-                | "TscShellAxHostClass"
-                | "IHWindowClass"
-                | "OPContainerClass"
-                | "OPWindowClass"
-                | "BBarWindowClass"
-        ) {
+        if is_remote_class(&class) {
             return true;
         }
         let mut pid = 0;
@@ -42,6 +34,20 @@ pub(crate) unsafe fn contains(window: HWND) -> bool {
     false
 }
 
+fn is_remote_class(class: &str) -> bool {
+    matches!(
+        class,
+        "TscShellContainerClass"
+            | "TscShellAxHostClass"
+            | "IHWindowClass"
+            | "OPContainerClass"
+            | "OPWindowClass"
+            | "BBarWindowClass"
+            | "Transparent Windows Client"
+            | "RAIL_WINDOW"
+    )
+}
+
 fn is_client(process: &str) -> bool {
     let process = process.to_ascii_lowercase();
     matches!(
@@ -55,20 +61,42 @@ fn is_client(process: &str) -> bool {
             | "todesk.exe"
             | "sunloginclient.exe"
             | "sunloginremote.exe"
+            | "gameviewer.exe"
             | "anydesk.exe"
             | "teamviewer.exe"
             | "teamviewerqs.exe"
+            | "teamviewer_desktop.exe"
             | "rustdesk.exe"
             | "parsecd.exe"
             | "srmanager.exe"
+            | "strwinclt.exe"
             | "ultraviewer_desktop.exe"
             | "screenconnect.windowsclient.exe"
+            | "remote workforce client.exe"
+            | "remoteworkforceclientwpf.exe"
+            | "rcclient.exe"
+            | "anyviewer.exe"
+            | "awesun.exe"
+            | "supremo.exe"
+            | "rutview.exe"
+            | "romfusclient.exe"
+            | "radmin.exe"
+            | "radmin3.exe"
+            | "wfica32.exe"
+            | "wfica64.exe"
+            | "wfica.exe"
+            | "cdviewer.exe"
+            | "vmware-remotemks.exe"
+            | "vmconnect.exe"
             | "vncviewer.exe"
             | "tvnviewer.exe"
     ) || process.strip_prefix("rustdesk-").is_some_and(|suffix| {
         // The official portable download includes its version in the filename.
         suffix.starts_with(|ch: char| ch.is_ascii_digit()) && suffix.ends_with(".exe")
     })
+    || process
+        .strip_prefix("aweray_remote")
+        .is_some_and(|suffix| suffix.ends_with(".exe"))
 }
 
 #[cfg(test)]
@@ -102,6 +130,55 @@ mod tests {
         ] {
             assert!(!is_client(exe), "{exe}");
         }
+    }
+
+    #[test]
+    fn matches_the_other_remote_clients_and_their_wildcard_names() {
+        for exe in [
+            "GameViewer.exe",
+            "wfica32.exe",
+            "wfica64.exe",
+            "wfica.exe",
+            "CDViewer.exe",
+            "vmware-remotemks.exe",
+            "vmconnect.exe",
+            "RCClient.exe",
+            "AnyViewer.exe",
+            "AweSun.exe",
+            "aweray_remote_1.2.3.exe",
+            "strwinclt.exe",
+            "supremo.exe",
+            "rutview.exe",
+            "ROMFUSClient.exe",
+            "radmin.exe",
+            "radmin3.exe",
+            "teamviewer_desktop.exe",
+            "Remote Workforce Client.exe",
+            "RemoteWorkforceClientWpf.exe",
+        ] {
+            assert!(is_client(exe), "{exe}");
+        }
+        for exe in [
+            "GameViewerLauncher.exe",
+            "GameViewerServer.exe",
+            "vmware-view.exe",
+            "aweray_remote_notes.txt",
+        ] {
+            assert!(!is_client(exe), "{exe}");
+        }
+    }
+
+    #[test]
+    fn matches_remote_session_window_classes() {
+        for class in [
+            "Transparent Windows Client",
+            "RAIL_WINDOW",
+            "TscShellContainerClass",
+            "IHWindowClass",
+        ] {
+            assert!(is_remote_class(class), "{class}");
+        }
+        assert!(!is_remote_class("Chrome_WidgetWin_1"));
     }
 
     #[test]

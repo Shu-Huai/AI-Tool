@@ -270,6 +270,34 @@ mod gesture_tests {
             (500, 6, 6)
         ));
     }
+
+    #[test]
+    fn injected_mouse_events_do_not_start_a_local_selection() {
+        let event = |flags| MSLLHOOKSTRUCT {
+            pt: POINT { x: 3, y: -4 },
+            mouseData: 0,
+            flags,
+            time: 1234,
+            dwExtraInfo: 0,
+        };
+        let point = |result: Option<POINT>| result.map(|point| (point.x, point.y));
+        let expected = Some((3, -4));
+        assert_eq!(point(forwarded_mouse_point(WM_LBUTTONDOWN, &event(0))), expected);
+        assert_eq!(point(forwarded_mouse_point(WM_LBUTTONUP, &event(0))), expected);
+        assert_eq!(
+            point(forwarded_mouse_point(WM_LBUTTONDOWN, &event(LLMHF_INJECTED))),
+            None
+        );
+        assert_eq!(
+            point(forwarded_mouse_point(WM_LBUTTONUP, &event(LLMHF_LOWER_IL_INJECTED))),
+            None
+        );
+        assert_eq!(
+            point(forwarded_mouse_point(WM_RBUTTONDOWN, &event(0))),
+            None
+        );
+        assert_eq!(point(forwarded_mouse_point(WM_MOUSEMOVE, &event(0))), None);
+    }
 }
 
 /// 刚建好的 WebView 文档还没加载完；这时候发进去的脚本会执行在空白文档上然后丢失。
@@ -5392,21 +5420,34 @@ fn plain_messages(messages: &[vault::Message]) -> String {
     text
 }
 
+/// 只把本机左键按下/抬起交给取词。其它设备通过远程控制注入的输入
+/// （`LLMHF_INJECTED`，例如被控端上的 SendInput）不算本机划词。
+fn forwarded_mouse_point(message: u32, event: &MSLLHOOKSTRUCT) -> Option<POINT> {
+    if !matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
+        return None;
+    }
+    if event.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0 {
+        return None;
+    }
+    Some(event.pt)
+}
+
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && matches!(wparam as u32, WM_LBUTTONDOWN | WM_LBUTTONUP) {
+    if code == HC_ACTION as i32 {
         let event = *(lparam as *const MSLLHOOKSTRUCT);
-        let point = event.pt;
-        EVENT_TIME.with(|time| time.set(event.time));
-        let message = if wparam as u32 == WM_LBUTTONDOWN {
-            MOUSE_DOWN
-        } else {
-            MOUSE_UP
-        };
-        APP.with(|slot| {
-            if let Some(app) = slot.get() {
-                PostMessageW(app.control, message, point.x as WPARAM, point.y as LPARAM);
-            }
-        });
+        if let Some(point) = forwarded_mouse_point(wparam as u32, &event) {
+            EVENT_TIME.with(|time| time.set(event.time));
+            let message = if wparam as u32 == WM_LBUTTONDOWN {
+                MOUSE_DOWN
+            } else {
+                MOUSE_UP
+            };
+            APP.with(|slot| {
+                if let Some(app) = slot.get() {
+                    PostMessageW(app.control, message, point.x as WPARAM, point.y as LPARAM);
+                }
+            });
+        }
     }
     CallNextHookEx(null_mut(), code, wparam, lparam)
 }
