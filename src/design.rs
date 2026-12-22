@@ -2597,6 +2597,8 @@ mod tests {
 
     #[test]
     fn history_sidebar_exposes_a_keyboard_reachable_resize_handle() {
+        // Windows 检出可能把 CSS 转成 CRLF；断言只关心规则内容，不关心换行符。
+        let css = CSS.replace("\r\n", "\n");
         let page = chat_page(&ChatPage {
             model: "deepseek-chat",
             history: "<p>今天</p>",
@@ -2613,10 +2615,10 @@ mod tests {
         assert!(page.contains("SIDEBAR_MIN=180") && page.contains("SIDEBAR_MAX=520") && page.contains("SIDEBAR_ROOM=360"));
         assert!(page.contains("localStorage.setItem(SIDEBAR_KEY"), "拖出来的宽度要记住");
         // 窄窗的默认宽度走同一个变量，分隔条位置才能一直贴着栏的右缘。
-        assert!(CSS.contains(".side-resizer {\n  position: absolute;"));
-        assert!(CSS.contains("left: var(--sidebar-w);"));
-        assert!(CSS.contains("@media (max-width: 860px) {\n  .app-body { --sidebar-w: 204px; }"));
-        assert!(CSS.contains("@media (max-width: 580px) {\n  .app-body { --sidebar-w: 164px; }"));
+        assert!(css.contains(".side-resizer {\n  position: absolute;"));
+        assert!(css.contains("left: var(--sidebar-w);"));
+        assert!(css.contains("@media (max-width: 860px) {\n  .app-body { --sidebar-w: 204px; }"));
+        assert!(css.contains("@media (max-width: 580px) {\n  .app-body { --sidebar-w: 164px; }"));
     }
 
     #[test]
@@ -3201,14 +3203,15 @@ mod tests {
     #[test]
     fn reply_copy_button_metrics_apply_without_a_sources_toolbar() {
         // 尺寸写在基础规则上，来源工具栏只负责定位；翻译、解释卡片才能和搜索用同一个按钮。
-        let start = CSS.find("\n.copy-reply {").expect("应有复制按钮的基础规则");
-        let end = start + CSS[start..].find('}').expect("基础规则应闭合");
-        let rule = &CSS[start..end];
+        let css = CSS.replace("\r\n", "\n");
+        let start = css.find("\n.copy-reply {").expect("应有复制按钮的基础规则");
+        let end = start + css[start..].find('}').expect("基础规则应闭合");
+        let rule = &css[start..end];
         for marker in ["min-width: 72px;", "min-height: 32px;", "padding: 4px 8px;", "font-size: 12px;"] {
             assert!(rule.contains(marker), "复制按钮基础规则缺少 {marker}");
         }
         assert!(!rule.contains("grid-area"), "定位不应写进基础规则");
-        assert!(CSS.contains(".response-toolbar-sources .copy-reply {\n  grid-area: 1 / 2;"));
+        assert!(css.contains(".response-toolbar-sources .copy-reply {\n  grid-area: 1 / 2;"));
     }
 
     #[test]

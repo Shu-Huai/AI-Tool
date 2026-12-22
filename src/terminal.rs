@@ -539,7 +539,10 @@ mod tests {
         let located = call(&TerminalTool::new(), args("pwd", Some(&notes_text), Some(30)));
         assert_eq!(located["exit_code"], json!(0), "{located}");
         let out = located["stdout"].as_str().unwrap();
-        assert_eq!(norm(out), norm(&notes_text), "{out} vs {notes_text}");
+        // temp_dir 在 CI 上可能带 8.3 短名（RUNNER~1），PowerShell 输出的是长名，比较前统一成规范路径。
+        let resolved = std::fs::canonicalize(&notes).unwrap();
+        let expected = resolved.to_string_lossy().into_owned();
+        assert_eq!(norm(out), norm(&expected), "{out} vs {expected}");
 
         let _ = std::fs::remove_dir_all(&home);
     }
