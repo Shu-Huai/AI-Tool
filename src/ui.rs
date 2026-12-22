@@ -208,7 +208,7 @@ impl Painter {
     /// 返回空句柄时调用方应交给 `DefWindowProc`。
     ///
     /// `surface` 决定控件自己的底色：标签要与窗口融为一体，输入框才需要一块卡片底。
-    /// 标签若也用卡片底，会在浅紫背景上留下一排白板，比不设主题更难看。
+/// 标签若也用卡片底，会在浅蓝背景上留下一排白板，比不设主题更难看。
     pub fn control_colors(&self, device: HDC, surface: Surface, muted: bool) -> HBRUSH {
         unsafe {
             SetBkMode(device, TRANSPARENT as i32);

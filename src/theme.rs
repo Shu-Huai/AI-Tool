@@ -3,8 +3,8 @@
 //! 这一层只负责「颜色是什么、对不对」，不碰任何窗口句柄。界面取色一律走
 //! [`Theme::color`]，不要在绘制处硬编码 RGB，否则换肤和对比度校验都会失效。
 //!
-//! 配色来自 Aurora Glass 视觉系统：紫蓝品牌色 + 青蓝数据色（用于强调、检索与
-//! 选中态）。取色以 `ui.css` 的令牌为同一口径，原生层用合成后的不透明色：
+//! 配色来自 Aurora Glass 视觉系统：蓝色品牌色 + 青色数据色 + 绿色只作极光尾与
+//! 成功态，整体偏蓝不偏绿。取色以 `ui.css` 的令牌为同一口径，原生层用合成后的不透明色：
 //! - 强调色是数据色，文字与填充共用 `accent` / `accent_text`（同值）；
 //! - 深色模式另立一套令牌，而不是把浅色值取反；
 //! - 边框在白底上对比度天然很低，它只用于装饰性分隔，
@@ -185,49 +185,49 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// 浅色模式。`accent` / `accent_text` 同为数据色（青蓝，对白底 5.83:1）。
+    /// 浅色模式。`accent` / `accent_text` 同为数据色（青，对白底 5.83:1）。
     pub const LIGHT: Palette = Palette {
-        background: Rgb::new(0xF3, 0xF5, 0xFC),
+        background: Rgb::new(0xF2, 0xF6, 0xFC),
         surface: Rgb::new(0xFF, 0xFF, 0xFF),
-        surface_raised: Rgb::new(0xFB, 0xFC, 0xFF),
-        foreground: Rgb::new(0x19, 0x18, 0x28),
-        foreground_muted: Rgb::new(0x5B, 0x5B, 0x77),
-        border: Rgb::new(0xE4, 0xE6, 0xF3),
-        border_strong: Rgb::new(0x7F, 0x7E, 0x9B),
-        primary: Rgb::new(0x5B, 0x3F, 0xE8),
-        primary_text: Rgb::new(0x45, 0x27, 0xC9),
+        surface_raised: Rgb::new(0xF8, 0xFB, 0xFF),
+        foreground: Rgb::new(0x12, 0x20, 0x33),
+        foreground_muted: Rgb::new(0x4F, 0x60, 0x7C),
+        border: Rgb::new(0xDF, 0xE8, 0xF4),
+        border_strong: Rgb::new(0x6F, 0x88, 0xA8),
+        primary: Rgb::new(0x25, 0x63, 0xEB),
+        primary_text: Rgb::new(0x1B, 0x45, 0xBE),
         on_primary: Rgb::new(0xFF, 0xFF, 0xFF),
         accent: Rgb::new(0x0B, 0x6E, 0x88),
         accent_text: Rgb::new(0x0B, 0x6E, 0x88),
         on_accent: Rgb::new(0xFF, 0xFF, 0xFF),
-        selection: Rgb::new(0xE1, 0xDC, 0xFB),
-        focus_ring: Rgb::new(0x5B, 0x3F, 0xE8),
+        selection: Rgb::new(0xDC, 0xE9, 0xFF),
+        focus_ring: Rgb::new(0x25, 0x63, 0xEB),
         destructive: Rgb::new(0xBD, 0x2B, 0x68),
         on_destructive: Rgb::new(0xFF, 0xFF, 0xFF),
-        code_background: Rgb::new(0xF6, 0xF7, 0xFD),
+        code_background: Rgb::new(0xF4, 0xF8, 0xFE),
     };
 
-    /// 深色模式。不是浅色取反：正文用略带紫的冷白，品牌与数据色整体提亮，
+    /// 深色模式。不是浅色取反：正文用略带蓝的冷白，品牌与数据色整体提亮，
     /// 否则在近黑底上会糊成一片。
     pub const DARK: Palette = Palette {
-        background: Rgb::new(0x09, 0x0B, 0x17),
-        surface: Rgb::new(0x13, 0x15, 0x28),
-        surface_raised: Rgb::new(0x1A, 0x1D, 0x35),
-        foreground: Rgb::new(0xF0, 0xF1, 0xFB),
-        foreground_muted: Rgb::new(0xA7, 0xAB, 0xC9),
-        border: Rgb::new(0x22, 0x25, 0x3F),
-        border_strong: Rgb::new(0x76, 0x7B, 0xA3),
-        primary: Rgb::new(0x8D, 0x78, 0xFF),
-        primary_text: Rgb::new(0xCB, 0xC2, 0xFF),
-        on_primary: Rgb::new(0x0B, 0x0D, 0x1B),
+        background: Rgb::new(0x08, 0x12, 0x1F),
+        surface: Rgb::new(0x0E, 0x1D, 0x31),
+        surface_raised: Rgb::new(0x13, 0x26, 0x3F),
+        foreground: Rgb::new(0xE9, 0xF1, 0xFB),
+        foreground_muted: Rgb::new(0x9D, 0xB0, 0xCA),
+        border: Rgb::new(0x1C, 0x2F, 0x4B),
+        border_strong: Rgb::new(0x7D, 0x9C, 0xC4),
+        primary: Rgb::new(0x6A, 0xA9, 0xFF),
+        primary_text: Rgb::new(0xA9, 0xCD, 0xFF),
+        on_primary: Rgb::new(0x07, 0x12, 0x1F),
         accent: Rgb::new(0x6C, 0xD8, 0xF0),
         accent_text: Rgb::new(0x6C, 0xD8, 0xF0),
-        on_accent: Rgb::new(0x0B, 0x0D, 0x1B),
-        selection: Rgb::new(0x38, 0x33, 0x69),
-        focus_ring: Rgb::new(0xA9, 0x98, 0xFF),
+        on_accent: Rgb::new(0x07, 0x12, 0x1F),
+        selection: Rgb::new(0x1C, 0x3A, 0x66),
+        focus_ring: Rgb::new(0x9C, 0xC4, 0xFF),
         destructive: Rgb::new(0xFF, 0x92, 0xBD),
-        on_destructive: Rgb::new(0x0B, 0x0D, 0x1B),
-        code_background: Rgb::new(0x0E, 0x10, 0x22),
+        on_destructive: Rgb::new(0x07, 0x12, 0x1F),
+        code_background: Rgb::new(0x0A, 0x18, 0x29),
     };
 
     pub fn get(&self, token: Token) -> Rgb {

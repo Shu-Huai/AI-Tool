@@ -5275,7 +5275,7 @@ unsafe extern "system" fn window_proc(
                     ui::Surface::Bare
                 };
                 // WM_CTLCOLOR* 的 lparam 才是要上色的子控件；只有状态行用弱化色，
-                // 说明文字要保持正文色，否则浅紫底上的灰字对比度不够。
+// 说明文字要保持正文色，否则浅蓝底上的灰字对比度不够。
                 let target = lparam as HWND;
                 let muted = target == app.status;
                 let brush = app.painter.control_colors(wparam as HDC, surface, muted);

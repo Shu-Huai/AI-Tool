@@ -66,7 +66,7 @@ pub fn icon(name: &str) -> String {
     )
 }
 
-/// 产品标记：紫色圆角方块里一颗星。
+/// 产品标记：蓝色圆角方块里一颗星。
 pub fn mark() -> &'static str {
     r#"<span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 0 15.6 8.16 24 12 15.6 15.6 12 24 8.16 15.6 0 12 8.16 8.16Z"/></svg></span>"#
 }
