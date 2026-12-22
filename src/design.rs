@@ -41,8 +41,9 @@ const ICONS: &[(&str, &str)] = &[
     ("sync", r#"<path d="M19 10a7 7 0 0 0-12-4L4 9m0-4v4h4m-3 5a7 7 0 0 0 12 4l3-3m0 4v-4h-4"/>"#),
     ("download", r#"<path d="M12 4v11m-4-4 4 4 4-4M5 16v3a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3"/>"#),
     ("check", r#"<path d="m5 12 4 4L19 6"/>"#),
-    ("eye", r#"<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.5"/>"#),
-    ("folder", r#"<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>"#),
+  ("eye", r#"<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.5"/>"#),
+  ("appearance", r#"<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor" stroke="none"/>"#),
+  ("folder", r#"<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>"#),
 ];
 
 // The tray renders this small SVG subset into its native menu DC. WebViews use the
@@ -2022,6 +2023,8 @@ pub struct SettingsPage<'a> {
     pub launch_at_login: bool,
     pub active_hotkey: Option<&'a str>,
     pub tavily_api_key: &'a str,
+    /// 外观模式：`light` / `dark` / `system`。
+    pub theme: &'a str,
     pub webdav_state: &'a str,
     pub update_state: &'a str,
     /// 页面打开时显示的状态提示（例如保存成功）。
@@ -2047,6 +2050,7 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
     let nav = [
         ("model", "模型与搜索", "gear"),
         ("language", "翻译", "language"),
+        ("appearance", "外观", "appearance"),
         ("keys", "快捷键与窗口", "keyboard"),
         ("sync", "WebDAV 同步", "sync"),
         ("update", "更新", "download"),
@@ -2098,6 +2102,20 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
     );
 
     let active = page.active_hotkey.unwrap_or("未注册");
+    let theme = crate::theme::Preference::parse(page.theme);
+    let theme_options = [("light", "浅色"), ("dark", "深色"), ("system", "跟随系统")]
+        .iter()
+        .map(|(value, label)| format!(
+            r#"<option value="{value}"{active}>{label}</option>"#,
+            active = if crate::theme::Preference::parse(value) == theme { " selected" } else { "" }
+        ))
+        .collect::<String>();
+    let appearance_section = format!(
+        r#"<section class="settings-section"><h2>深色模式</h2>
+  <label class="field"><div>外观<small>选「跟随系统」时随 Windows 的浅色或深色偏好切换。</small></div><div>{theme}</div></label>
+</section>"#,
+        theme = select(r#"data-field="theme""#, &theme_options),
+    );
     let keys_section = format!(r#"<section class="settings-section"><h2>全局快捷键</h2>
   <label class="field"><div>快捷聊天<small id="active-hotkey">当前生效：{active}</small>
     <small id="shortcut-help">点击框后按下组合键，注册成功即生效。</small></div>
@@ -2175,6 +2193,7 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
           <h1 id="settings-title">模型与搜索</h1>
           <div data-page="model">{model_section}</div>
           <div data-page="language" hidden>{language_section}</div>
+          <div data-page="appearance" hidden>{appearance_section}</div>
           <div data-page="keys" hidden>{keys_section}</div>
           <div data-page="sync" hidden>{sync_section}</div>
           <div data-page="update" hidden>{update_section}</div>
@@ -2203,6 +2222,7 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
         nav = nav,
         model_section = model_section,
         language_section = language_section,
+        appearance_section = appearance_section,
         keys_section = keys_section,
         sync_section = sync_section,
         update_section = update_section,
@@ -2212,7 +2232,7 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
 }
 
 const SETTINGS_SCRIPT: &str = r#"(function(){
-  var titles={model:'模型与搜索',language:'翻译',keys:'快捷键与窗口',sync:'WebDAV 同步',update:'更新'};
+var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'快捷键与窗口',sync:'WebDAV 同步',update:'更新'};
   var current='model', statuses=Object.create(null);
   var footer=document.querySelector('.settings-footer');
   var status=document.getElementById('settings-status');
@@ -2487,6 +2507,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn style_has_an_explicit_light_dark_and_system_color_scheme() {
+        assert!(CSS.contains(":root[data-theme=\"light\"] { color-scheme: light; }"));
+        assert!(CSS.contains(":root[data-theme=\"dark\"] { color-scheme: dark; }"));
+        assert!(
+            CSS.contains(":root[data-theme=\"system\"] { color-scheme: light dark; }"),
+            "跟随系统时要把配色交回 color-scheme，系统切换才能即时生效"
+        );
+    }
+
+    #[test]
     fn panel_and_toolbar_close_on_escape() {
         let page = panel_page(&PanelPage {
             kind: PanelKind::Quick,
@@ -2646,6 +2676,7 @@ mod tests {
             launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "".into(),
+            theme: "system",
             webdav_state: "".into(),
             update_state: "".into(),
             status: "".into(),
@@ -2716,6 +2747,7 @@ mod tests {
             launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "",
+            theme: "system",
             webdav_state: "",
             update_state: "",
             status: "",
@@ -2970,13 +3002,24 @@ mod tests {
             launch_at_login: false,
             active_hotkey: Some("Ctrl+F1"),
             tavily_api_key: "",
+            theme: "system",
             webdav_state: "{}",
             update_state: r#"{"message":"</script><script>alert(1)</script>"}"#,
             status: "",
         });
-        for id in ["model", "language", "keys", "sync", "update"] {
+        for id in ["model", "language", "appearance", "keys", "sync", "update"] {
             assert!(page.contains(&format!("data-page=\"{id}\"")), "缺少 {id}");
         }
+        assert!(page.contains("appearance:'外观'"), "标题映射缺少外观页");
+        assert!(page.contains(r#"data-field="theme""#));
+        for (value, label) in [("light", "浅色"), ("dark", "深色"), ("system", "跟随系统")] {
+            assert!(page.contains(&format!(r#"<option value="{value}""#)), "缺少主题选项 {value}");
+            assert!(page.contains(label), "缺少主题选项文案 {label}");
+        }
+        assert!(
+            page.contains(r#"<option value="system" selected>跟随系统</option>"#),
+            "默认应选中跟随系统"
+        );
         assert!(page.contains("data-action=\"save\""));
         assert!(page.contains("data-field=\"endpoint\""));
         assert!(!page.contains("quick_disable_thinking"));
@@ -3017,6 +3060,7 @@ mod tests {
             launch_at_login: true,
             active_hotkey: None,
             tavily_api_key: "",
+            theme: "system",
             webdav_state: "{}",
             update_state: "{}",
             status: "",

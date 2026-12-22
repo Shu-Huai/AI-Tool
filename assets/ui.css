@@ -160,6 +160,8 @@
 
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
+/* 跟随系统：交回浏览器按 Windows 的浅色/深色偏好选 light-dark()，系统切换时页面不必重载。 */
+:root[data-theme="system"] { color-scheme: light dark; }
 
 /* ---------- 基础 ---------- */
 

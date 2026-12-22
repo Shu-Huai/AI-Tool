@@ -8,9 +8,40 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tauri::window::{Effect, EffectsBuilder};
 use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+/// 设置里的外观偏好（0 跟随系统、1 浅色、2 深色）。自定义协议回调可能不在主线程，
+/// 读不了 thread-local 的 `APP`，所以这里单独存一份，由服务端渲染页面时读取。
+static THEME_PREFERENCE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_theme_preference(preference: &str) {
+    let value = match crate::theme::Preference::parse(preference) {
+        crate::theme::Preference::Light => 1,
+        crate::theme::Preference::Dark => 2,
+        crate::theme::Preference::System => 0,
+    };
+    THEME_PREFERENCE.store(value, Ordering::Relaxed);
+}
+
+pub fn theme_preference() -> &'static str {
+    match THEME_PREFERENCE.load(Ordering::Relaxed) {
+        1 => "light",
+        2 => "dark",
+        _ => "system",
+    }
+}
+
+/// 显式选了浅色/深色时，窗口标题栏也跟着定下来；跟随系统就交还给 Tauri（None）。
+pub fn window_theme() -> Option<tauri::Theme> {
+    match theme_preference() {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        _ => None,
+    }
+}
 
 fn pages() -> &'static Mutex<HashMap<&'static str, String>> {
     static PAGES: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
@@ -58,14 +89,15 @@ pub fn view_name(label: &str) -> Option<&'static str> {
 }
 
 pub fn page_for(view: &str) -> String {
-    pages()
+    let html = pages()
         .lock()
         .ok()
         .and_then(|pages| pages.get(view).cloned())
         .unwrap_or_else(|| {
             "<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>"
                 .to_owned()
-        })
+        });
+    crate::theme::themed_html(&html, theme_preference())
 }
 
 /// 与旧 `build_view` 同一个 WebView2 缓存目录（测试用 `WEBVIEW2_USER_DATA_FOLDER` 隔离）。
@@ -126,6 +158,7 @@ pub fn create(app: &tauri::AppHandle, view: &'static str, login_launch: bool) ->
         .always_on_top(floating)
         .skip_taskbar(floating)
         .focusable(view != "bar")
+        .theme(window_theme())
         .initialization_script(IPC_SHIM);
     if result_only || view == "full" {
         builder = builder

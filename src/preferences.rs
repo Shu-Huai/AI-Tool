@@ -103,7 +103,7 @@ impl Preferences {
         self.capturing_shortcut.get()
     }
 
-    fn run_script(&self, script: &str) {
+    pub(super) fn run_script(&self, script: &str) {
         let slot = self.view.borrow();
         let Some(view) = slot.as_ref() else {
             return;
@@ -215,6 +215,7 @@ pub fn render(app: &App) {
         launch_at_login: settings.launch_at_login,
         active_hotkey: active_hotkey.as_deref(),
         tavily_api_key: &settings.tavily_api_key,
+        theme: &settings.theme,
         webdav_state: &webdav_state,
         update_state: &update_state,
         status: "",
@@ -317,6 +318,10 @@ pub fn handle(app: &App, message: &serde_json::Value) {
 fn edited(app: &App, message: &serde_json::Value, page: &str) -> Result<Settings, String> {
     let text = |key: &str| message[key].as_str().unwrap_or("").trim().to_owned();
     let mut settings = app.settings().ok_or("无法读取本机设置。")?;
+    if page == "appearance" {
+        settings.theme = crate::theme::Preference::parse(&text("theme")).key().to_owned();
+        return Ok(settings);
+    }
     if page == "language" {
         settings.language = text("language");
         settings.source_language = text("source_language");
@@ -364,7 +369,7 @@ fn set_shortcut(app: &App, message: &serde_json::Value) {
 
 fn save(app: &App, message: &serde_json::Value) {
     let page = match message["page"].as_str() {
-        Some(page @ ("model" | "language" | "keys")) => page,
+        Some(page @ ("model" | "language" | "appearance" | "keys")) => page,
         _ => return,
     };
     let result = edited(app, message, page).and_then(|settings| {
@@ -377,6 +382,10 @@ fn save(app: &App, message: &serde_json::Value) {
         }
         settings.save_to(&Settings::path()).map_err(|error| format!("保存失败：{error}"))?;
         app.set_settings(settings);
+        if page == "appearance" {
+            // 保存成功才换外观；apply_theme 幂等，同一种模式再保存不会重画图表。
+            app.apply_theme();
+        }
         Ok(())
     });
     match result {

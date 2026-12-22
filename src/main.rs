@@ -377,7 +377,10 @@ struct App {
     selected: RefCell<Option<Selection>>,
     requests: SyncSender<Request>,
     reports: Receiver<Report>,
-    painter: Painter,
+    painter: RefCell<Painter>,
+    /// 最近一次推给原生窗口/页面的（外观偏好, 实际模式）：偏好变了要改页面根属性，
+    /// 跟随系统时实际模式变了也要重推原生颜色。
+    applied_theme: Cell<Option<(&'static str, theme::Mode)>>,
     /// 启动时读到的配置；读不出来就为 None，点翻译时提示去建配置文件。
     settings: RefCell<Option<settings::Settings>>,
     shortcut: Cell<Option<hotkey::Shortcut>>,
@@ -555,7 +558,7 @@ unsafe fn start_engine(
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(std::ptr::null());
-        let painter = Painter::new(Theme::system())
+        let mut painter = Painter::new(Theme::system())
             .ok_or_else(|| std::io::Error::other("无法创建界面画刷，可能 GDI 资源不足"))?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -577,6 +580,12 @@ unsafe fn start_engine(
                 None
             }
         };
+        // 页面/标题栏/原生控件都按设置里的外观偏好起第一屏；跟随系统时保留系统解析。
+        let preference = settings.as_ref().map(|settings| settings.theme.as_str()).unwrap_or("system");
+        shell::set_theme_preference(preference);
+        if !painter.retheme(Theme::from_preference(preference)) {
+            selection::diagnostic("切换原生界面配色失败，沿用系统外观");
+        }
         // 启动项跟着配置走：程序升过级或换了位置，旧登记也要改成当前这份。
         if let Some(settings) = settings.as_ref() {
             if let Err(error) = autostart::reconcile(&handle, settings.launch_at_login) {
@@ -607,6 +616,12 @@ unsafe fn start_engine(
             [CW_USEDEFAULT, CW_USEDEFAULT, 1, 1],
             null_mut(),
         )?;
+        // 类登记时画刷还是系统外观那套；换成设置里的偏好后把类底色也指过去。
+        SetClassLongPtrW(
+            control,
+            GCLP_HBRBACKGROUND as i32,
+            painter.background_brush() as isize,
+        );
         // 窗口建出来才知道它在哪块屏、那块屏多少 DPI；
         // 先用占位尺寸创建，再按真实 DPI 放大并居中。
         place_process_window(control, ui::metric::CONTROL_SIZE);
@@ -710,7 +725,8 @@ unsafe fn start_engine(
                 selected: RefCell::new(None),
                 requests,
                 reports,
-                painter,
+                painter: RefCell::new(painter),
+                applied_theme: Cell::new(None),
                 settings: RefCell::new(settings),
                 shortcut: Cell::new(None),
                 live: RefCell::new(None),
@@ -734,6 +750,7 @@ unsafe fn start_engine(
             full::mount(app);
             preferences::render(app);
         });
+        App::with(|app| app.apply_theme());
 
         // 状态行要在 App 装好之后才能拿到 Painter，所以放在这里而不是建控件时。
         let _ = set_font(status, ui::metric::FONT_TITLE);
@@ -818,6 +835,70 @@ impl App {
         if let Some(bar) = self.tauri.get_webview_window("bar") {
             let _ = bar.eval(&script);
         }
+    }
+
+    /// 把设置里的外观偏好推到窗口和已经打开的页面。幂等：同一偏好同一模式重复调用不重画。
+    /// 「跟随系统」时页面与窗口都交还给系统；系统事后切换由 `sync_system_theme` 重推原生部分。
+    fn apply_theme(&self) {
+        let preference = theme::Preference::parse(
+            &self.settings().map(|settings| settings.theme).unwrap_or_else(|| "system".to_owned()),
+        );
+        let theme = Theme::from_preference(preference.key());
+        shell::set_theme_preference(preference.key());
+        let previous = self.applied_theme.get();
+        let current = (preference.key(), theme.mode());
+        self.applied_theme.set(Some(current));
+        if !self.painter.borrow_mut().retheme(theme) {
+            selection::diagnostic("切换原生界面配色失败，沿用原配色");
+        }
+        unsafe {
+            if !self.control.is_null() {
+                SetClassLongPtrW(
+                    self.control,
+                    GCLP_HBRBACKGROUND as i32,
+                    self.painter.borrow().background_brush() as isize,
+                );
+                self.painter.borrow().apply_title_bar(self.control);
+                RedrawWindow(
+                    self.control,
+                    std::ptr::null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
+        }
+        let window_theme = shell::window_theme();
+        for label in ["bar", "result", "quick", "full", "settings"] {
+            if let Some(window) = self.tauri.get_webview_window(label) {
+                let _ = window.set_theme(window_theme);
+            }
+        }
+        if previous == Some(current) {
+            return;
+        }
+        let key = serde_json::Value::String(preference.key().to_owned());
+        let script = format!(
+            "(function(){{document.documentElement.setAttribute('data-theme',{key});if(window.rethemeRich){{try{{window.rethemeRich();}}catch(error){{}}}}}})();"
+        );
+        self.full.run_script(&script);
+        self.preferences.run_script(&script);
+        self.result.run_script(&script);
+        self.quick.run_script(&script);
+        if let Some(window) = self.tauri.get_webview_window("bar") {
+            let _ = window.eval(&script);
+        }
+    }
+
+    /// 系统外观变化（WM_SETTINGCHANGE）：只有「跟随系统」且解析出的模式真的变了才重推。
+    fn sync_system_theme(&self) {
+        let Some(settings) = self.settings() else { return; };
+        if theme::Preference::parse(&settings.theme) != theme::Preference::System {
+            return;
+        }
+        if self.applied_theme.get().map(|(_, mode)| mode) == Some(Theme::system().mode()) {
+            return;
+        }
+        self.apply_theme();
     }
 
     fn shortcut_label(&self) -> Option<String> {
@@ -2647,7 +2728,12 @@ unsafe fn build_view_at(
     );
     let mode = Theme::system().mode();
     let color_scheme = if mode == theme::Mode::Dark { "dark" } else { "light" };
-    let html = html.replacen("<html ", &format!("<html data-theme=\"{color_scheme}\" "), 1);
+    // 页面已经自带 data-theme（设置里选了浅色/深色/跟随系统）就尊重它，不再按系统覆盖。
+    let html = if html.contains("data-theme=") {
+        html.to_owned()
+    } else {
+        html.replacen("<html ", &format!("<html data-theme=\"{color_scheme}\" "), 1)
+    };
     let initial_document = Cell::new(true);
     let mut context = wry::WebContext::new(Some(directory.to_owned()));
     let mut builder = wry::WebViewBuilder::new_with_web_context(&mut context)
@@ -2935,6 +3021,7 @@ mod webview_tests {
             launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "",
+            theme: "system",
             webdav_state: "{}",
             update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
             status: "",
@@ -3335,6 +3422,7 @@ mod webview_tests {
             launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "",
+            theme: "system",
             webdav_state: "{}",
             update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
             status: "",
@@ -3635,6 +3723,61 @@ mod webview_tests {
         assert_page_ready("full", &chat, &ready, (760, 520));
     }
 
+    /// 主题设置：页面根上的偏好决定整页令牌；浅色、深色、跟随系统各按自己的规则算色。
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_theme_preference_switches_page_tokens() {
+        let page = theme::themed_html(
+            &design::settings_page(&design::SettingsPage {
+                endpoint: "https://example.invalid",
+                api_key: "",
+                model: "test-model",
+                language: "auto",
+                source_language: "auto",
+                quick_hotkey: "Ctrl+F1",
+                restore_minutes: 3,
+                launch_at_login: false,
+                active_hotkey: None,
+                tavily_api_key: "",
+                theme: "system",
+                webdav_state: "{}",
+                update_state: "{}",
+                status: "",
+            }),
+            "system",
+        );
+        let ready = r#"(() => { try {
+          if(window.__themeFailure) return window.__themeFailure;
+          if(window.__themePassed) return true;
+          const root=document.documentElement;
+          const select=document.querySelector('[data-field=theme]');
+          if(!root||!select) return 'waiting for the settings page';
+          const read=()=>({ink:getComputedStyle(document.body).color,scheme:getComputedStyle(root).colorScheme});
+          const opened=root.getAttribute('data-theme')==='system'&&select.value==='system';
+          root.setAttribute('data-theme','light');
+          const light=read();
+          root.setAttribute('data-theme','dark');
+          const dark=read();
+          root.setAttribute('data-theme','system');
+          const system=read();
+          const wants=window.matchMedia('(prefers-color-scheme: dark)').matches;
+          const ok=opened&&light.scheme==='light'&&dark.scheme==='dark'&&
+            system.scheme==='light dark'&&light.ink!==dark.ink&&
+            system.ink===(wants?dark.ink:light.ink);
+          if(!ok){
+            window.__themeFailure=JSON.stringify({opened,light,dark,system,wants,
+              options:select.options.length,selected:select.value});
+            window.__themePassed=false;
+            return window.__themeFailure;
+          }
+          return window.__themePassed=true;
+        } catch(error) {
+          window.__themePassed=false;
+          return (window.__themeFailure='theme switch test error: '+error+' at '+error.stack);
+        } })()"#;
+        assert_page_ready("settings", &page, &ready, (980, 720));
+    }
+
     /// 自绘提示层必须接管 title / alt，长路径要换行收在窗口内，原生提示不再出现。
     #[test]
     #[ignore = "需要本机 WebView2 和 Windows 消息循环"]
@@ -3758,6 +3901,7 @@ mod webview_tests {
             launch_at_login: false,
             active_hotkey: None,
             tavily_api_key: "",
+            theme: "system",
             webdav_state: "{}",
             update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
             status: "",
@@ -5302,6 +5446,8 @@ unsafe extern "system" fn window_proc(
         let low = wparam as u16;
         let panel = app.panel(window);
         match message {
+            // Windows 换了浅色/深色外观：只有「跟随系统」时才重推原生颜色。
+            WM_SETTINGCHANGE if window == app.control => app.sync_system_theme(),
             MOUSE_DOWN => app.mouse_down(POINT {
                 x: wparam as i32,
                 y: lparam as i32,
@@ -5311,7 +5457,7 @@ unsafe extern "system" fn window_proc(
                 y: lparam as i32,
             }),
             WM_ERASEBKGND => {
-                return app.painter.erase_background(window) as LRESULT;
+            return app.painter.borrow().erase_background(window) as LRESULT;
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
                 let surface = if message == WM_CTLCOLOREDIT {
@@ -5323,7 +5469,7 @@ unsafe extern "system" fn window_proc(
 // 说明文字要保持正文色，否则浅蓝底上的灰字对比度不够。
                 let target = lparam as HWND;
                 let muted = target == app.status;
-                let brush = app.painter.control_colors(wparam as HDC, surface, muted);
+            let brush = app.painter.borrow().control_colors(wparam as HDC, surface, muted);
                 return brush as LRESULT;
             }
             WM_CLOSE if window == app.control => {
@@ -5608,7 +5754,7 @@ unsafe fn child(
 unsafe fn set_font(window: HWND, points: i32) {
     let dressed = APP.with(|slot| {
         slot.get()
-            .map(|app| app.painter.dress_control(window, points))
+                .map(|app| app.painter.borrow().dress_control(window, points))
             .is_some()
     });
     if !dressed {
@@ -5621,7 +5767,7 @@ unsafe fn use_ui_font(window: HWND) {
     let painted = APP.with(|slot| {
         slot.get()
             .map(|app| {
-                app.painter.dress_control(window, ui::metric::FONT_BODY);
+                    app.painter.borrow().dress_control(window, ui::metric::FONT_BODY);
             })
             .is_some()
     });

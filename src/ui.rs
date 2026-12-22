@@ -128,6 +128,43 @@ impl Painter {
         &self.theme
     }
 
+    /// 换一套令牌：先造好新画刷再删旧的；创建失败时保持原样，不会留下半套颜色。
+    pub fn retheme(&mut self, theme: Theme) -> bool {
+        if self.theme == theme {
+            return true;
+        }
+        let brush = |token: Token| unsafe {
+            let created = CreateSolidBrush(theme.colorref(token));
+            (!created.is_null()).then_some(created)
+        };
+        let next = (
+            brush(Token::Background),
+            brush(Token::Surface),
+            brush(Token::CodeBackground),
+        );
+        let (background, surface, code) = match next {
+            (Some(background), Some(surface), Some(code)) => (background, surface, code),
+            (background, surface, code) => {
+                unsafe {
+                    for brush in [background, surface, code].into_iter().flatten() {
+                        DeleteObject(brush as *mut core::ffi::c_void);
+                    }
+                }
+                return false;
+            }
+        };
+        unsafe {
+            for brush in [self.background, self.surface, self.code] {
+                DeleteObject(brush as *mut core::ffi::c_void);
+            }
+        }
+        self.background = background;
+        self.surface = surface;
+        self.code = code;
+        self.theme = theme;
+        true
+    }
+
     /// 窗口底色画刷，配合 `WM_ERASEBKGND` 使用。
     pub fn background_brush(&self) -> HBRUSH {
         self.background

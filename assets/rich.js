@@ -11,7 +11,10 @@
 
   function isDark(){
     var root=document.documentElement;
-    return !!root&&root.getAttribute('data-theme')==='dark';
+    var theme=root?root.getAttribute('data-theme'):'';
+    if(theme==='dark'){ return true; }
+    if(theme==='system'){ return !!(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches); }
+    return false;
   }
 
   function scrollerFor(node){
@@ -552,4 +555,36 @@
       }
     },120);
   });
+
+  /* 换主题（或跟随系统时系统换了配色）后，已经画好的图表和 Mermaid 不会自己变色：
+   * 它们在渲染时就把当时的令牌写进了 canvas/SVG。这里把完成的富块退回 pending，
+   * 再按原文重画；纯 DOM 卡片走 CSS 变量，本来就会自己变。 */
+  function rethemeRich(){
+    for(var i=0;i<charts.length;i++){
+      try{ charts[i].dispose(); }catch(e){}
+    }
+    charts=[];
+    mermaidCache={};
+    window.__richMermaidTheme=null;
+    var blocks=document.querySelectorAll('figure.rich-block');
+    for(var j=0;j<blocks.length;j++){
+      var block=blocks[j];
+      if(block.getAttribute('data-rich-state')!=='ready'){ continue; }
+      var body=block.querySelector('.rich-body');
+      if(body){ body.innerHTML=''; }
+      block.setAttribute('data-rich-state','pending');
+    }
+    render(document,true);
+  }
+  window.rethemeRich=rethemeRich;
+
+  if(window.matchMedia){
+    var scheme=window.matchMedia('(prefers-color-scheme: dark)');
+    var follow=function(){
+      var root=document.documentElement;
+      if(root&&root.getAttribute('data-theme')==='system'){ rethemeRich(); }
+    };
+    if(scheme.addEventListener){ scheme.addEventListener('change',follow); }
+    else if(scheme.addListener){ scheme.addListener(follow); }
+  }
 })();

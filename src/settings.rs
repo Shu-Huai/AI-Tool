@@ -40,6 +40,8 @@ pub struct Settings {
     pub launch_at_login: bool,
     pub quick_disable_thinking: bool,
     pub tavily_api_key: String,
+    /// 外观模式：`light` / `dark` / `system`。非法值按「跟随系统」处理。
+    pub theme: String,
     /// 随旧版配置保留，当前版本的请求由发起窗口及快捷功能开关决定。
     pub reasoning: String,
     /// 单次回复的 token 上限。推理算在里面，所以不能给太小。
@@ -62,6 +64,7 @@ impl Default for Settings {
             launch_at_login: false,
             quick_disable_thinking: true,
             tavily_api_key: String::new(),
+            theme: "system".to_owned(),
             reasoning: String::new(),
             max_tokens: 2048,
             provider_params: serde_json::Map::new(),
@@ -286,6 +289,21 @@ fn launch_at_login_defaults_off_and_survives_a_restart() {
     let text = serde_json::to_string(&enabled).unwrap();
     let restored: Settings = serde_json::from_str(&text).unwrap();
     assert!(restored.launch_at_login);
+}
+
+#[cfg(test)]
+#[test]
+fn theme_defaults_to_system_for_old_files_and_survives_a_restart() {
+    assert_eq!(Settings::default().theme, "system");
+    let legacy: Settings = serde_json::from_str(r#"{"schema":1}"#).unwrap();
+    assert_eq!(legacy.theme, "system");
+    let dark = Settings {
+        theme: "dark".to_owned(),
+        ..Settings::default()
+    };
+    let text = serde_json::to_string(&dark).unwrap();
+    let restored: Settings = serde_json::from_str(&text).unwrap();
+    assert_eq!(restored.theme, "dark");
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {

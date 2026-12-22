@@ -80,6 +80,68 @@ pub enum Mode {
     Dark,
 }
 
+/// 设置里可选的外观模式。页面上只落偏好本身（`light` / `dark` / `system`），
+/// 只有需要原生色值的调用方才把它解析成 [`Mode`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preference {
+    Light,
+    Dark,
+    System,
+}
+
+impl Preference {
+    /// 不认识的取值一律按「跟随系统」处理，避免坏配置把界面锁死在某一种模式。
+    pub fn parse(value: &str) -> Self {
+        match value.trim() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "system",
+        }
+    }
+
+    /// `system_light` 只在「跟随系统」时才被读取。
+    pub fn mode(self, system_light: bool) -> Mode {
+        match self {
+            Self::Light => Mode::Light,
+            Self::Dark => Mode::Dark,
+            Self::System => {
+                if system_light {
+                    Mode::Light
+                } else {
+                    Mode::Dark
+                }
+            }
+        }
+    }
+}
+
+/// 给页面根元素写上外观偏好。`system` 由页面的 `color-scheme: light dark` 跟随系统，
+/// 因此这里只写偏好本身，不写解析后的具体模式。
+pub fn themed_html(html: &str, preference: &str) -> String {
+    let attribute = format!("data-theme=\"{}\"", Preference::parse(preference).key());
+    if let Some(at) = html.find("<html ") {
+        let insert = at + "<html ".len();
+        let mut themed = String::with_capacity(html.len() + attribute.len() + 1);
+        themed.push_str(&html[..insert]);
+        themed.push_str(&attribute);
+        themed.push(' ');
+        themed.push_str(&html[insert..]);
+        themed
+    } else if html.contains("<html>") {
+        html.replacen("<html>", &format!("<html {attribute}>"), 1)
+    } else {
+        html.to_owned()
+    }
+}
+
 /// 令牌名。界面只认这些名字，具体色值集中在 [`Theme`] 里。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Token {
@@ -371,6 +433,17 @@ impl Theme {
         Self::from_system(system_prefers_light())
     }
 
+    /// 按设置里的偏好解析出实际模式；只有「跟随系统」才去读注册表。
+    pub fn from_preference(preference: &str) -> Self {
+        let preference = Preference::parse(preference);
+        let light = if preference == Preference::System {
+            system_prefers_light()
+        } else {
+            true
+        };
+        Self::new(preference.mode(light))
+    }
+
     pub fn mode(&self) -> Mode {
         self.mode
     }
@@ -526,6 +599,47 @@ mod tests {
             Theme::from_system(true).color(Token::Background),
             Theme::from_system(false).color(Token::Background)
         );
+    }
+
+    #[test]
+    fn preference_parses_known_keys_and_falls_back_to_system() {
+        assert_eq!(Preference::parse("light"), Preference::Light);
+        assert_eq!(Preference::parse(" dark "), Preference::Dark);
+        assert_eq!(Preference::parse("system"), Preference::System);
+        assert_eq!(Preference::parse(""), Preference::System);
+        assert_eq!(Preference::parse("solarized"), Preference::System);
+        assert_eq!(Preference::Light.key(), "light");
+        assert_eq!(Preference::Dark.key(), "dark");
+        assert_eq!(Preference::System.key(), "system");
+    }
+
+    #[test]
+    fn preference_resolves_explicit_modes_without_looking_at_the_system() {
+        assert_eq!(Preference::Light.mode(false), Mode::Light);
+        assert_eq!(Preference::Dark.mode(true), Mode::Dark);
+        assert_eq!(Preference::System.mode(true), Mode::Light);
+        assert_eq!(Preference::System.mode(false), Mode::Dark);
+        assert_eq!(Theme::from_preference("dark").mode(), Mode::Dark);
+        assert_eq!(Theme::from_preference("light").mode(), Mode::Light);
+        assert_eq!(
+            Theme::from_preference("dark").color(Token::Background),
+            Theme::new(Mode::Dark).color(Token::Background)
+        );
+    }
+
+    #[test]
+    fn themed_html_writes_the_preference_into_the_root_element() {
+        let html = "<!doctype html><html lang=\"zh-CN\"><head></head></html>";
+        assert!(
+            themed_html(html, "dark").starts_with("<!doctype html><html data-theme=\"dark\" lang=\"zh-CN\">")
+        );
+        assert!(themed_html(html, "light").contains("<html data-theme=\"light\" lang=\"zh-CN\">"));
+        assert!(themed_html(html, "solarized").contains("<html data-theme=\"system\" lang=\"zh-CN\">"));
+        assert_eq!(
+            themed_html("<html><body></body></html>", "system"),
+            "<html data-theme=\"system\"><body></body></html>"
+        );
+        assert_eq!(themed_html("<p>no root</p>", "dark"), "<p>no root</p>");
     }
 
     #[test]
