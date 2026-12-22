@@ -1458,13 +1458,65 @@ const CHAT_SCRIPT: &str = r#"(function(){
   }
   window.setHistory=function(html,more){
     var top=scroller.scrollTop;
-    history.innerHTML=html;
+    var template=document.createElement('template');
+    template.innerHTML=html;
+    var wanted=template.content;
+    var nextRows=wanted.querySelectorAll('[data-history]');
+    if(!nextRows.length){
+      if(history.innerHTML!==html){ history.innerHTML=html; }
+      filterHistory();
+      settleMore(more);
+      observeMore();
+      return;
+    }
+    // 整表重写会让悬停失效、标题省略号换位置，还让当前项每轮重播入场动画——看起来就是列表不停在闪。
+    // 按 data-history 复用已有的行，只改真的变了的属性和标题，只插新会话。
+    var existing=new Map();
+    history.querySelectorAll('[data-history]').forEach(function(row){ existing.set(row.getAttribute('data-history'),row); });
+    history.querySelectorAll(':scope > .side-empty').forEach(function(node){ node.remove(); });
+    var wantedIds=new Set();
+    nextRows.forEach(function(row){ wantedIds.add(row.getAttribute('data-history')); });
+    existing.forEach(function(row,id){ if(!wantedIds.has(id)){ row.remove(); } });
+    var added=[];
+    wanted.querySelectorAll('.history-section').forEach(function(section){
+      var group=section.getAttribute('data-group');
+      var target=sectionFor(group);
+      var rows=[];
+      section.querySelectorAll('[data-history]').forEach(function(next){
+        var id=next.getAttribute('data-history');
+        var row=existing.get(id);
+        if(!row){
+          row=next.cloneNode(true);
+          existing.set(id,row);
+          added.push(row);
+        } else {
+          ['title','aria-current','data-group'].forEach(function(name){
+            var value=name==='data-group'?group:next.getAttribute(name);
+            if(row.getAttribute(name)!==value){ row.setAttribute(name,value); }
+          });
+          var label=row.querySelector('span'), nextLabel=next.querySelector('span');
+          if(label&&nextLabel&&label.textContent!==nextLabel.textContent){ label.textContent=nextLabel.textContent; }
+        }
+        rows.push(row);
+      });
+      // 从后往前对齐：已经在正确位置的行一律不碰，浏览器不会重置它的悬停状态。
+      var anchor=null;
+      for(var index=rows.length-1; index>=0; index--){
+        var row=rows[index];
+        if(row.parentNode!==target||row.nextElementSibling!==anchor){ target.insertBefore(row,anchor); }
+        anchor=row;
+      }
+    });
+    history.querySelectorAll('.history-section').forEach(function(section){
+      if(!section.querySelector('[data-history]')){ section.remove(); }
+    });
     filterHistory();
     scroller.scrollTop=top;
     settleMore(more);
     observeMore();
-    var active=history.querySelector('[aria-current="true"]');
-    if(active){ window.replayMotion(active,'is-arriving'); }
+    added.filter(function(row){ return !row.hidden; }).slice(0,5).forEach(function(row,index){
+      window.replayMotion(row,'is-arriving',index);
+    });
   };
   window.appendHistory=function(html,more){
     if(html){

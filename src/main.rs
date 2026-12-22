@@ -2970,6 +2970,78 @@ mod webview_tests {
         assert_page_ready("settings", &settings, settings_ready, (760, 560));
     }
 
+    /// 左侧历史每次更新都是同一批会话时，不能整表重写：节点、悬停和入场动画都得原样留着；
+    /// 切换当前项只改 aria-current，新会话才插入并只给新行播动画。
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_history_keeps_rows_in_place_while_it_updates() {
+        let row = |id: &str, title: &str, active: bool| {
+            format!(
+                "<button class=\"side-row\" type=\"button\" data-history=\"{id}\" data-group=\"today\" aria-current=\"{active}\" title=\"{title}\"><span>{title}</span></button>",
+                active = if active { "true" } else { "false" },
+            )
+        };
+        let long = "我是一只小鸭子我是一只小鸭子";
+        let history = |rows: &str| {
+            format!("<div class=\"history-section\" data-group=\"today\"><p class=\"history-group\">今天</p>{rows}</div>")
+        };
+        let same = history(&format!("{}{}", row("a", long, true), row("b", "第二个会话", false)));
+        let switched = history(&format!("{}{}", row("a", long, false), row("b", "第二个会话", true)));
+        let added = history(&format!(
+            "{}{}{}",
+            row("c", long, true),
+            row("a", long, false),
+            row("b", "第二个会话", false)
+        ));
+        let gone = history(&row("a", long, true));
+        let chat = design::chat_page(&design::ChatPage {
+            model: "test",
+            history: &same,
+            title: "历史列表更新测试",
+            conversation: &design::welcome(),
+            hint: "",
+        });
+        let ready = r#"(() => { try {
+          if(window.__historyCheckDone) return window.__historyCheckDone;
+          if(document.readyState!=='complete'||typeof setHistory!=='function') return 'waiting';
+          const fail=value=>{ window.__historyCheckDone=JSON.stringify(value); return window.__historyCheckDone; };
+          const list=document.getElementById('history');
+          const a=list.querySelector('[data-history="a"]');
+          if(!a) return fail({missing:'a'});
+          a.dataset.keep='1';
+          setHistory(__SAME__,true);
+          const sameNode=a===list.querySelector('[data-history="a"]')&&a.dataset.keep==='1'&&a.getAttribute('aria-current')==='true'&&a.title===__LONG__;
+          if(!sameNode||list.querySelectorAll('.is-arriving').length)
+            return fail({step:'same',sameNode,arriving:list.querySelectorAll('.is-arriving').length});
+          setHistory(__SWITCHED__,true);
+          const b=list.querySelector('[data-history="b"]');
+          const switched=a===list.querySelector('[data-history="a"]')&&b&&b.getAttribute('aria-current')==='true'&&
+            a.getAttribute('aria-current')==='false'&&a.dataset.keep==='1'&&!list.querySelectorAll('.is-arriving').length;
+          if(!switched) return fail({step:'switched',same:a===list.querySelector('[data-history="a"]'),active:b&&b.getAttribute('aria-current')});
+          setHistory(__ADDED__,true);
+          const c=list.querySelector('[data-history="c"]');
+          const order=Array.from(list.querySelectorAll('[data-history]')).map(node=>node.getAttribute('data-history')).join(',');
+          const added=c&&c.parentNode.getAttribute('data-group')==='today'&&order==='c,a,b'&&
+            c.classList.contains('is-arriving')&&a.dataset.keep==='1'&&list.querySelectorAll('.is-arriving').length===1;
+          if(!added) return fail({step:'added',order,arriving:list.querySelectorAll('.is-arriving').length});
+          list.querySelectorAll('.is-arriving').forEach(node=>node.classList.remove('is-arriving'));
+          setHistory(__ADDED__,true);
+          if(a.dataset.keep!=='1'||list.querySelectorAll('.is-arriving').length)
+            return fail({step:'stable-add',arriving:list.querySelectorAll('.is-arriving').length});
+          setHistory(__GONE__,true);
+          const left=Array.from(list.querySelectorAll('[data-history]')).map(node=>node.getAttribute('data-history')).join(',');
+          if(left!=='a'||a.dataset.keep!=='1'||list.querySelectorAll('.is-arriving').length)
+            return fail({step:'gone',left,keep:a.dataset.keep});
+          return true;
+        } catch(error) { return (window.__historyCheckDone='history check error: '+error+' at '+error.stack); } })()"#
+            .replace("__SAME__", &serde_json::to_string(&same).unwrap_or_default())
+            .replace("__SWITCHED__", &serde_json::to_string(&switched).unwrap_or_default())
+            .replace("__ADDED__", &serde_json::to_string(&added).unwrap_or_default())
+            .replace("__GONE__", &serde_json::to_string(&gone).unwrap_or_default())
+            .replace("__LONG__", &serde_json::to_string(long).unwrap_or_default());
+        assert_page_ready("full", &chat, &ready, (760, 520));
+    }
+
     /// 所有折叠块（工作流、思考过程、搜索来源……）共用同一条 ::details-content 规则：
     /// 内容盒高度从 0 插值到实际高度，打开走 --ease-enter（猛起步再缓停的非线性），收起走 --ease-exit。
     /// 在真实 WebView2 里逐个点开、收起并采样动画中段高度：既不能一步到位，也不能完全不动。
