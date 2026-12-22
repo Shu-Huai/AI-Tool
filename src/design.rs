@@ -3004,6 +3004,19 @@ mod tests {
     }
 
     #[test]
+    fn reply_copy_button_metrics_apply_without_a_sources_toolbar() {
+        // 尺寸写在基础规则上，来源工具栏只负责定位；翻译、解释卡片才能和搜索用同一个按钮。
+        let start = CSS.find("\n.copy-reply {").expect("应有复制按钮的基础规则");
+        let end = start + CSS[start..].find('}').expect("基础规则应闭合");
+        let rule = &CSS[start..end];
+        for marker in ["min-width: 72px;", "min-height: 32px;", "padding: 4px 8px;", "font-size: 12px;"] {
+            assert!(rule.contains(marker), "复制按钮基础规则缺少 {marker}");
+        }
+        assert!(!rule.contains("grid-area"), "定位不应写进基础规则");
+        assert!(CSS.contains(".response-toolbar-sources .copy-reply {\n  grid-area: 1 / 2;"));
+    }
+
+    #[test]
     fn full_and_settings_motion_keep_state_changes_synchronous() {
         for hook in [
             "window.replayMotion",

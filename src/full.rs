@@ -1043,13 +1043,10 @@ pub fn reply_with_work(
     // 来源汇总和复制按钮等这一轮真正结束再出现；流式中的引用仍按引用角标展示。
     let sources = if running { String::new() } else { reference_html };
     let copy = if has_body && !running {
-        let (style, label) = if sourced {
-            ("btn subtle copy-reply", "<span class=\"copy-reply-label\" aria-live=\"polite\">复制</span>")
-        } else {
-            ("icon-btn", "")
-        };
-        format!("<button class=\"{style}\" type=\"button\" title=\"复制回复\" \
-                 aria-label=\"复制回复\" data-action=\"copy\">{}{label}</button>", design::icon("copy"))
+        // 所有回复（含翻译、解释卡片）用同一个带文字的复制按钮，不再按有无来源分两套。
+        format!("<button class=\"btn subtle copy-reply\" type=\"button\" title=\"复制回复\" \
+                 aria-label=\"复制回复\" data-action=\"copy\">{}<span class=\"copy-reply-label\" aria-live=\"polite\">复制</span></button>",
+            design::icon("copy"))
     } else {
         String::new()
     };
@@ -1439,6 +1436,23 @@ mod tests {
         assert!(!html.contains("data-action=\"copy\""));
         let done = reply("答案", &[&source], "8", None, None);
         assert!(done.contains("1 个来源") && done.contains("data-action=\"copy\""), "{done}");
+    }
+
+    #[test]
+    fn every_reply_uses_the_same_labelled_copy_button() {
+        let source = vault::Reference {
+            title: "示例来源".to_owned(), url: "https://example.com".to_owned(), run_id: "8".to_owned(),
+        };
+        // 有来源（搜索）与无来源（翻译、解释）的回复都渲染同一个带“复制”文字的按钮。
+        for html in [reply("答案", &[], "8", None, None), reply("答案 [1]", &[&source], "8", None, None)] {
+            let button = html
+                .split("<button")
+                .find(|part| part.contains("data-action=\"copy\""))
+                .expect("结束后应有复制按钮");
+            assert!(button.contains("class=\"btn subtle copy-reply\""), "{button}");
+            assert!(button.contains("<span class=\"copy-reply-label\" aria-live=\"polite\">复制</span>"), "{button}");
+            assert!(button.contains("<svg"), "按钮要保留复制图标：{button}");
+        }
     }
 
     #[test]

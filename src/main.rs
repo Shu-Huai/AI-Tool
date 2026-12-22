@@ -3333,6 +3333,7 @@ mod webview_tests {
           const feed=document.getElementById('float-body');
           const summary=next.querySelector('summary');
           const copy=document.querySelector('[data-action=copy]');
+          const copyLabel=copy&&copy.querySelector('.copy-reply-label');
           const response=next.closest('.response');
           const toolbar=next.closest('.response-toolbar');
           const lead=document.querySelector('.answer-text > p');
@@ -3345,6 +3346,7 @@ mod webview_tests {
             !!summary.querySelector('.disclosure svg[aria-hidden=true]') &&
             feed.scrollWidth<=feed.clientWidth+1 && copy && lead && detail && response && toolbar &&
             !!next.closest('.search-turn') && getComputedStyle(response).display==='block' &&
+            copyLabel&&copyLabel.textContent==='复制' && copy.classList.contains('copy-reply') &&
             Math.abs(summary.getBoundingClientRect().top-copy.getBoundingClientRect().top)<=2 &&
             summary.getBoundingClientRect().right<=copy.getBoundingClientRect().left &&
             composer.bottom<=footer.top && footer.bottom<=window.innerHeight &&
@@ -3389,7 +3391,8 @@ mod webview_tests {
               html:document.getElementById('content')?.innerHTML.slice(0,240)}});
           try {{
           const [first,second]=turns;
-          const copy=first.querySelector('[data-action=copy]').getBoundingClientRect();
+          const copyButton=first.querySelector('[data-action=copy]');
+          const copy=copyButton.getBoundingClientRect();
           const answer=first.querySelector('.answer-text').getBoundingClientRect();
           const card=first.getBoundingClientRect();
           const feed=document.getElementById('float-body');
@@ -3404,6 +3407,13 @@ mod webview_tests {
             copy.top<answer.bottom+4 || copy.left<card.left || copy.bottom>card.bottom)
             return fail('copy corner '+JSON.stringify({{rightGap,bottomGap,copyTop:copy.top,answerBottom:answer.bottom,
               cardRight:card.right,cardBottom:card.bottom}}));
+          if(copyButton.querySelector('.copy-reply-label')?.textContent!=='复制' ||
+            !copyButton.classList.contains('copy-reply') ||
+            getComputedStyle(copyButton).minWidth!=='72px' || getComputedStyle(copyButton).minHeight!=='32px' ||
+            getComputedStyle(copyButton).fontSize!=='12px')
+            return fail('copy button label or metrics '+JSON.stringify({{label:copyButton.querySelector('.copy-reply-label')?.textContent,
+              cls:copyButton.className,minWidth:getComputedStyle(copyButton).minWidth,minHeight:getComputedStyle(copyButton).minHeight,
+              fontSize:getComputedStyle(copyButton).fontSize}}));
           if(feed.scrollWidth>feed.clientWidth+1)
             return fail('translation overflow '+JSON.stringify([feed.scrollWidth,feed.clientWidth]));
           const editor=document.getElementById('draft');

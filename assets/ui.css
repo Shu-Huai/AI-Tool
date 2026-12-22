@@ -1094,14 +1094,16 @@ details[open]::details-content {
   border-top: 1px solid var(--line);
 }
 .response-toolbar-sources .references { grid-area: 1 / 1 / 2 / -1; min-width: 0; }
-.response-toolbar-sources .copy-reply {
-  grid-area: 1 / 2;
-  justify-self: end;
-  z-index: 1;
+.copy-reply {
   min-width: 72px;
   min-height: 32px;
   padding: 4px 8px;
   font-size: 12px;
+}
+.response-toolbar-sources .copy-reply {
+  grid-area: 1 / 2;
+  justify-self: end;
+  z-index: 1;
 }
 .copy-reply .ico, .references summary .ico { width: 15px; height: 15px; }
 
