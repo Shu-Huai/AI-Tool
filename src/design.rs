@@ -1093,6 +1093,7 @@ function bindComposer(){
 function followUpdate(scroller,content,html,force,resetSources){
   var follow=force||scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<30;
   var expanded=new Map(), positions=new Map(), focusedRun=null, focusedIndex=-1;
+  var chainOpen=new Map();
   var focusable='summary,a,[tabindex]';
   if(!resetSources){
     content.querySelectorAll('details[data-source-run]').forEach(function(details){
@@ -1108,6 +1109,10 @@ function followUpdate(scroller,content,html,force,resetSources){
         focusedRun=details.dataset.sourceRun;
         focusedIndex=Array.from(details.querySelectorAll(focusable)).indexOf(document.activeElement);
       }
+    });
+    // 工作流标题本身也能折叠：用户收起后，流式补丁或整段重画都不能把它重新撑开。
+    content.querySelectorAll('details.work-chain[data-work-run]').forEach(function(details){
+      chainOpen.set(details.dataset.workRun,details.open);
     });
   }
   /* 流式增量仍由服务端整段生成，但正在展示的工作链会按行键原地补丁，不拆掉
@@ -1153,6 +1158,12 @@ function followUpdate(scroller,content,html,force,resetSources){
       if(details.dataset.sourceRun===focusedRun&&focusedIndex>=0){
         details.querySelectorAll(focusable)[focusedIndex]?.focus({preventScroll:true});
       }
+    });
+  }
+  if(chainOpen.size){
+    content.querySelectorAll('details.work-chain[data-work-run]').forEach(function(details){
+      var wanted=chainOpen.get(details.dataset.workRun);
+      if(wanted!==undefined&&details.open!==wanted){ details.open=wanted; }
     });
   }
   if(window.enhanceRich){ window.enhanceRich(content); }
@@ -2690,7 +2701,7 @@ mod tests {
 
     #[test]
     fn work_chain_fills_the_reading_column() {
-        let start = CSS.find(".work-chain {").expect("应有工作链样式块");
+        let start = CSS.find(".response details.work-chain {").expect("应有工作流样式块");
         let block = &CSS[start..start + CSS[start..].find('}').expect("工作链样式块应有结尾")];
         let limits = block
             .lines()

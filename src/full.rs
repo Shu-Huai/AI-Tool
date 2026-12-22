@@ -1001,10 +1001,11 @@ fn work_chain(
         }
     }
     format!(
-        "<div class=\"work-chain\" data-work-run=\"{run}\">\
-         <div class=\"work-chain-head\"><span>工作链</span><span class=\"work-chain-count\">{count} 项</span></div>\
-         <div class=\"work-chain-body\">{rows}</div></div>",
+        "<details class=\"work-chain\" data-work-run=\"{run}\" open>\
+         <summary class=\"work-chain-head\"><span>工作流</span><span class=\"work-chain-count\">{count} 项</span>{chevron}</summary>\
+         <div class=\"work-chain-body\">{rows}</div></details>",
         run = escape(run),
+        chevron = design::icon("chevron"),
     )
 }
 
@@ -1523,8 +1524,9 @@ mod tests {
             WorkItem::Tool { name: "image_search".to_owned(), state: WorkState::Running },
         ];
         let html = reply_with_work("最终回答", &work, &[], "8", Some(""), None, true);
-        assert!(html.contains(r#"<div class="work-chain" data-work-run="8">"#), "{html}");
-        assert!(html.contains("4 项"));
+        assert!(html.contains(r#"<details class="work-chain" data-work-run="8" open>"#), "{html}");
+        assert!(html.contains(r#"<summary class="work-chain-head"><span>工作流</span><span class="work-chain-count">4 项</span>"#), "{html}");
+        assert!(!html.contains(">工作链<"), "标题改叫工作流");
         assert!(html.contains("搜索完成"));
         assert!(html.contains("图片搜索中…") && html.contains("work-spinner"));
         let first = html.find("先想一下怎么查").unwrap();

@@ -880,23 +880,40 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 .reasoning-text:focus-visible { outline-offset: -2px; }
 .reasoning[open] > .reasoning-text { animation: fade-in var(--dur-3) var(--ease-out) both; }
 
-/* 工作链：时间轴。左侧竖线串起每行的圆点，右侧每一行是独立的小圆角卡片。 */
-.work-chain {
+/* 工作流：时间轴。标题行本身是折叠开关（默认展开）；左侧竖线串起每行的圆点，
+   右侧每一行是独立的小圆角卡片。 */
+.work-chain,
+.response details.work-chain {
   width: 100%;
   min-width: 0;
   max-width: 100%;
   margin: 2px 0 12px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
 }
-.work-chain-head {
+.work-chain-head,
+.response details.work-chain > .work-chain-head {
   display: flex;
   align-items: center;
   gap: 4px;
+  width: 100%;
   padding: 0 0 5px 22px;
+  border-radius: var(--radius-sm);
   color: var(--ink-faint);
   font-size: 11px;
   font-weight: 600;
   letter-spacing: .04em;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
 }
+.work-chain-head::-webkit-details-marker { display: none; }
+.work-chain-head:hover { color: var(--ink); }
+.work-chain-head > .ico { width: 12px; height: 12px; margin-left: 1px; opacity: .7; transition: transform var(--dur-3) var(--ease-out); }
+.work-chain[open] > .work-chain-head > .ico { transform: rotate(180deg); }
+.work-chain:not([open]) > .work-chain-head { padding-bottom: 0; }
 .work-chain-count { font-weight: 500; }
 .work-chain-count::before { content: "· "; }
 .work-chain-body {

@@ -4112,6 +4112,10 @@ mod webview_tests {
     });
     state.counting=true;
     state.phase='second';
+    const chainStyle=getComputedStyle(chain()), headStyle=getComputedStyle(chain().querySelector('.work-chain-head'));
+    if(!chain().open||!chain().querySelector('.work-chain-head')?.textContent.startsWith('工作流')||
+       chainStyle.paddingLeft!=='0px'||chainStyle.borderTopWidth!=='0px'||
+       headStyle.listStyleType!=='none'||headStyle.cursor!=='pointer') return JSON.stringify({open:chain().open,title:chain().querySelector('.work-chain-head')?.textContent,padding:chainStyle.paddingLeft,border:chainStyle.borderTopWidth,list:headStyle.listStyleType,cursor:headStyle.cursor});
     window.setTranscript(__SECOND__);
     return 'waiting for second';
   }
@@ -4136,6 +4140,7 @@ mod webview_tests {
        result.label!=='思考过程'||!result.running||result.workText!=='正在整理资料'||
        result.count!=='3 项') return JSON.stringify(result);
     state.phase='third';
+    chain().open=false;
     window.setTranscript(__THIRD__);
     return 'waiting for third';
   }
@@ -4149,13 +4154,15 @@ mod webview_tests {
       progressText:progressNode?.textContent,
       hasProgress:!!progressNode&&!!streamNode,
       count:chain().querySelector('.work-chain-count')?.textContent,
+      chainOpen:chain()?.open,
       starts:state.starts
     };
     if(!Object.values(laterIdentities).every(Boolean)||result.reasoningText!=='先想第一步，再查证'||
-       !result.done||result.workText!=='资料已整理'||!result.hasProgress||
-       result.progressText!=='回答中…'||result.count!=='3 项') return JSON.stringify(result);
+      !result.done||result.workText!=='资料已整理'||!result.hasProgress||
+       result.progressText!=='回答中…'||result.count!=='3 项'||result.chainOpen!==false) return JSON.stringify(result);
     state.progress=progressNode; state.stream=streamNode;
     state.phase='fourth';
+    chain().open=true;
     window.setTranscript(__FOURTH__);
     return 'waiting for fourth';
   }
@@ -4170,12 +4177,13 @@ mod webview_tests {
       done:tools().every(node=>node.classList.contains('tool-done')),
       workText:workText()?.textContent.trim(), progressText:progress()?.textContent,
       count:chain().querySelector('.work-chain-count')?.textContent,
+      chainOpen:chain()?.open,
       starts:state.starts, detailsOpen:thinking()?.open
     };
     if(!Object.values(finalIdentities).every(Boolean)||result.answer!=='最终回答'||
        result.reasoningText!=='先想第一步，再查证'||result.label!=='思考过程'||!result.done||
        result.workText!=='资料已整理'||result.progressText!=='回答中…'||
-       result.count!=='3 项'||!result.detailsOpen||
+       result.count!=='3 项'||!result.detailsOpen||result.chainOpen!==true||
        result.starts!==0) return JSON.stringify(result);
     return window.__workChainResult=true;
   }
