@@ -1117,6 +1117,8 @@ details[open]::details-content {
 .approval-actions .btn { min-height: 30px; padding: 4px 15px; font-size: 12.5px; }
 
 .response-toolbar { display: flex; align-items: center; gap: 4px; margin: 6px 0 0; }
+/* 对话回复没有卡片外框：复制工具条同样靠右下，离右缘 10px，与卡片回合里的复制按钮对齐。 */
+.response > .response-toolbar:not(.response-toolbar-sources) { justify-content: flex-end; padding-right: 10px; }
 .response-toolbar .icon-btn { width: 30px; height: 28px; border-radius: 8px; }
 .response-toolbar-sources {
   display: grid;
@@ -1359,6 +1361,8 @@ details[open]::details-content {
   right: 10px;
   bottom: 10px;
   margin: 0;
+  /* 定位由 right 负责，抵掉普通对话工具条的右侧内边距，保持 10px。 */
+  padding-right: 0;
 }
 
 /* ---------- 浮窗与浮条 ---------- */

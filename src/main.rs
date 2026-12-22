@@ -3590,6 +3590,51 @@ mod webview_tests {
         assert_page_ready("result", &page, &ready, (320, 420));
     }
 
+    /// 对话回复没有卡片外框，复制按钮同样靠右下：右缘留 10px，整条工具条在回答正文下方。
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_chat_reply_copy_button_anchors_to_bottom_right() {
+        let chat = design::chat_page(&design::ChatPage {
+            model: "provider/test-model",
+            history: "<p>会话历史</p>",
+            title: "复制按钮测试",
+            conversation: &design::welcome(),
+            hint: "",
+        });
+        let reply = serde_json::json!(
+            full::user_message("问一句")
+                + &full::reply("第一段回答，继续写下面的内容。最后以结论收尾。", &[], "turn", None, None)
+        );
+        let ready = r#"(() => { try {
+          if(window.__copyFailure) return window.__copyFailure;
+          if(window.__copyLayoutPassed) return true;
+          const conversationNode=document.querySelector('.conversation');
+          if(!conversationNode||getComputedStyle(conversationNode).display!=='grid')
+            return JSON.stringify({waiting:true,ready:document.readyState,found:!!conversationNode,
+              display:conversationNode?getComputedStyle(conversationNode).display:'',
+              welcome:!!document.querySelector('.feed .welcome')});
+          if(typeof setConversation!=='function') return 'hooks missing';
+          setConversation('对话一',__REPLY__,'one');
+          const row=document.querySelector('#content .assistant-row');
+          const response=row?.querySelector('.response');
+          const toolbar=response?.querySelector(':scope > .response-toolbar:not(.response-toolbar-sources)');
+          const copy=toolbar?.querySelector('[data-action=copy]');
+          const answer=response?.querySelector('.answer-text');
+          if(!copy||!answer||!toolbar) return JSON.stringify({missing:true,toolbar:!!toolbar,copy:!!copy,answer:!!answer});
+          const c=copy.getBoundingClientRect(), t=toolbar.getBoundingClientRect(), r=response.getBoundingClientRect(), a=answer.getBoundingClientRect();
+          const result={gap:r.right-c.right,below:c.top-a.bottom,
+            copy:[c.left,c.top,c.width,c.height],right:r.right,answerBottom:a.bottom,
+            justify:getComputedStyle(toolbar).justifyContent,width:window.innerWidth};
+          if(c.width<=0||c.height<=0||result.gap<8||result.gap>12)
+            return (window.__copyFailure=JSON.stringify(result));
+          if(t.right>r.right+1||c.left<r.left||c.right>r.right||c.top<a.bottom-1)
+            return (window.__copyFailure=JSON.stringify(result));
+          return window.__copyLayoutPassed=true;
+        } catch(error) { return (window.__copyFailure='copy layout test error: '+error+' at '+error.stack); } })()"#
+            .replace("__REPLY__", &reply.to_string());
+        assert_page_ready("full", &chat, &ready, (760, 520));
+    }
+
     /// 自绘提示层必须接管 title / alt，长路径要换行收在窗口内，原生提示不再出现。
     #[test]
     #[ignore = "需要本机 WebView2 和 Windows 消息循环"]
