@@ -3042,6 +3042,77 @@ mod webview_tests {
         assert_page_ready("full", &chat, &ready, (760, 520));
     }
 
+    /// 历史栏的右缘能拖：列宽跟着指针走，夹在 180–520 且给正文留够 360；宽度记进 localStorage，
+    /// 双击清掉记忆回到默认，方向键也能调。
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_history_sidebar_can_be_resized_by_dragging_its_edge() {
+        let chat = design::chat_page(&design::ChatPage {
+            model: "test",
+            history: "",
+            title: "历史栏宽度测试",
+            conversation: &design::welcome(),
+            hint: "",
+        });
+        let ready = r#"(() => { try {
+          if(window.__sidebarCheckDone) return window.__sidebarCheckDone;
+          if(document.readyState!=='complete'||typeof window.setHistory!=='function') return 'waiting';
+          const fail=value=>{ window.__sidebarCheckDone=JSON.stringify(value); return window.__sidebarCheckDone; };
+          const body=document.querySelector('.app-body'), sidebar=document.querySelector('.sidebar');
+          const conversation=document.querySelector('.conversation'), handle=document.getElementById('side-resizer');
+          if(!body||!sidebar||!conversation||!handle) return fail({missing:{body:!!body,sidebar:!!sidebar,conversation:!!conversation,handle:!!handle}});
+          if(handle.getAttribute('role')!=='separator'||handle.getAttribute('aria-orientation')!=='vertical'||handle.getAttribute('tabindex')!=='0')
+            return fail({aria:handle.outerHTML.slice(0,160)});
+          const key='aitool.sidebar-width';
+          // 测试页是 with_html 挂进来的，没有可用的存储源；真机页面在 http://aitool.localhost 下，localStorage 可用。
+          let storage=true;
+          try{ localStorage.setItem('aitool.__probe','1'); localStorage.removeItem('aitool.__probe'); }catch(error){ storage=false; }
+          try{ localStorage.removeItem(key); }catch(error){}
+          body.style.removeProperty('--sidebar-w');
+          window.dispatchEvent(new Event('resize'));
+          const start=sidebar.getBoundingClientRect().width;
+          const now=Number(handle.getAttribute('aria-valuenow'));
+          if(Math.abs(now-start)>1) return fail({ariaNow:now,start});
+          const rect=handle.getBoundingClientRect(), x=rect.left+rect.width/2, y=rect.top+20;
+          const pointer=(type,px)=>handle.dispatchEvent(new PointerEvent(type,{bubbles:true,pointerId:7,button:0,clientX:px,clientY:y}));
+          const before=conversation.getBoundingClientRect().width;
+          pointer('pointerdown',x);
+          if(!handle.classList.contains('is-dragging')||!document.body.classList.contains('is-resizing-sidebar'))
+            return fail({dragClasses:handle.className,body:document.body.className});
+          pointer('pointermove',x+50);
+          const dragged=sidebar.getBoundingClientRect().width;
+          const shrank=before-conversation.getBoundingClientRect().width;
+          let stored=null; try{ stored=Number(localStorage.getItem(key)); }catch(error){}
+          if(Math.abs(dragged-(start+50))>1||Math.abs(shrank-50)>2||(storage&&stored!==Math.round(dragged))||
+            Number(handle.getAttribute('aria-valuenow'))!==Math.round(dragged))
+            return fail({step:'drag',start,dragged,shrank,stored,aria:handle.getAttribute('aria-valuenow')});
+          pointer('pointermove',x-5000);
+          const minimum=sidebar.getBoundingClientRect().width;
+          pointer('pointermove',x+5000);
+          const maximum=sidebar.getBoundingClientRect().width;
+          const room=Math.min(520,body.clientWidth-360);
+          if(minimum!==180||maximum!==room||Number(handle.getAttribute('aria-valuemax'))!==room)
+            return fail({step:'clamp',minimum,maximum,room,ariaMax:handle.getAttribute('aria-valuemax')});
+          pointer('pointerup',x+5000);
+          if(handle.classList.contains('is-dragging')||document.body.classList.contains('is-resizing-sidebar'))
+            return fail({step:'release',handle:handle.className,body:document.body.className});
+          handle.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
+          const resetWidth=sidebar.getBoundingClientRect().width;
+          let afterReset=null; try{ afterReset=localStorage.getItem(key); }catch(error){}
+          if(Math.abs(resetWidth-start)>1||(storage&&afterReset!==null)||body.style.getPropertyValue('--sidebar-w'))
+            return fail({step:'reset',resetWidth,start,afterReset,inline:body.style.getPropertyValue('--sidebar-w')});
+          handle.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));
+          const nudged=sidebar.getBoundingClientRect().width;
+          let nudgedStored=null; try{ nudgedStored=Number(localStorage.getItem(key)); }catch(error){}
+          if(Math.abs(nudged-(start+16))>1||(storage&&nudgedStored!==Math.round(nudged)))
+            return fail({step:'keyboard',nudged,start,nudgedStored});
+          handle.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
+          try{ localStorage.removeItem(key); }catch(error){}
+          return true;
+        } catch(error) { return (window.__sidebarCheckDone='sidebar check error: '+error+' at '+error.stack); } })()"#;
+        assert_page_ready("full", &chat, &ready, (760, 520));
+    }
+
     /// 所有折叠块（工作流、思考过程、搜索来源……）共用同一条 ::details-content 规则：
     /// 内容盒高度从 0 插值到实际高度，打开走 --ease-enter（猛起步再缓停的非线性），收起走 --ease-exit。
     /// 在真实 WebView2 里逐个点开、收起并采样动画中段高度：既不能一步到位，也不能完全不动。

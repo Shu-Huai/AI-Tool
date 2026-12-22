@@ -505,6 +505,7 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 .app-body {
   display: grid;
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  position: relative;
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -517,6 +518,38 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
   background: var(--glass);
   backdrop-filter: blur(var(--blur-2)) saturate(130%);
   border-right: 1px solid var(--line);
+}
+.side-resizer {
+  position: absolute;
+  z-index: 6;
+  top: 0;
+  bottom: 0;
+  left: var(--sidebar-w);
+  width: 12px;
+  margin-left: -6px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+.side-resizer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  margin-left: -1px;
+  background: transparent;
+  transition: background var(--dur-2) var(--ease-out);
+}
+.side-resizer:hover::before,
+.side-resizer:focus-visible::before,
+.side-resizer.is-dragging::before { background: var(--brand); }
+.side-resizer:focus-visible { box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand) 25%, transparent); border-radius: 4px; }
+body.is-resizing-sidebar, body.is-resizing-sidebar * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
 }
 .side-actions { display: grid; gap: 8px; margin-bottom: 16px; }
 .side-actions .btn { justify-content: flex-start; font-size: 12.5px; font-weight: 600; }
@@ -1725,14 +1758,14 @@ details[open]::details-content {
 /* ---------- 响应式 ---------- */
 
 @media (max-width: 860px) {
-  .app-body { grid-template-columns: 204px minmax(0, 1fr); }
+  .app-body { --sidebar-w: 204px; }
   .settings-grid { grid-template-columns: 180px minmax(0, 1fr); }
   .preferences-content { padding-inline: 24px; }
   .prefs-footer { padding-inline: 24px; }
 }
 
 @media (max-width: 580px) {
-  .app-body { grid-template-columns: 164px minmax(0, 1fr); }
+  .app-body { --sidebar-w: 164px; }
   .sidebar { padding: 12px 8px 8px; }
   .topline { padding-inline: 10px; min-height: 46px; }
   .transcript, .compose-shell { width: calc(100% - 18px); }

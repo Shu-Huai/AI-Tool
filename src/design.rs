@@ -129,6 +129,7 @@ pub fn chat_page_with_state(page: &ChatPage<'_>, thinking: bool, permission: Too
       <button class="side-row" data-action="settings" type="button">{gear}<span>设置</span></button>
     </div>
   </aside>
+  <div class="side-resizer" id="side-resizer" role="separator" aria-orientation="vertical" aria-label="调整对话历史宽度" aria-controls="history" aria-valuemin="180" aria-valuemax="520" aria-valuenow="248" tabindex="0" title="拖动调整对话历史宽度，双击恢复默认"></div>
   <section class="conversation">
     <div class="topline">
       <div class="conversation-name"><h1 id="title">{title}</h1></div>
@@ -1375,6 +1376,79 @@ const CHAT_SCRIPT: &str = r#"(function(){
   var deleteDialog=document.getElementById('delete-dialog');
   var composeShell=document.querySelector('.compose-shell');
   bindComposer();
+  // 左栏宽度：拖动右缘的分隔条调整，双击恢复默认；宽度记在本机 WebView 的 localStorage 里。
+  var SIDEBAR_KEY='aitool.sidebar-width', SIDEBAR_MIN=180, SIDEBAR_MAX=520, SIDEBAR_ROOM=360;
+  var resizer=document.getElementById('side-resizer');
+  var appBody=document.querySelector('.app-body');
+  function savedSidebarWidth(){
+    try{ var value=parseFloat(localStorage.getItem(SIDEBAR_KEY)); return isFinite(value)?value:null; }
+    catch(error){ return null; }
+  }
+  function sidebarLimit(){
+    return Math.max(SIDEBAR_MIN,Math.min(SIDEBAR_MAX,appBody.clientWidth-SIDEBAR_ROOM));
+  }
+  function sidebarWidth(){
+    var value=parseFloat(getComputedStyle(appBody).getPropertyValue('--sidebar-w'));
+    return isFinite(value)?value:appBody.querySelector('.sidebar').getBoundingClientRect().width;
+  }
+  function setSidebarWidth(width,persist){
+    var limit=sidebarLimit();
+    var clamped=Math.max(SIDEBAR_MIN,Math.min(width,limit));
+    appBody.style.setProperty('--sidebar-w',clamped+'px');
+    resizer.setAttribute('aria-valuemax',String(Math.round(limit)));
+    resizer.setAttribute('aria-valuenow',String(Math.round(clamped)));
+    if(persist){ try{ localStorage.setItem(SIDEBAR_KEY,String(Math.round(clamped))); }catch(error){} }
+  }
+  function syncSidebarAria(){
+    if(!resizer||!appBody){ return; }
+    resizer.setAttribute('aria-valuemax',String(Math.round(sidebarLimit())));
+    resizer.setAttribute('aria-valuenow',String(Math.round(sidebarWidth())));
+  }
+  if(resizer&&appBody){
+    var savedWidth=savedSidebarWidth();
+    if(savedWidth!==null){ setSidebarWidth(savedWidth,false); }
+    syncSidebarAria();
+    var sidebarDrag=null;
+    resizer.addEventListener('pointerdown',function(event){
+      if(event.button!==0){ return; }
+      sidebarDrag={id:event.pointerId,x:event.clientX,width:sidebarWidth()};
+      try{ resizer.setPointerCapture(event.pointerId); }catch(error){}
+      resizer.classList.add('is-dragging');
+      document.body.classList.add('is-resizing-sidebar');
+      event.preventDefault();
+    });
+    resizer.addEventListener('pointermove',function(event){
+      if(!sidebarDrag||event.pointerId!==sidebarDrag.id){ return; }
+      setSidebarWidth(sidebarDrag.width+event.clientX-sidebarDrag.x,false);
+    });
+    function endSidebarDrag(event){
+      if(!sidebarDrag||event.pointerId!==sidebarDrag.id){ return; }
+      sidebarDrag=null;
+      resizer.classList.remove('is-dragging');
+      document.body.classList.remove('is-resizing-sidebar');
+      try{ resizer.releasePointerCapture(event.pointerId); }catch(error){}
+      try{ localStorage.setItem(SIDEBAR_KEY,String(Math.round(sidebarWidth()))); }catch(error){}
+    }
+    resizer.addEventListener('pointerup',endSidebarDrag);
+    resizer.addEventListener('pointercancel',endSidebarDrag);
+    resizer.addEventListener('dblclick',function(){
+      try{ localStorage.removeItem(SIDEBAR_KEY); }catch(error){}
+      appBody.style.removeProperty('--sidebar-w');
+      syncSidebarAria();
+    });
+    resizer.addEventListener('keydown',function(event){
+      var width=sidebarWidth(), step=event.shiftKey?64:16;
+      if(event.key==='ArrowLeft'){ setSidebarWidth(width-step,true); event.preventDefault(); }
+      else if(event.key==='ArrowRight'){ setSidebarWidth(width+step,true); event.preventDefault(); }
+      else if(event.key==='Home'){ setSidebarWidth(SIDEBAR_MIN,true); event.preventDefault(); }
+      else if(event.key==='End'){ setSidebarWidth(SIDEBAR_MAX,true); event.preventDefault(); }
+    });
+    window.addEventListener('resize',function(){
+      var saved=savedSidebarWidth();
+      if(saved!==null){ setSidebarWidth(saved,false); }
+      syncSidebarAria();
+    });
+  }
   deleteDialog.querySelector('form').addEventListener('submit',function(event){
     if(event.submitter?.value==='delete'&&deleteId===currentConversation&&deleteId){
       post({kind:'delete-session',id:deleteId});
@@ -2488,6 +2562,30 @@ mod tests {
             page.contains(r#"<textarea id="draft" aria-label="消息输入" rows="1"></textarea>"#),
             "会话输入框不该带占位文案：{page}"
         );
+    }
+
+    #[test]
+    fn history_sidebar_exposes_a_keyboard_reachable_resize_handle() {
+        let page = chat_page(&ChatPage {
+            model: "deepseek-chat",
+            history: "<p>今天</p>",
+            title: "问个问题",
+            conversation: "<p>回答</p>",
+            hint: "",
+        });
+        assert!(
+            page.contains(r#"<div class="side-resizer" id="side-resizer" role="separator" aria-orientation="vertical""#),
+            "历史栏右缘要有分隔条：{page}"
+        );
+        assert!(page.contains(r#"aria-controls="history""#));
+        assert!(page.contains(r#"tabindex="0""#), "分隔条要能用键盘聚焦调整");
+        assert!(page.contains("SIDEBAR_MIN=180") && page.contains("SIDEBAR_MAX=520") && page.contains("SIDEBAR_ROOM=360"));
+        assert!(page.contains("localStorage.setItem(SIDEBAR_KEY"), "拖出来的宽度要记住");
+        // 窄窗的默认宽度走同一个变量，分隔条位置才能一直贴着栏的右缘。
+        assert!(CSS.contains(".side-resizer {\n  position: absolute;"));
+        assert!(CSS.contains("left: var(--sidebar-w);"));
+        assert!(CSS.contains("@media (max-width: 860px) {\n  .app-body { --sidebar-w: 204px; }"));
+        assert!(CSS.contains("@media (max-width: 580px) {\n  .app-body { --sidebar-w: 164px; }"));
     }
 
     #[test]
