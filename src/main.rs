@@ -3894,6 +3894,160 @@ mod webview_tests {
         }
     }
 
+    /// 流式 token 的渐强：新到的文字要带着「仍在渐强窗口里」的到达时间跨过整段重画，
+    /// 重画后从同一进度继续（负延迟越来越接近 0 而不是从 0 重新开始）；工具框/思考框
+    /// 入场动画在状态变化换 class 时不能被掐断；过完窗口后再来同样的补丁，临时包裹的
+    /// span 应全部还原成纯文本。
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_streaming_tokens_climb_and_work_rows_keep_entering() {
+        use vault::{WorkItem, WorkState};
+        let thinking = |text: &str| WorkItem::Thinking { text: text.to_owned() };
+        let text = |value: &str| WorkItem::Text { text: value.to_owned() };
+        let search = |state| WorkItem::Tool { name: "tavily_search".to_owned(), state };
+        let read = |state| WorkItem::Tool { name: "read".to_owned(), state };
+        let stream = |work: &[WorkItem], answer: &str, status: Option<&str>| {
+            full::reply_with_work(answer, work, &[], "rise-run", status, None, true)
+        };
+        let older = full::reply_with_work(
+            "旧回答", &[thinking("旧思考")], &[], "older-run", None, None, true,
+        );
+        let initial = format!("{older}{}", stream(&[thinking("先想")], "第一段", Some("")));
+        let second = stream(
+            &[thinking("先想第一步"), search(WorkState::Running)],
+            "第一段，接着写",
+            Some(""),
+        );
+        let third = stream(
+            &[thinking("先想第一步，再查证"), search(WorkState::Done)],
+            "第一段，接着写完这段话",
+            Some("回答中…"),
+        );
+        let fourth = stream(
+            &[
+                thinking("先想第一步，再查证"),
+                search(WorkState::Done),
+                text("正在整理资料"),
+                read(WorkState::Running),
+            ],
+            "第一段，接着写完这段话。",
+            Some("回答中…"),
+        );
+        let fifth = stream(
+            &[
+                thinking("先想第一步，再查证"),
+                search(WorkState::Done),
+                text("正在整理资料，再加一句"),
+                read(WorkState::Done),
+            ],
+            "第一段，接着写完这段话。",
+            Some("回答中…"),
+        );
+        let html = design::chat_page(&design::ChatPage {
+            model: "test",
+            history: "",
+            title: "流式 token 渐强测试",
+            conversation: &older,
+            hint: "",
+        });
+        let literal = |value: &str| serde_json::json!(value);
+        let probe = r#"(() => {
+  try {
+    if(window.__riseFailed) return window.__riseFailed;
+    if(window.__riseDone) return true;
+    if(window.__riseRunning) return 'waiting for token rise';
+    const content=document.getElementById('content');
+    if(!content||typeof window.setTranscript!=='function'||typeof window.setConversation!=='function'||typeof window.motionOK!=='function') return 'not ready';
+    if(!window.motionOK()) return 'reduced motion active';
+    window.__riseRunning=true;
+    const failures=[];
+    const expect=(ok,label,detail)=>{ if(!ok) failures.push(label+' '+JSON.stringify(detail)); };
+    const wait=ms=>{ const end=performance.now()+ms; while(performance.now()<end){} };
+    const row=()=>content.querySelector('.assistant-row[data-run="rise-run"]');
+    const part=selector=>row()?row().querySelector(selector):null;
+    const answer=()=>part(':scope > .response > .answer-text');
+    const reasoning=()=>part('.work-thinking .reasoning-text');
+    const tools=()=>Array.from(row()?row().querySelectorAll('.work-tool'):[]);
+    const workText=()=>part('.work-text');
+    const tokensOf=node=>node?Array.from(node.querySelectorAll('.tok-in')):[];
+    const joined=node=>tokensOf(node).map(span=>span.textContent).join('');
+    const labelOf=tool=>tool?tool.querySelector('.work-label'):null;
+
+    window.setConversation('token',__INITIAL__,'rise-conversation');
+    const answerNode=answer(), reasoningNode=reasoning(), rowNode=row();
+    expect(!!answerNode&&!!reasoningNode&&!!rowNode,'initial streaming row missing',null);
+    if(!answerNode||!reasoningNode||!rowNode){ window.__riseRunning=false; window.__riseFailed=JSON.stringify(failures); return window.__riseFailed; }
+    expect(tokensOf(answerNode).length===0&&tokensOf(reasoningNode).length===0,'initial render must settle without token spans',tokensOf(answerNode).length);
+
+    window.setTranscript(__SECOND__);
+    const tool=tools()[0], firstSpan=tokensOf(answerNode)[0];
+    expect(answer()===answerNode&&reasoning()===reasoningNode&&row()===rowNode,'second patch kept live nodes',null);
+    expect(answerNode.textContent.trim()==='第一段，接着写','second answer text',answerNode.textContent);
+    expect(joined(answerNode).trim()==='，接着写','second answer tokens',joined(answerNode));
+    expect(joined(reasoningNode)==='第一步','second reasoning tokens',joined(reasoningNode));
+    expect(!!firstSpan&&getComputedStyle(firstSpan).animationName==='token-rise','token animation',firstSpan?getComputedStyle(firstSpan).animationName:'none');
+    expect(!!firstSpan&&parseFloat(firstSpan.style.animationDelay)<=0&&parseFloat(firstSpan.style.animationDelay)>-100,'fresh token starts at zero',firstSpan?firstSpan.style.animationDelay:'none');
+    expect(!!tool&&tool.classList.contains('is-arriving')&&getComputedStyle(tool).animationName==='work-row-arrive','new tool row enters',tool?{className:tool.className,animation:getComputedStyle(tool).animationName}:null);
+    expect(joined(labelOf(tool))==='搜索中…','new tool label tokens',labelOf(tool)?joined(labelOf(tool)):'');
+
+    wait(170);
+    window.setTranscript(__THIRD__);
+    const thirdTool=tools()[0];
+    expect(answer()===answerNode&&reasoning()===reasoningNode&&row()===rowNode,'third patch kept live nodes',null);
+    expect(thirdTool===tool,'tool row kept',null);
+    expect(answerNode.textContent.trim()==='第一段，接着写完这段话','third answer text',answerNode.textContent);
+    expect(joined(answerNode).trim()==='，接着写完这段话','third answer tokens',joined(answerNode));
+    expect(joined(reasoningNode)==='第一步，再查证','third reasoning tokens',joined(reasoningNode));
+    const thirdDelay=parseFloat(tokensOf(answerNode)[0]?tokensOf(answerNode)[0].style.animationDelay:'NaN');
+    // 入场延迟在生成 span 时固定为 0；170ms 后重画时旧 token 的延迟应变成约 -170ms，
+    // 而不是又从 0 重新渐强一遍。
+    expect(thirdDelay<-100&&thirdDelay>-560,'old token resumes mid progress',thirdDelay);
+    expect(!!thirdTool&&thirdTool.classList.contains('tool-done'),'tool done',thirdTool?thirdTool.className:'none');
+    expect(!!thirdTool&&thirdTool.classList.contains('is-arriving')&&getComputedStyle(thirdTool).animationName==='work-row-arrive','tool entrance survives class change',thirdTool?{className:thirdTool.className,animation:getComputedStyle(thirdTool).animationName}:null);
+    expect(joined(labelOf(thirdTool))==='搜索完成','tool label tokens',thirdTool?joined(labelOf(thirdTool)):'');
+
+    wait(620);
+    window.setTranscript(__THIRD__);
+    expect(content.querySelectorAll('span.tok-in').length===0,'settled tokens flatten back to text',content.querySelectorAll('span.tok-in').length);
+    expect(answerNode.textContent.trim()==='第一段，接着写完这段话','answer text after settle',answerNode.textContent);
+
+    window.setTranscript(__FOURTH__);
+    const block=workText(), readTool=tools()[1];
+    expect(!!block&&block.textContent.trim()==='正在整理资料','work text appears',block?block.textContent:'none');
+    expect(!!block&&joined(block).trim()==='正在整理资料','new work text tokens',block?joined(block):'');
+    expect(!!block&&block.classList.contains('is-arriving')&&getComputedStyle(block).animationName==='work-row-arrive','work text enters',block?{className:block.className,animation:getComputedStyle(block).animationName}:null);
+    expect(!!readTool&&readTool!==tool&&readTool.classList.contains('is-arriving')&&readTool.querySelector('.work-label')&&readTool.querySelector('.work-label').textContent==='读取文件中…','read tool enters',readTool?readTool.className:'none');
+
+    wait(140);
+    window.setTranscript(__FIFTH__);
+    const blockAfter=workText(), readAfter=tools()[1];
+    expect(blockAfter===block,'work text node kept',null);
+    expect(joined(blockAfter).trim().endsWith('，再加一句'),'grown work text tokens',joined(blockAfter).trim());
+    expect(!!readAfter&&readAfter.classList.contains('tool-done')&&readAfter.classList.contains('is-arriving'),'read entrance survives class change',readAfter?readAfter.className:'none');
+
+    wait(620);
+    window.setTranscript(__FIFTH__);
+    expect(content.querySelectorAll('span.tok-in').length===0,'settled tokens flatten after work text',content.querySelectorAll('span.tok-in').length);
+    expect((workText()?workText().textContent:'').trim()==='正在整理资料，再加一句','work text after settle',workText()?workText().textContent:'none');
+    expect((reasoning()?reasoning().textContent:'').trim()==='先想第一步，再查证','reasoning after settle',reasoning()?reasoning().textContent:'none');
+    window.__riseRunning=false;
+    if(failures.length){ window.__riseFailed=JSON.stringify(failures); return window.__riseFailed; }
+    window.__riseDone=true;
+    return true;
+  } catch (error) {
+    window.__riseRunning=false;
+    window.__riseFailed='probe error: '+error+' at '+(error && error.stack);
+    return window.__riseFailed;
+  }
+})()"#
+            .replace("__INITIAL__", &literal(&initial).to_string())
+            .replace("__SECOND__", &literal(&second).to_string())
+            .replace("__THIRD__", &literal(&third).to_string())
+            .replace("__FOURTH__", &literal(&fourth).to_string())
+            .replace("__FIFTH__", &literal(&fifth).to_string());
+        assert_page_ready("full", &html, &probe, (760, 760));
+    }
+
     /// 流式输出不能每来一批增量就把正在看的工作链整段拆掉重画：不然思考文字
     /// 会反复播 fade-in，旋转指示器也会从头转。节点身份、工具状态、工作说明、
     /// 回答文字都要原地更新，展开状态继续保留；这里直接验证同一个 DOM 节点没有被换掉。

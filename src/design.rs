@@ -720,21 +720,26 @@ function bindComposer(){
   }
   function adoptAttributes(live,fresh){
     // 新回合的入场动画（is-new）由 markNewRuns 挂的 animationend 负责收尾；流式补丁每批都会
-    // 拿新模板的 class 覆盖属性，不能把还没播完的入场动画中途取消。
-    var keepNew=live.classList.contains('is-new')&&!fresh.classList.contains('is-new');
+    // 拿新模板的 class 覆盖属性，不能把还没播完的入场动画中途取消。行加入工作链时的
+    // is-arriving 同理：工具状态一变就会换 class，换掉它动画会被当场掐断。
+    adoptClassName(live,fresh);
     Array.from(live.attributes).forEach(function(attr){
-      if(attr.name==='class'&&keepNew){ return; }
+      if(attr.name==='class'){ return; }
       if(!fresh.hasAttribute(attr.name)){ live.removeAttribute(attr.name); }
     });
     Array.from(fresh.attributes).forEach(function(attr){
-      if(attr.name==='class'&&keepNew){
-        var merged=fresh.getAttribute('class');
-        merged=merged?merged+' is-new':'is-new';
-        if(live.getAttribute('class')!==merged){ live.setAttribute('class',merged); }
-        return;
-      }
+      if(attr.name==='class'){ return; }
       if(live.getAttribute(attr.name)!==attr.value){ live.setAttribute(attr.name,attr.value); }
     });
+  }
+  function adoptClassName(live,fresh){
+    var next=fresh.getAttribute('class')||'';
+    ['is-new','is-arriving'].forEach(function(name){
+      if(live.classList.contains(name)&&!fresh.classList.contains(name)){ next=next?next+' '+name:name; }
+    });
+    if((live.getAttribute('class')||'')!==next){
+      if(next){ live.setAttribute('class',next); }else{ live.removeAttribute('class'); }
+    }
   }
   function reorderLiveChildren(parent,desired){
     // 先摘掉不该留的节点，再按目标顺序就位。已经站在正确位置上的节点绝不 insertBefore：
@@ -758,7 +763,7 @@ function bindComposer(){
     }
   }
   function syncWorkRow(live,fresh){
-    if(live.className!==fresh.className){ live.className=fresh.className; }
+    adoptClassName(live,fresh);
     if(live.matches('.work-tool')){
       var liveLabel=live.querySelector('.work-label'), freshLabel=fresh.querySelector('.work-label');
       if(liveLabel&&freshLabel&&liveLabel.textContent!==freshLabel.textContent){
@@ -975,6 +980,116 @@ function bindComposer(){
     reorderLiveChildren(content,desired);
     return true;
   }
+  /* 流式 token 的渐强：每块文字记住每个字符是什么时候到的。每次补丁后，把还处在
+     渐强窗口里的字符重新包成带负延迟的 span——就算容器每批都被整段重画，新节点
+     也落在同一进度上，不会因为节点被换掉而闪回全亮或从头再播。 */
+  var tokenMotionMs=0;
+  function tokenDuration(){
+    if(tokenMotionMs){ return tokenMotionMs; }
+    var raw=getComputedStyle(document.documentElement).getPropertyValue('--dur-token');
+    tokenMotionMs=parseFloat(raw);
+    if(!(tokenMotionMs>0)){ tokenMotionMs=560; }
+    return tokenMotionMs;
+  }
+  function tokenBlocks(root){
+    return Array.prototype.slice.call(root.querySelectorAll('.answer-text, .reasoning-text, .work-text, .work-tool > .work-label, .work-thinking > summary > span:nth-child(3)'));
+  }
+  function flattenTokens(node){
+    var spans=node.querySelectorAll('span.tok-in');
+    if(!spans.length){ return; }
+    Array.prototype.forEach.call(spans,function(span){
+      span.parentNode.replaceChild(document.createTextNode(span.textContent),span);
+    });
+    node.normalize();
+  }
+  function tokenState(node,text,now,animate){
+    var state=node.__tokenState;
+    if(!state){
+      state={text:text,times:new Float64Array(text.length),peak:animate?now:-Infinity};
+      // 已落定的字符用 -Infinity 而不是 0：页面刚打开、now-duration 仍是负数时，
+      // 时间戳 0 会被当成「刚到达」，整段旧文字都会重新渐强一遍。
+      state.times.fill(animate?now:-Infinity);
+      node.__tokenState=state;
+      return state;
+    }
+    if(state.text===text){ return state; }
+    var old=state.text, oldTimes=state.times;
+    var times=new Float64Array(text.length), added=false;
+    if(text.lastIndexOf(old,0)===0){
+      times.set(oldTimes.subarray(0,Math.min(old.length,text.length)));
+      for(var i=old.length;i<text.length;i++){ times[i]=animate?now:-Infinity; }
+      added=text.length>old.length;
+    }else{
+      var prefix=0;
+      while(prefix<old.length&&prefix<text.length&&old.charAt(prefix)===text.charAt(prefix)){ prefix++; }
+      var suffix=0;
+      while(suffix<old.length-prefix&&suffix<text.length-prefix&&
+            old.charAt(old.length-1-suffix)===text.charAt(text.length-1-suffix)){ suffix++; }
+      for(var i=0;i<prefix;i++){ times[i]=oldTimes[i]; }
+      for(var i=0;i<suffix;i++){ times[text.length-1-i]=oldTimes[old.length-1-i]; }
+      var middle=text.length-prefix-suffix;
+      for(var i=prefix;i<text.length-suffix;i++){ times[i]=animate?now:-Infinity; }
+      added=middle>0;
+    }
+    state.text=text; state.times=times;
+    if(added&&animate){ state.peak=now; }
+    return state;
+  }
+  function wrapTokens(node,state,now,duration){
+    flattenTokens(node);
+    var times=state.times, total=state.text.length, limit=now-duration;
+    var walker=document.createTreeWalker(node,NodeFilter.SHOW_TEXT,null);
+    var textNode, offset=0, pending=[];
+    while((textNode=walker.nextNode())){
+      var data=textNode.data, start=offset, active=false;
+      offset+=data.length;
+      for(var i=start;i<start+data.length&&i<total;i++){
+        if(times[i]>limit){ active=true; break; }
+      }
+      // Mermaid 等富内容会往回复里注入 <svg>/<math>；往它们的 <text> 里塞 <span>
+      // 会让标签消失。这些节点照旧计入字符偏移，只是不包动画。
+      if(active&&textNode.parentElement&&textNode.parentElement.closest('svg,math')){ active=false; }
+      pending.push({node:textNode,start:start,data:data,active:active});
+    }
+    pending.forEach(function(entry){
+      if(!entry.active){ return; }
+      var data=entry.data, start=entry.start, end=start+data.length;
+      var fragment=document.createDocumentFragment(), i=start;
+      while(i<end){
+        var j=i+1;
+        if(times[i]>limit){
+          // 同一次到达的字符合成一个 span，token 内部不再拆散（英文连字、字距不受影响）。
+          while(j<end&&times[j]>limit&&Math.abs(times[j]-times[i])<0.5){ j++; }
+          var span=document.createElement('span');
+          span.className='tok-in';
+          span.style.animationDelay=Math.round(times[i]-now)+'ms';
+          span.textContent=data.slice(i-start,j-start);
+          fragment.appendChild(span);
+        }else{
+          while(j<end&&!(times[j]>limit)){ j++; }
+          fragment.appendChild(document.createTextNode(data.slice(i-start,j-start)));
+        }
+        i=j;
+      }
+      entry.node.parentNode.replaceChild(fragment,entry.node);
+    });
+  }
+  function revealTokens(root,animate){
+    if(!root){ return; }
+    var now=performance.now(), moving=window.motionOK?window.motionOK():true;
+    var duration=tokenDuration();
+    tokenBlocks(root).forEach(function(node){
+      var text=node.textContent;
+      if(!animate||!moving){
+        tokenState(node,text,now,false);
+        flattenTokens(node);
+        return;
+      }
+      var state=tokenState(node,text,now,true);
+      if(state.peak>now-duration){ wrapTokens(node,state,now,duration); }
+      else{ flattenTokens(node); }
+    });
+  }
 function followUpdate(scroller,content,html,force,resetSources){
   var follow=force||scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<30;
   var expanded=new Map(), positions=new Map(), focusedRun=null, focusedIndex=-1;
@@ -1041,6 +1156,7 @@ function followUpdate(scroller,content,html,force,resetSources){
     });
   }
   if(window.enhanceRich){ window.enhanceRich(content); }
+  revealTokens(content,patched&&!resetSources);
   if(follow){ scroller.scrollTop=scroller.scrollHeight; }
 }
 function copyReply(action,setNotice){
