@@ -2970,6 +2970,115 @@ mod webview_tests {
         assert_page_ready("settings", &settings, settings_ready, (760, 560));
     }
 
+    /// 所有折叠块（工作流、思考过程、搜索来源……）共用同一条 ::details-content 规则：
+    /// 内容盒高度从 0 插值到实际高度，打开走 --ease-enter（猛起步再缓停的非线性），收起走 --ease-exit。
+    /// 在真实 WebView2 里逐个点开、收起并采样动画中段高度：既不能一步到位，也不能完全不动。
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_disclosures_expand_and_collapse_through_a_non_linear_transition() {
+        use vault::{Reference, WorkItem};
+        let reference = Reference {
+            title: "资料来源".to_owned(),
+            url: "https://example.com/source".to_owned(),
+            run_id: "motion-run".to_owned(),
+        };
+        let reply = full::reply_with_work(
+            "回答正文。",
+            &[WorkItem::Thinking { text: "先想一下".to_owned() }],
+            &[&reference],
+            "motion-run",
+            None,
+            None,
+            true,
+        );
+        let html = design::chat_page(&design::ChatPage {
+            model: "test",
+            history: "",
+            title: "折叠动效测试",
+            conversation: &format!("{}{}", full::user_message("问题"), reply),
+            hint: "",
+        });
+        let ready = r#"(() => { try {
+          const state=window.__detailsMotion;
+          if(state) return state.done ? (state.error ? state.error : true) : 'waiting';
+          if(typeof setConversation!=='function'||document.readyState!=='complete'||!document.getElementById('content')) return 'waiting';
+          const probe=window.__detailsMotion={done:false,error:''};
+          const content=document.getElementById('content');
+          setConversation('折叠动效',__REPLY__,'motion');
+          const row=content.querySelector('.assistant-row[data-run="motion-run"]');
+          const chain=row&&row.querySelector('.work-chain');
+          const thinking=row&&row.querySelector('.work-thinking');
+          const references=row&&row.querySelector('.references');
+          if(!chain||!thinking||!references){ probe.error=JSON.stringify({chain:!!chain,thinking:!!thinking,references:!!references,row:!!row}); probe.done=true; return 'waiting'; }
+          const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+          const box=node=>node.getBoundingClientRect().height;
+          const pseudo=node=>getComputedStyle(node,'::details-content');
+          const issues=[];
+          if(!pseudo(chain).transitionTimingFunction.includes('cubic-bezier(0.16, 1, 0.3, 1)')) issues.push('open easing '+pseudo(chain).transitionTimingFunction);
+          if(!pseudo(chain).transitionDuration.split(',')[0].includes('0.34s')) issues.push('open duration '+pseudo(chain).transitionDuration);
+          if(!pseudo(chain).transitionProperty.includes('block-size')) issues.push('open property '+pseudo(chain).transitionProperty);
+          if(!pseudo(thinking).transitionProperty.includes('block-size')) issues.push('closed property '+pseudo(thinking).transitionProperty);
+          if(!pseudo(thinking).transitionTimingFunction.includes('cubic-bezier(0.4, 0, 1, 1)')) issues.push('close easing '+pseudo(thinking).transitionTimingFunction);
+          if(!pseudo(thinking).transitionDuration.split(',')[0].includes('0.22s')) issues.push('close duration '+pseudo(thinking).transitionDuration);
+          if(pseudo(thinking).blockSize!=='0px') issues.push('closed block-size '+pseudo(thinking).blockSize);
+          (async()=>{
+            try{
+              await wait(320);
+              const mid=(label,open,closed,settled)=>{
+                if(!(closed+1<open&&open<settled-1)) issues.push(label+' mid='+open.toFixed(1)+' closed='+closed.toFixed(1)+' settled='+settled.toFixed(1));
+              };
+              // 思考过程：先展开，再收起。点完立刻读一次布局，隐藏窗口里的过渡才会马上起锚。
+              const tap=node=>{ node.querySelector('summary').click(); box(node); };
+              const tClosed=box(thinking);
+              tap(thinking);
+              await wait(80);
+              const tOpening=box(thinking);
+              await wait(320);
+              const tOpened=box(thinking);
+              if(!(tOpened>tClosed+6)) issues.push('thinking did not open: '+tClosed.toFixed(1)+' -> '+tOpened.toFixed(1));
+              mid('thinking open',tOpening,tClosed,tOpened);
+              tap(thinking);
+              await wait(60);
+              const tClosing=box(thinking);
+              await wait(240);
+              const tShut=box(thinking);
+              if(!(tShut<tOpened-6)) issues.push('thinking did not close: '+tOpened.toFixed(1)+' -> '+tShut.toFixed(1));
+              mid('thinking close',tClosing,tShut,tOpened);
+              // 搜索来源
+              const rClosed=box(references);
+              tap(references);
+              await wait(80);
+              const rOpening=box(references);
+              await wait(320);
+              const rOpened=box(references);
+              if(!(rOpened>rClosed+6)) issues.push('references did not open: '+rClosed.toFixed(1)+' -> '+rOpened.toFixed(1));
+              mid('references open',rOpening,rClosed,rOpened);
+              // 工作流本身：默认展开，先收起再展开
+              const cOpened=box(chain);
+              tap(chain);
+              await wait(60);
+              const cClosing=box(chain);
+              await wait(240);
+              const cClosed=box(chain);
+              if(!(cClosed<cOpened-6)) issues.push('workflow did not close: '+cOpened.toFixed(1)+' -> '+cClosed.toFixed(1));
+              mid('workflow close',cClosing,cClosed,cOpened);
+              tap(chain);
+              await wait(80);
+              const cOpening=box(chain);
+              await wait(320);
+              const cReopened=box(chain);
+              if(!(cReopened>cClosed+6)) issues.push('workflow did not reopen: '+cClosed.toFixed(1)+' -> '+cReopened.toFixed(1));
+              mid('workflow open',cOpening,cClosed,cReopened);
+              probe.error=issues.join(' | ');
+            }catch(error){ probe.error='motion error: '+error+' at '+error.stack; }
+            probe.done=true;
+          })();
+          return 'waiting';
+        } catch(error) { return 'details motion error: '+error+' at '+(error&&error.stack); } })()"#
+            .replace("__REPLY__", &serde_json::json!(reply).to_string());
+        assert_page_ready("full", &html, &ready, (760, 560));
+    }
+
     /// 走桌面程序使用的 Wry / WebView2 路径，窗口保持隐藏。
     #[test]
     #[ignore = "需要本机 WebView2 和 Windows 消息循环"]

@@ -764,6 +764,22 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
 .response img { max-width: 100%; height: auto; margin: 12px 0; border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow-1); }
 .response mark { padding: 0 3px; border-radius: 4px; background: var(--brand-soft); color: var(--ink); }
 .response kbd { display: inline-block; padding: 1px 6px; border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: 6px; background: var(--surface-raised); color: var(--ink-muted); font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; }
+/* 折叠动效：工作流、思考过程、搜索来源、翻译原文等所有 <details> 共用。内容盒高度从 0 展开到
+   实际高度（interpolate-size 让 auto 参与插值）；打开用 --ease-enter 猛然起步再慢下来，收起用
+   --ease-exit 加速离场。content-visibility 走离散过渡：收起时内容陪跑完整段动画，最后一刻才隐藏。 */
+details { interpolate-size: allow-keywords; }
+details::details-content {
+  block-size: 0;
+  overflow: clip;
+  content-visibility: hidden;
+  transition: block-size var(--dur-3) var(--ease-exit), content-visibility var(--dur-3) allow-discrete;
+  transition-behavior: allow-discrete;
+}
+details[open]::details-content {
+  block-size: auto;
+  content-visibility: visible;
+  transition: block-size var(--dur-4) var(--ease-enter), content-visibility var(--dur-4) allow-discrete;
+}
 .response details { margin: 10px 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-md); background: color-mix(in srgb, var(--surface-raised) 65%, transparent); }
 .response summary { cursor: pointer; color: var(--brand-strong); font-weight: 650; }
 .response summary::marker { color: var(--brand); }
@@ -1746,6 +1762,7 @@ progress::-moz-progress-bar { border-radius: var(--radius-pill); background: lin
     transition-duration: .01ms !important;
     scroll-behavior: auto !important;
   }
+  details::details-content { transition: none !important; }
   .aitool-tip, .aitool-tip.is-visible, .aitool-tip[data-placement="bottom"], .aitool-tip.is-compact, .aitool-tip.is-compact.is-visible { transform: none; }
   .compose-shell.is-docking, .compose-shell-ghost, .composer.is-launching, .composer.is-launching .send .ico,
   .welcome-ghost, .dialog-ghost, .dialog-scrim-ghost, .is-arriving, .is-leaving, .tok-in,

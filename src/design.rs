@@ -2971,6 +2971,39 @@ mod tests {
     }
 
     #[test]
+    fn every_disclosure_uses_the_shared_non_linear_height_transition() {
+        // 所有 <details>（工作流、思考过程、搜索来源、翻译原文……）都靠这两条无类名规则做开合动画。
+        for rule in [
+            "details { interpolate-size: allow-keywords; }",
+            "details::details-content {",
+            "block-size: 0;",
+            "content-visibility: hidden;",
+            "transition: block-size var(--dur-3) var(--ease-exit), content-visibility var(--dur-3) allow-discrete;",
+            "transition-behavior: allow-discrete;",
+            "details[open]::details-content {",
+            "block-size: auto;",
+            "content-visibility: visible;",
+            "transition: block-size var(--dur-4) var(--ease-enter), content-visibility var(--dur-4) allow-discrete;",
+        ] {
+            assert!(CSS.contains(rule), "折叠动效缺少 {rule}");
+        }
+        let start = CSS.find("details::details-content {").expect("应有折叠内容盒规则");
+        let end = start + CSS[start..].find('}').expect("折叠规则应闭合");
+        assert!(
+            !CSS[start..end].contains('.'),
+            "折叠规则必须对所有 details 生效，不能限定某一类折叠块"
+        );
+        let reduced = CSS
+            .split("@media (prefers-reduced-motion: reduce)")
+            .nth(1)
+            .expect("需要 reduced-motion 分支");
+        assert!(
+            reduced.contains("details::details-content { transition: none !important; }"),
+            "减少动态效果时折叠块必须瞬时开合"
+        );
+    }
+
+    #[test]
     fn full_and_settings_motion_keep_state_changes_synchronous() {
         for hook in [
             "window.replayMotion",
