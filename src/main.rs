@@ -1624,6 +1624,8 @@ impl App {
             self.finish_error(view, action, "无法写入会话，请检查本地数据目录。");
             return false;
         }
+        // 同一次会话里的模型请求共用一个标识；没有持久会话时按本轮生成一个。
+        settings.session_id = session.clone().unwrap_or_else(chat::fresh_session_id);
         if session.is_some() {
             self.clear_pending_thinking(view);
             self.clear_pending_permission(view);

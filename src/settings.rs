@@ -48,6 +48,9 @@ pub struct Settings {
     pub max_tokens: u32,
     /// 兼容旧版 WebDAV 和本地设置，当前版本的请求不读取此字段。
     pub provider_params: serde_json::Map<String, serde_json::Value>,
+    /// 当前会话的 AI 请求标识。只在本轮运行期间存在，不写入配置，也不参与 WebDAV 同步。
+    #[serde(skip)]
+    pub session_id: String,
 }
 
 impl Default for Settings {
@@ -68,6 +71,7 @@ impl Default for Settings {
             reasoning: String::new(),
             max_tokens: 2048,
             provider_params: serde_json::Map::new(),
+            session_id: String::new(),
         }
     }
 }

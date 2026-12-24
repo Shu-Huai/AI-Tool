@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::{future::{select, Either}, pin_mut, StreamExt};
 use rig_agent::agent::{
@@ -26,6 +26,8 @@ use rig_agent::completion::PromptError;
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::Model;
 use rig_core::error::{ErrorKind, ErrorReport};
+use rig_core::http_client::middleware::{Exchange, HttpMiddleware};
+use rig_core::http_client::{HeaderMap, HeaderValue, Result as HttpResult};
 use rig_core::message::{Message, ToolChoice, UserContent};
 use rig_core::providers::openai::wire::Chat;
 use rig_core::providers::openai::{OpenAIConfig, Route};
@@ -33,6 +35,7 @@ use rig_core::streaming::{Item, StreamEvent};
 #[cfg(test)]
 use rig_core::tool::Tool;
 use rig_core::tool::ToolContext;
+use rig_core::wasm_compat::WasmBoxedFuture;
 use rig_core::ProviderError;
 use serde_json::json;
 
@@ -506,6 +509,8 @@ fn execute(
             "还没有配置密钥：settings.json 里的 api_key 是空的。填好后重开窗口。".to_owned(),
         );
     }
+    let prepared = session_settings(settings);
+    let settings = &prepared;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -533,12 +538,67 @@ fn execute(
     ), stop))
 }
 
+/// 网关据此把同一会话的多轮请求归为一组；值在一次会话内保持不变。
+const SESSION_HEADER: &str = "session-id";
+const SESSION_HEADER_MAX_CHARS: usize = 256;
+static NEXT_FALLBACK_SESSION: AtomicU64 = AtomicU64::new(1);
+
+/// 没有持久会话时使用的一次性标识；保证非空、可打印 ASCII、不超过网关限制。
+pub(crate) fn fresh_session_id() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    let sequence = NEXT_FALLBACK_SESSION.fetch_add(1, Ordering::Relaxed);
+    format!("ai-tool-{}-{millis:x}-{sequence:x}", std::process::id())
+}
+
+fn session_settings(settings: &Settings) -> Settings {
+    let mut prepared = settings.clone();
+    if prepared.session_id.trim().is_empty() {
+        prepared.session_id = fresh_session_id();
+    }
+    prepared
+}
+
+struct SessionHeader(HeaderValue);
+
+impl SessionHeader {
+    fn new(session_id: &str) -> Self {
+        let cleaned: String = session_id
+            .chars()
+            .filter(|ch| ch.is_ascii_graphic() || *ch == ' ')
+            .take(SESSION_HEADER_MAX_CHARS)
+            .collect();
+        let value = HeaderValue::from_str(&cleaned)
+            .unwrap_or_else(|_| HeaderValue::from_static("ai-tool"));
+        Self(value)
+    }
+}
+
+impl HttpMiddleware for SessionHeader {
+    fn before_request_headers<'a>(
+        &'a self,
+        _exchange: Exchange<'a>,
+        headers: &'a mut HeaderMap,
+    ) -> WasmBoxedFuture<'a, HttpResult<()>> {
+        headers.insert(SESSION_HEADER, self.0.clone());
+        Box::pin(async { Ok(()) })
+    }
+}
+
 fn chat_model(settings: &Settings) -> Model<Chat> {
     let endpoint = settings.endpoint.trim().trim_end_matches('/');
+    let session_id = if settings.session_id.trim().is_empty() {
+        fresh_session_id()
+    } else {
+        settings.session_id.trim().to_owned()
+    };
+    let http = rig_reqwest::shared().with_middleware(SessionHeader::new(&session_id));
     let client = OpenAIConfig::new(settings.api_key.trim())
         .with_base_url(endpoint)
         .with_route(Route::Chat)
-        .client();
+        .connect(http);
     client.chat(settings.model.trim())
 }
 
@@ -1171,6 +1231,8 @@ async fn walk(
     fetch_offered: bool,
     approval: Option<ApprovalGate>,
 ) -> Result<Report, String> {
+    let prepared = session_settings(settings);
+    let settings = &prepared;
     let configured = settings.search_configured();
     let staged = configured && matches!(ask, Ask::Search | Ask::Chat | Ask::Explain);
     let direct_sources = if ask == Ask::Search {
@@ -1703,6 +1765,78 @@ mod tests {
         let mut body = vec![0; size.expect("有 Content-Length")];
         reader.read_exact(&mut body).unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    fn read_http_headers(stream: &mut TcpStream) -> Vec<(String, String)> {
+        let mut reader = BufReader::new(stream);
+        let mut headers = Vec::new();
+        let mut size = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.push((name.trim().to_owned(), value.trim().to_owned()));
+                if name.eq_ignore_ascii_case("content-length") {
+                    size = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+        }
+        let mut body = vec![0; size.expect("有 Content-Length")];
+        reader.read_exact(&mut body).unwrap();
+        headers
+    }
+
+    #[test]
+    #[ignore = "需要本机 HTTP 回环"]
+    fn chat_requests_send_the_conversation_session_id_header() {
+        fn write_json(stream: &mut TcpStream, content: &str) {
+            let body = json!({
+                "id":"chatcmpl-test", "object":"chat.completion", "created":0, "model":"test-model",
+                "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+            }).to_string();
+            write!(stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (seen, received) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                let headers = read_http_headers(&mut stream);
+                seen.send(headers).unwrap();
+                write_json(&mut stream, "ok");
+            }
+        });
+        let settings = Settings {
+            endpoint,
+            model: "test-model".to_owned(),
+            api_key: "not-a-key".to_owned(),
+            session_id: "session-abc-123".to_owned(),
+            ..Settings::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for _ in 0..2 {
+            let model = chat_model(&settings);
+            runtime.block_on(model.call(CompletionRequest::new("hi".to_owned()))).unwrap();
+        }
+        worker.join().unwrap();
+        let requests: Vec<Vec<(String, String)>> = received.try_iter().collect();
+        assert_eq!(requests.len(), 2);
+        for headers in requests {
+            let value = headers.iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("session-id"))
+                .map(|(_, value)| value.as_str());
+            assert_eq!(value, Some("session-abc-123"));
+        }
     }
 
     fn write_sse(stream: &mut TcpStream, deltas: &[serde_json::Value], finish: &str) {

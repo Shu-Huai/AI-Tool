@@ -4601,6 +4601,7 @@ dependencies = [
  "reqwest",
  "rig-agent",
  "rig-core",
+ "rig-reqwest",
  "rig-tools",
  "rig-web",
  "roxmltree",
