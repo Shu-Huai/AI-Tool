@@ -84,16 +84,21 @@ pub fn prepare(release: &Release) -> Result<Prepared, String> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let folder = root.join(format!("update-{}-{stamp}", std::process::id()));
     fs::create_dir(&folder).map_err(|error| format!("无法创建本次更新目录：{error}"))?;
-    if let Err(error) = github::download(release, &folder.join(SETUP_EXE))
-        .and_then(|()| github::verify(release, &folder.join(SETUP_EXE)))
-        .and_then(|()| fs::copy(&app, folder.join(HELPER_EXE))
-            .map(|_| ()).map_err(|error| format!("无法准备更新助手：{error}")))
-    {
-        clean(&folder);
-        return Err(error);
-    }
-    let (expected_size, expected_digest) = release.integrity();
-    Ok(Prepared { folder, app, expected_size, expected_digest: expected_digest.to_owned() })
+    let setup = folder.join(SETUP_EXE);
+    let result = github::download(release, &setup)
+        .and_then(|()| github::verify(release, &setup))
+        .and_then(|()| fs::metadata(&setup).map(|metadata| metadata.len())
+            .map_err(|error| format!("无法读取更新安装包：{error}")))
+        .and_then(|size| fs::copy(&app, folder.join(HELPER_EXE))
+            .map(|_| size).map_err(|error| format!("无法准备更新助手：{error}")));
+    let expected_size = match result {
+        Ok(size) => size,
+        Err(error) => {
+            clean(&folder);
+            return Err(error);
+        }
+    };
+    Ok(Prepared { folder, app, expected_size, expected_digest: release.digest().to_owned() })
 }
 
 pub fn launch(prepared: Prepared) -> Result<(), String> {

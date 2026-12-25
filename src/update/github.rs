@@ -12,6 +12,7 @@ use std::time::Duration;
 const REPOSITORY: &str = "Shu-Huai/AI-Tool";
 const SETUP: &str = "AI-Tool-Setup-x64.exe";
 const MAX_METADATA_SIZE: usize = 1024 * 1024;
+const MAX_CHECKSUM_SIZE: usize = 1024;
 const MAX_ASSET_SIZE: u64 = 256 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(25);
@@ -21,14 +22,14 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 pub(super) struct Release {
     pub(super) version: String,
     url: Url,
-    size: u64,
+    size: Option<u64>,
     digest: String,
 }
 
 impl Release {
-    /// The size and lowercase SHA-256 hex string passed to the handoff helper.
-    pub(super) fn integrity(&self) -> (u64, &str) {
-        (self.size, &self.digest)
+    /// The lowercase SHA-256 hex string passed to the handoff helper.
+    pub(super) fn digest(&self) -> &str {
+        &self.digest
     }
 }
 
@@ -111,12 +112,11 @@ pub(super) fn download(release: &Release, path: &Path) -> Result<(), String> {
 }
 
 pub(super) fn verify(release: &Release, path: &Path) -> Result<(), String> {
-    let (size, digest) = release.integrity();
-    verify_file(path, size, digest)
+    verify_local_file(path, release.size, &release.digest).map_err(|error| error.to_string())
 }
 
 pub(super) fn verify_file(path: &Path, size: u64, digest: &str) -> Result<(), String> {
-    verify_local_file(path, size, digest).map_err(|error| error.to_string())
+    verify_local_file(path, Some(size), digest).map_err(|error| error.to_string())
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, UpdateError> {
@@ -138,7 +138,20 @@ fn client(timeout: Duration) -> Result<Client, UpdateError> {
 }
 
 async fn fetch_latest(current: &Version) -> Result<Option<Release>, UpdateError> {
-    let mut response = client(CHECK_TIMEOUT)?
+    let client = client(CHECK_TIMEOUT)?;
+    match fetch_api_latest(&client, current).await {
+        Err(error) if should_fallback(&error) => fetch_atom_latest(&client, current).await,
+        result => result,
+    }
+}
+
+fn should_fallback(error: &UpdateError) -> bool {
+    matches!(error, UpdateError::Http(code)
+        if *code == StatusCode::FORBIDDEN || *code == StatusCode::TOO_MANY_REQUESTS || code.is_server_error())
+}
+
+async fn fetch_api_latest(client: &Client, current: &Version) -> Result<Option<Release>, UpdateError> {
+    let response = client
         .get(format!("https://api.github.com/repos/{REPOSITORY}/releases/latest"))
         .header(ACCEPT, "application/vnd.github+json")
         .header("x-github-api-version", "2026-03-10")
@@ -150,17 +163,52 @@ async fn fetch_latest(current: &Version) -> Result<Option<Release>, UpdateError>
         StatusCode::OK => {}
         code => return Err(UpdateError::Http(code)),
     }
-    if response.content_length().is_some_and(|length| length > MAX_METADATA_SIZE as u64) {
+    let body = read_body(response, MAX_METADATA_SIZE).await?;
+    parse_latest(current, &body)
+}
+
+async fn fetch_atom_latest(client: &Client, current: &Version) -> Result<Option<Release>, UpdateError> {
+    let response = client
+        .get(format!("https://github.com/{REPOSITORY}/releases.atom"))
+        .header(ACCEPT, "application/atom+xml")
+        .send()
+        .await?;
+    match response.status() {
+        StatusCode::NOT_FOUND => return Ok(None),
+        StatusCode::OK => {}
+        code => return Err(UpdateError::Http(code)),
+    }
+    let body = read_body(response, MAX_METADATA_SIZE).await?;
+    let Some((version, tag)) = parse_atom_latest(current, &body)? else {
+        return Ok(None);
+    };
+    let checksum_url = Url::parse(
+        &format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{SETUP}.sha256")
+    ).map_err(|_| UpdateError::AssetUrl)?;
+    let checksum_response = installer_response(client, checksum_url).await?;
+    let body = read_body(checksum_response, MAX_CHECKSUM_SIZE).await.map_err(|error| match error {
+        UpdateError::Metadata => UpdateError::Digest,
+        other => other,
+    })?;
+    let digest = parse_checksum(&body)?;
+    let url = Url::parse(
+        &format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{SETUP}")
+    ).map_err(|_| UpdateError::AssetUrl)?;
+    Ok(Some(Release { version: version.to_string(), url, size: None, digest }))
+}
+
+async fn read_body(mut response: Response, limit: usize) -> Result<Vec<u8>, UpdateError> {
+    if response.content_length().is_some_and(|length| length > limit as u64) {
         return Err(UpdateError::Metadata);
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        if chunk.len() > MAX_METADATA_SIZE - body.len() {
+        if chunk.len() > limit - body.len() {
             return Err(UpdateError::Metadata);
         }
         body.extend_from_slice(&chunk);
     }
-    parse_latest(current, &body)
+    Ok(body)
 }
 
 fn parse_latest(current: &Version, body: &[u8]) -> Result<Option<Release>, UpdateError> {
@@ -190,9 +238,49 @@ fn parse_latest(current: &Version, body: &[u8]) -> Result<Option<Release>, Updat
     Ok(Some(Release {
         version: version.to_string(),
         url: Url::parse(&canonical_url).map_err(|_| UpdateError::AssetUrl)?,
-        size: asset.size,
+        size: Some(asset.size),
         digest: digest.to_ascii_lowercase(),
     }))
+}
+
+fn parse_atom_latest(current: &Version, body: &[u8]) -> Result<Option<(Version, String)>, UpdateError> {
+    let text = std::str::from_utf8(body).map_err(|_| UpdateError::Metadata)?;
+    let document = roxmltree::Document::parse(text).map_err(|_| UpdateError::Metadata)?;
+    let feed = document.root_element();
+    if feed.tag_name().name() != "feed" {
+        return Err(UpdateError::Metadata);
+    }
+    let mut latest: Option<(Version, String)> = None;
+    let prefix = format!("https://github.com/{REPOSITORY}/releases/tag/");
+    for entry in feed.children().filter(|node| node.is_element() && node.tag_name().name() == "entry") {
+        let Some(tag) = entry.children().find(|node| {
+            node.is_element() && node.tag_name().name() == "link" && node.attribute("rel") == Some("alternate")
+        }).and_then(|node| node.attribute("href")).and_then(|href| href.strip_prefix(&prefix))
+        else {
+            continue;
+        };
+        let Some(version) = tag.strip_prefix('v').and_then(|tag| Version::parse(tag).ok()) else {
+            continue;
+        };
+        if !version.pre.is_empty() || !version.build.is_empty() || version.cmp_precedence(current).is_le() {
+            continue;
+        }
+        if latest.as_ref().is_none_or(|(best, _)| version > *best) {
+            latest = Some((version, tag.to_owned()));
+        }
+    }
+    Ok(latest)
+}
+
+fn parse_checksum(body: &[u8]) -> Result<String, UpdateError> {
+    let text = std::str::from_utf8(body).map_err(|_| UpdateError::Digest)?;
+    let mut parts = text.split_whitespace();
+    let digest = parts.next().ok_or(UpdateError::Digest)?;
+    if parts.next() != Some(SETUP) || parts.next().is_some() {
+        return Err(UpdateError::Digest);
+    }
+    decode_digest(digest)?;
+    Ok(digest.to_ascii_lowercase())
 }
 
 fn download_new(release: &Release, path: &Path) -> Result<(), UpdateError> {
@@ -213,11 +301,21 @@ fn download_new(release: &Release, path: &Path) -> Result<(), UpdateError> {
 async fn receive_installer(release: &Release, target: &mut File) -> Result<(), UpdateError> {
     let client = client(DOWNLOAD_TIMEOUT)?;
     let mut response = installer_response(&client, release.url.clone()).await?;
-    if response.content_length().is_some_and(|length| length != release.size) {
-        return Err(UpdateError::Size);
-    }
+    let size = match release.size {
+        Some(expected) => {
+            if response.content_length().is_some_and(|length| length != expected) {
+                return Err(UpdateError::Size);
+            }
+            expected
+        }
+        None => {
+            let size = response.content_length().ok_or(UpdateError::Size)?;
+            validate_size(size)?;
+            size
+        }
+    };
 
-    let mut integrity = Integrity::new(release.size, &release.digest)?;
+    let mut integrity = Integrity::new(size, &release.digest)?;
     while let Some(chunk) = response.chunk().await? {
         integrity.add(&chunk)?;
         target.write_all(&chunk)?;
@@ -257,12 +355,14 @@ fn allowed_redirect(url: &Url) -> bool {
         && matches!(url.host_str(), Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com"))
 }
 
-fn verify_local_file(path: &Path, size: u64, digest: &str) -> Result<(), UpdateError> {
-    let mut integrity = Integrity::new(size, digest)?;
+fn verify_local_file(path: &Path, size: Option<u64>, digest: &str) -> Result<(), UpdateError> {
     let mut file = File::open(path)?;
-    if file.metadata()?.len() != size {
+    let actual = file.metadata()?.len();
+    validate_size(actual)?;
+    if size.is_some_and(|expected| actual != expected) {
         return Err(UpdateError::Size);
     }
+    let mut integrity = Integrity::new(actual, digest)?;
     let mut buffer = [0; 64 * 1024];
     loop {
         let length = file.read(&mut buffer)?;
@@ -327,6 +427,13 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
 
+    fn atom_feed(tags: &[&str]) -> Vec<u8> {
+        let entries: String = tags.iter().map(|tag| format!(
+            r#"<entry><title>AI Tool {tag}</title><link rel="alternate" type="text/html" href="https://github.com/Shu-Huai/AI-Tool/releases/tag/{tag}"/></entry>"#
+        )).collect();
+        format!(r#"<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">{entries}</feed>"#).into_bytes()
+    }
+
     fn response(tag: &str) -> Value {
         json!({
             "tag_name": tag,
@@ -360,6 +467,72 @@ mod tests {
             assert!(parse("1.9.9", metadata).unwrap().is_none());
         }
         assert!(matches!(parse("1.9.9", response("2.0.0")), Err(UpdateError::Tag)));
+    }
+
+    #[test]
+    fn atom_feed_selects_the_highest_newer_stable_release() {
+        let feed = atom_feed(&["v2.0.0-rc.1", "v1.10.0", "v1.9.9", "v1.10.0+build", "v1.11.0"]);
+        let current = Version::parse("1.9.9").unwrap();
+        let (version, tag) = parse_atom_latest(&current, &feed).unwrap().unwrap();
+        assert_eq!(version.to_string(), "1.11.0");
+        assert_eq!(tag, "v1.11.0");
+        let current = Version::parse("1.11.0").unwrap();
+        assert!(parse_atom_latest(&current, &feed).unwrap().is_none());
+        let older = atom_feed(&["v1.0.0"]);
+        assert!(parse_atom_latest(&current, &older).unwrap().is_none());
+    }
+
+    #[test]
+    fn atom_feed_ignores_mismatched_release_links_and_rejects_malformed_xml() {
+        let mismatched = String::from_utf8(atom_feed(&["v2.0.0"])).unwrap()
+            .replace("https://github.com/Shu-Huai/AI-Tool/releases/tag/v2.0.0",
+                "https://github.com/Other/AI-Tool/releases/tag/v2.0.0");
+        let current = Version::parse("1.0.0").unwrap();
+        assert!(parse_atom_latest(&current, mismatched.as_bytes()).unwrap().is_none());
+        assert!(matches!(parse_atom_latest(&current, b"<not-a-feed/>"), Err(UpdateError::Metadata)));
+        assert!(matches!(parse_atom_latest(&current, b"not xml"), Err(UpdateError::Metadata)));
+    }
+
+    #[test]
+    fn checksum_file_requires_the_installer_name_and_one_valid_sha256() {
+        let digest = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        let valid = format!("{digest}  AI-Tool-Setup-x64.exe\r\n");
+        assert_eq!(parse_checksum(valid.as_bytes()).unwrap(), digest.to_ascii_lowercase());
+        for invalid in [
+            String::new(),
+            digest.to_owned(),
+            format!("{digest}  Other.exe"),
+            format!("{digest}  AI-Tool-Setup-x64.exe extra"),
+            "xyz  AI-Tool-Setup-x64.exe".to_owned(),
+        ] {
+            assert!(matches!(parse_checksum(invalid.as_bytes()), Err(UpdateError::Digest)), "{invalid}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires network access to GitHub"]
+    fn live_release_lookup_survives_an_exhausted_github_api_quota() {
+        let release = check("0.0.1").unwrap().expect("published release");
+        assert!(!release.version.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires network access to GitHub and downloads the installer"]
+    fn live_atom_fallback_download_matches_the_published_checksum() {
+        let runtime = runtime().unwrap();
+        let current = Version::parse("0.0.1").unwrap();
+        let release = runtime.block_on(async {
+            let client = client(CHECK_TIMEOUT).unwrap();
+            fetch_atom_latest(&client, &current).await
+        }).unwrap().expect("published release");
+        assert!(release.size.is_none());
+        let staged = std::env::temp_dir().join(format!("ai-tool-update-live-test-{}.exe", std::process::id()));
+        download(&release, &staged).unwrap();
+        let result = verify(&release, &staged);
+        let size = fs::metadata(&staged).unwrap().len();
+        fs::remove_file(&staged).unwrap();
+        result.unwrap();
+        assert!(size > 10 * 1024 * 1024, "{size}");
     }
 
     #[test]
@@ -424,13 +597,49 @@ mod tests {
             (&b"xyz"[..], Some(UpdateError::HashMismatch)),
             (&b"abc"[..], None),
         ] {
-            let mut verification = Integrity::new(release.size, &release.digest).unwrap();
+            let mut verification = Integrity::new(release.size.unwrap(), &release.digest).unwrap();
             let result = verification.add(bytes).and_then(|()| verification.finish());
             match expected {
                 Some(error) => assert_eq!(result.unwrap_err().to_string(), error.to_string()),
                 None => result.unwrap(),
             }
         }
+    }
+
+    #[test]
+    fn rate_limits_and_server_errors_use_the_atom_feed_fallback() {
+        for code in [
+            StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS, StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE, StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(should_fallback(&UpdateError::Http(code)), "{code}");
+        }
+        for error in [UpdateError::Http(StatusCode::NOT_FOUND), UpdateError::Http(StatusCode::BAD_REQUEST), UpdateError::Network] {
+            assert!(!should_fallback(&error));
+        }
+    }
+
+    #[test]
+    fn checksum_only_release_verifies_the_actual_file_size_and_hash() {
+        let staged = std::env::temp_dir().join(format!(
+            "ai-tool-update-checksum-test-{}-{}.exe",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let release = Release {
+            version: "2.0.0".to_owned(),
+            url: Url::parse("https://github.com/Shu-Huai/AI-Tool/releases/download/v2.0.0/AI-Tool-Setup-x64.exe").unwrap(),
+            size: None,
+            digest: digest.to_owned(),
+        };
+        fs::write(&staged, b"abc").unwrap();
+        assert!(verify(&release, &staged).is_ok());
+        assert_eq!(verify_local_file(&staged, Some(2), digest).unwrap_err().to_string(), UpdateError::Size.to_string());
+        assert!(verify_local_file(&staged, Some(3), digest).is_ok());
+        fs::write(&staged, b"abd").unwrap();
+        assert_eq!(verify(&release, &staged).unwrap_err(), UpdateError::HashMismatch.to_string());
+        fs::remove_file(staged).unwrap();
     }
 
     #[test]
@@ -446,8 +655,7 @@ mod tests {
         let collision = download(&release, &staged);
         let original = fs::read(&staged).unwrap();
         fs::write(&staged, b"xyz").unwrap();
-        let (size, digest) = release.integrity();
-        let tampered = verify_file(&staged, size, digest);
+        let tampered = verify(&release, &staged);
         fs::remove_file(staged).unwrap();
 
         assert!(verified.is_ok());
