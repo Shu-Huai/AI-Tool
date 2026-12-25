@@ -273,6 +273,16 @@ pub fn thinking_body(enabled: bool) -> Option<serde_json::Value> {
     }))
 }
 
+/// 关闭思考时追加到系统提示词末尾的输出约束。
+///
+/// 有些网关收到关闭字段后仍会把思考过程写进正文；这里只在请求侧要求
+/// 模型只给最终答案，降低这种概率。它只是提示词约束，不做响应侧清洗。
+const ONLY_FINAL_ANSWER: &str = "只输出最终答案，不输出思考过程、计划、分析或 <think> 标签。";
+
+fn with_only_final_answer(preamble: &str) -> String {
+    format!("{preamble}\n{ONLY_FINAL_ANSWER}")
+}
+
 impl Ask {
     pub fn verb(self) -> &'static str {
         match self {
@@ -602,6 +612,16 @@ fn chat_model(settings: &Settings) -> Model<Chat> {
     client.chat(settings.model.trim())
 }
 
+/// 关闭思考的意图分类短请求：只要求最终 JSON，不展示也不清洗推理。
+fn intent_request(user: &str) -> CompletionRequest {
+    let mut request = CompletionRequest::new(user.to_owned())
+        .preamble(with_only_final_answer(crate::intent::INSTRUCTION));
+    if let Some(params) = thinking_body(false) {
+        request = request.additional_params(params);
+    }
+    request.max_tokens(400)
+}
+
 /// 一次短调用判定自然语言意图。调用方只在已配置时调用；输出原样交给 intent 模块解码。
 pub fn classify_intent(settings: &Settings, user: &str) -> Result<String, String> {
     if !settings.is_configured() {
@@ -614,11 +634,7 @@ pub fn classify_intent(settings: &Settings, user: &str) -> Result<String, String
         .build()
         .map_err(|error| format!("建不了异步运行时：{error}"))?;
     let model = chat_model(settings);
-    let mut request = CompletionRequest::new(user.to_owned()).preamble(crate::intent::INSTRUCTION);
-    if let Some(params) = thinking_body(false) {
-        request = request.additional_params(params);
-    }
-    request = request.max_tokens(400);
+    let request = intent_request(user);
     runtime.block_on(async move {
         match tokio::time::timeout(INTENT_TIMEOUT, model.call(request)).await {
             Ok(Ok(response)) => Ok(response.text()),
@@ -823,7 +839,8 @@ fn auto_approval_request(
             clip_chars(args.unwrap_or_default(), AUTO_APPROVAL_ARGS_CHARS)
         },
     }).to_string();
-    let mut request = CompletionRequest::new(payload).preamble(AUTO_APPROVAL_INSTRUCTION);
+    let mut request = CompletionRequest::new(payload)
+        .preamble(with_only_final_answer(AUTO_APPROVAL_INSTRUCTION));
     if let Some(params) = thinking_body(false) {
         request = request.additional_params(params);
     }
@@ -864,29 +881,7 @@ fn build_runner(
     fetch_offered: bool,
     approval: Option<ApprovalGate>,
 ) -> AgentRunner {
-    let mut preamble = input.preamble.clone();
-    if tools_offered {
-        if let Some(instruction) = lookup_instruction(ask) {
-            preamble.push('\n');
-            preamble.push_str(instruction);
-        }
-        preamble.push('\n');
-        preamble.push_str(WEB_EVIDENCE);
-    }
-    if images_offered {
-        preamble.push('\n');
-        preamble.push_str(IMAGE_GUIDANCE);
-    }
-    if fetch_offered {
-        preamble.push('\n');
-        preamble.push_str(WEB_FETCH_GUIDANCE);
-        preamble.push('\n');
-        preamble.push_str(FILE_TOOLS_GUIDANCE);
-        preamble.push('\n');
-        preamble.push_str(TERMINAL_TOOL_GUIDANCE);
-        preamble.push('\n');
-        preamble.push_str(OFFICE_TOOLS_GUIDANCE);
-    }
+    let preamble = request_preamble(input, ask, thinking, tools_offered, images_offered, fetch_offered);
     let mut builder = AgentBuilder::new(chat_model(settings)).preamble(preamble);
     if let Some(params) = thinking_body(thinking) {
         builder = builder.additional_params(params);
@@ -933,6 +928,44 @@ fn build_runner(
         .prompt(input.prompt.clone())
         .history(input.history.clone())
         .max_turns(MAX_AGENT_TURNS)
+}
+
+fn request_preamble(
+    input: &TurnInput,
+    ask: Ask,
+    thinking: bool,
+    tools_offered: bool,
+    images_offered: bool,
+    fetch_offered: bool,
+) -> String {
+    let mut preamble = input.preamble.clone();
+    if tools_offered {
+        if let Some(instruction) = lookup_instruction(ask) {
+            preamble.push('\n');
+            preamble.push_str(instruction);
+        }
+        preamble.push('\n');
+        preamble.push_str(WEB_EVIDENCE);
+    }
+    if images_offered {
+        preamble.push('\n');
+        preamble.push_str(IMAGE_GUIDANCE);
+    }
+    if fetch_offered {
+        preamble.push('\n');
+        preamble.push_str(WEB_FETCH_GUIDANCE);
+        preamble.push('\n');
+        preamble.push_str(FILE_TOOLS_GUIDANCE);
+        preamble.push('\n');
+        preamble.push_str(TERMINAL_TOOL_GUIDANCE);
+        preamble.push('\n');
+        preamble.push_str(OFFICE_TOOLS_GUIDANCE);
+    }
+    if thinking {
+        preamble
+    } else {
+        with_only_final_answer(&preamble)
+    }
 }
 
 async fn stream_agent(
@@ -1324,7 +1357,7 @@ fn query_variants_request(
         "question": question.chars().take(RERANK_QUESTION_CHARS).collect::<String>(),
         "search_query": query.chars().take(SEARCH_QUERY_MAX_CHARS).collect::<String>(),
     }).to_string();
-    let mut request = CompletionRequest::new(user).preamble(QUERY_INSTRUCTION);
+    let mut request = CompletionRequest::new(user).preamble(with_only_final_answer(QUERY_INSTRUCTION));
     if let Some(params) = thinking_body(false) {
         request = request.additional_params(params);
     }
@@ -1467,7 +1500,7 @@ fn rerank_request(
         "search_query": query.chars().take(SEARCH_QUERY_MAX_CHARS).collect::<String>(),
         "results": candidates,
     }).to_string();
-    let mut request = CompletionRequest::new(user).preamble(RERANK_INSTRUCTION);
+    let mut request = CompletionRequest::new(user).preamble(with_only_final_answer(RERANK_INSTRUCTION));
     if let Some(params) = thinking_body(false) {
         request = request.additional_params(params);
     }
@@ -1736,6 +1769,83 @@ mod tests {
             "enable_thinking": false, "thinking": {"type": "disabled"}, "reasoning_effort": "off"
         })));
         assert_eq!(thinking_body(true), None);
+    }
+
+    #[test]
+    fn closed_thinking_main_prompts_require_only_the_final_answer() {
+        let expected = "只输出最终答案，不输出思考过程、计划、分析或 <think> 标签。";
+        for ask in [Ask::Translate, Ask::Search, Ask::Explain, Ask::Chat] {
+            let input = turn_input(&Settings::default(), ask, "材料", &[], &[], None).unwrap();
+            let off = request_preamble(&input, ask, false, true, true, true);
+            assert_eq!(off.matches(expected).count(), 1, "{ask:?} 关闭思考时应恰好追加一次只输出最终答案的约束：{off}");
+            assert!(off.ends_with(expected), "{ask:?} 约束应位于系统提示词末尾：{off}");
+            let on = request_preamble(&input, ask, true, true, true, true);
+            assert!(!on.contains(expected), "{ask:?} 开启思考时不应追加只输出最终答案的约束：{on}");
+        }
+    }
+
+    #[test]
+    fn closed_thinking_auxiliary_requests_require_only_the_final_answer() {
+        let expected = "只输出最终答案，不输出思考过程、计划、分析或 <think> 标签。";
+        let settings = Settings::default();
+        let checks: Vec<(&str, CompletionRequest)> = vec![
+            ("意图分类", intent_request("帮我把这句话翻译成英文")),
+            ("自动审批", auto_approval_request("问题", &[], TERMINAL_TOOL, Some("{}"))),
+            ("查询改写", query_variants_request(&settings, "问题", "检索词")),
+            ("结果重排", rerank_request(&settings, "问题", "检索词", &[source(1, "资料")])),
+        ];
+        for (name, request) in checks {
+            let system = format!("{:?}", request.chat_history[0]);
+            assert_eq!(system.matches(expected).count(), 1, "{name}请求的系统提示词应恰好包含一次只输出最终答案的约束：{system}");
+        }
+    }
+
+    #[test]
+    #[ignore = "需要本机 HTTP 回环"]
+    fn closed_thinking_wire_request_requires_only_the_final_answer_and_on_omits_it() {
+        let expected = "只输出最终答案，不输出思考过程、计划、分析或 <think> 标签。";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (requests, received) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                requests.send(read_http_json(&mut stream)).unwrap();
+                sse_answer(&mut stream, "最终回答");
+            }
+        });
+        let settings = Settings {
+            endpoint,
+            model: "test-model".to_owned(),
+            api_key: "not-a-key".to_owned(),
+            ..Settings::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let stop = AtomicBool::new(false);
+        for thinking in [false, true] {
+            runtime.block_on(walk(
+                &settings, thinking, Ask::Explain, "需要说明的词", &[], &[],
+                &mut |_| {}, &mut |_| {}, &mut |_| {},
+                &mut |_| {}, &mut |_| {}, &stop,
+                None, None, false, None,
+            )).unwrap();
+        }
+        worker.join().unwrap();
+        let requests: Vec<serde_json::Value> = received.try_iter().collect();
+        assert_eq!(requests.len(), 2);
+        let system = |request: &serde_json::Value| -> String {
+            request["messages"][0]["content"][0]["text"].as_str().unwrap().to_owned()
+        };
+        let off = system(&requests[0]);
+        assert!(off.ends_with(expected), "关闭思考的实际请求系统提示词末尾应带输出约束：{off}");
+        assert_eq!(requests[0]["enable_thinking"], false);
+        assert_eq!(requests[0]["reasoning_effort"], "off");
+        let on = system(&requests[1]);
+        assert!(!on.contains(expected), "开启思考的实际请求不应带输出约束：{on}");
+        assert!(requests[1].get("enable_thinking").is_none());
+        assert!(requests[1].get("reasoning_effort").is_none());
+        assert!(requests[1].get("thinking").is_none());
     }
 
     fn source(number: u8, content: &str) -> Source {
