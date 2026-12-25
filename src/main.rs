@@ -274,7 +274,7 @@ mod gesture_tests {
     }
 
     #[test]
-    fn injected_mouse_events_do_not_start_a_local_selection() {
+    fn remote_replayed_mouse_events_still_drive_selection_on_the_controlled_machine() {
         let event = |flags| MSLLHOOKSTRUCT {
             pt: POINT { x: 3, y: -4 },
             mouseData: 0,
@@ -288,11 +288,11 @@ mod gesture_tests {
         assert_eq!(point(forwarded_mouse_point(WM_LBUTTONUP, &event(0))), expected);
         assert_eq!(
             point(forwarded_mouse_point(WM_LBUTTONDOWN, &event(LLMHF_INJECTED))),
-            None
+            expected
         );
         assert_eq!(
             point(forwarded_mouse_point(WM_LBUTTONUP, &event(LLMHF_LOWER_IL_INJECTED))),
-            None
+            expected
         );
         assert_eq!(
             point(forwarded_mouse_point(WM_RBUTTONDOWN, &event(0))),
@@ -5570,13 +5570,10 @@ fn plain_messages(messages: &[vault::Message]) -> String {
     text
 }
 
-/// 只把本机左键按下/抬起交给取词。其它设备通过远程控制注入的输入
-/// （`LLMHF_INJECTED`，例如被控端上的 SendInput）不算本机划词。
+/// 只把左键按下/抬起交给取词。远控软件可能用注入事件发送鼠标输入；
+/// 被控端正是要显示划词的一端，不能按 `LLMHF_INJECTED` 丢弃。
 fn forwarded_mouse_point(message: u32, event: &MSLLHOOKSTRUCT) -> Option<POINT> {
     if !matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
-        return None;
-    }
-    if event.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0 {
         return None;
     }
     Some(event.pt)
