@@ -95,6 +95,7 @@ pub fn begin_with_state(
             at,
             Some(default_thinking),
             Some(default_permission),
+            None,
         )?,
     };
     vault.begin_run(&session.id, run_id, at)?;

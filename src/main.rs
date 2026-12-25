@@ -17,6 +17,7 @@ mod intent;
 mod java_bridge;
 mod java_worker;
 mod live;
+mod models;
 mod native_edit;
 mod pdf_tool;
 mod picker;
@@ -43,6 +44,7 @@ mod xlsx_tool;
 
 use selection::{Outcome, Report, Request, Selection};
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::BTreeMap;
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
 use std::sync::atomic::AtomicBool;
@@ -428,6 +430,8 @@ struct App {
     thinking_pending: RefCell<std::collections::BTreeMap<&'static str, bool>>,
     /// 还没有会话时先记下用户选的审批方式，建会话时写进会话；有会话时以会话为准。
     permission_pending: RefCell<std::collections::BTreeMap<&'static str, vault::ToolPermission>>,
+    /// 完整窗口还在欢迎页时先记下用户选的模型；发出第一轮时写进新会话。
+    model_pending: RefCell<std::collections::BTreeMap<&'static str, settings::ModelRef>>,
     /// 「用户审批」模式下，那一轮等着的决定通道：页面点允许或拒绝就送回这里。
     approval_answer: RefCell<Option<mpsc::Sender<bool>>>,
     /// 已经回答过的审批卡 token；同一张卡重复点击、迟到的消息不再往通道里塞。
@@ -764,6 +768,7 @@ unsafe fn start_engine(
                 replacing: Cell::new(None),
                 thinking_pending: RefCell::new(std::collections::BTreeMap::new()),
                 permission_pending: RefCell::new(std::collections::BTreeMap::new()),
+                model_pending: RefCell::new(std::collections::BTreeMap::new()),
                 approval_answer: RefCell::new(None),
                 approval_answered: Cell::new(None),
                 intent_jobs: RefCell::new(std::collections::BTreeMap::new()),
@@ -977,19 +982,11 @@ impl App {
         Ok(())
     }
 
-    /// 顶栏显示的模型名。
-    fn model_name(&self) -> String {
-        self.settings()
-            .map(|settings| settings.model.trim().to_owned())
-            .filter(|model| !model.is_empty())
-            .unwrap_or_else(|| "未配置模型".to_owned())
-    }
-
-    /// 输入框下方的提示：没配密钥时说清楚，配好了就留空。
+    /// 输入框下方的提示：没有可用默认模型时说清楚，配好了就留空。
     fn compose_hint(&self) -> String {
         match self.settings() {
             Some(settings) if settings.is_configured() => String::new(),
-            _ => "还没有配置密钥，点左下角「设置」填好再发。".to_owned(),
+            _ => "还没有可用的默认模型，点左下角「设置」添加供应商并选择默认模型。".to_owned(),
         }
     }
 
@@ -997,6 +994,14 @@ impl App {
     unsafe fn report_probe(&self) {
         for (probe, result) in preferences::take_probes() {
             self.preferences.show_probe(probe, &result);
+        }
+    }
+
+    /// 把模型列表拉取结果写回发起请求的供应商卡片。
+    unsafe fn report_providers(&self) {
+        for fetch in preferences::take_provider_fetches() {
+            self.preferences
+                .show_provider_models(fetch.page_token, &fetch.provider_id, &fetch.result);
         }
     }
 
@@ -1399,6 +1404,124 @@ impl App {
         self.permission_pending.borrow_mut().remove(view);
     }
 
+    fn pending_model(&self, view: &str) -> Option<settings::ModelRef> {
+        pending_for(view, &self.model_pending.borrow())
+    }
+
+    fn clear_pending_model(&self, view: &str) {
+        self.model_pending.borrow_mut().remove(view);
+    }
+
+    /// 完整窗口切换模型：已有会话落盘 pin，欢迎页记待用值；生成中的会话拒绝切换。
+    fn set_full_model(&self, choice: settings::ModelRef) -> bool {
+        let Some(settings) = self.settings() else {
+            full::notice(self, "无法读取本机设置，模型选择未保存。");
+            return false;
+        };
+        if !settings.contains_model(&choice) {
+            full::refresh_model(self);
+            return false;
+        }
+        if let Some(id) = full::current_id(self) {
+            let locked = permission_locked(
+                &id,
+                self.binding.borrow().as_ref(),
+                self.live.borrow().is_some(),
+            );
+            if locked {
+                full::notice(self, "这一轮还在生成，结束后才能切换模型。");
+                full::refresh_model(self);
+                return false;
+            }
+            let saved = self
+                .vault
+                .borrow_mut()
+                .as_mut()
+                .map(|store| store.set_model(&id, Some(&choice), vault::now_millis()));
+            match saved {
+                Some(Ok(())) => {
+                    let mut current = self.full.session.borrow_mut();
+                    if let Some(session) = current.as_mut().filter(|session| session.id == id) {
+                        session.model = Some(choice);
+                    }
+                    full::refresh_model(self);
+                    true
+                }
+                Some(Err(error)) => {
+                    selection::diagnostic(&format!("保存模型选择失败（{id}）：{error}"));
+                    full::notice(self, "保存模型选择失败，请重试。");
+                    full::refresh_model(self);
+                    false
+                }
+                None => {
+                    selection::diagnostic("保存模型选择失败：本地会话不可用。");
+                    full::notice(self, "保存模型选择失败，请重试。");
+                    full::refresh_model(self);
+                    false
+                }
+            }
+        } else {
+            self.model_pending.borrow_mut().insert("full", choice);
+            full::refresh_model(self);
+            true
+        }
+    }
+
+    /// 解析某次请求真正使用的设置：完整窗口带会话 pin / 欢迎页待用选择，其它视图走默认模型。
+    /// 失效 pin 按设计回退默认模型并清掉持久化选择。
+    fn request_settings(
+        &self,
+        view: &'static str,
+        existing: Option<&str>,
+    ) -> Result<settings::Settings, String> {
+        let settings = self
+            .settings()
+            .ok_or_else(|| "无法读取本机设置。".to_owned())?;
+        let selection = if view == "full" {
+            if let Some(id) = existing {
+                self.load_session(id).and_then(|session| session.model)
+            } else {
+                self.pending_model(view)
+            }
+        } else {
+            None
+        };
+        match settings.prepare_request(selection.as_ref()) {
+            Ok((effective, cleared)) => {
+                if cleared && view == "full" {
+                    if let Some(id) = existing {
+                        let saved = self
+                            .vault
+                            .borrow_mut()
+                            .as_mut()
+                            .map(|store| store.set_model(id, None, vault::now_millis()));
+                        match saved {
+                            Some(Ok(())) => {
+                                let mut current = self.full.session.borrow_mut();
+                                if let Some(session) =
+                                    current.as_mut().filter(|session| session.id == id)
+                                {
+                                    session.model = None;
+                                }
+                            }
+                            Some(Err(error)) => {
+                                return Err(format!("无法清除失效的模型选择：{error}"));
+                            }
+                            None => {
+                                return Err("无法清除失效的模型选择：本地会话不可用。".to_owned());
+                            }
+                        }
+                    } else {
+                        self.clear_pending_model(view);
+                    }
+                    full::refresh_model(self);
+                }
+                Ok(effective)
+            }
+            Err(error) => Err(error.message()),
+        }
+    }
+
     fn apply_permission_script(&self, view: &str, permission: vault::ToolPermission) -> bool {
         let value = serde_json::Value::String(permission.slug().to_owned());
         let script = format!("window.setPermission({value});");
@@ -1577,9 +1700,12 @@ impl App {
         input: Option<&str>,
     ) -> bool {
         let action = ask.verb();
-        let Some(mut settings) = self.settings().filter(settings::Settings::is_configured) else {
-            self.finish_error(view, action, "先在设置里填写模型端点、API Key 和模型。");
-            return false;
+        let mut settings = match self.request_settings(view, existing.as_deref()) {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.finish_error(view, action, &error);
+                return false;
+            }
         };
         if ask.searches() && !settings.search_configured() {
             self.finish_error(view, action, "请先在模型与搜索中填写 Tavily API Key。");
@@ -1606,6 +1732,11 @@ impl App {
         let full_window = view == "full";
         let default_thinking = self.pending_thinking(view).unwrap_or(full_window);
         let default_permission = self.pending_permission(view).unwrap_or_default();
+        let new_model = if full_window && existing.is_none() {
+            self.pending_model(view)
+        } else {
+            None
+        };
         let session = if let (Some(session_id), Some(_)) = (&existing, &replacing) {
             let result = self.vault.borrow_mut().as_mut().map(|store| {
                 store.begin_run(session_id, &run_id, vault::now_millis())
@@ -1618,7 +1749,7 @@ impl App {
                 _ => None,
             }
         } else {
-            self.record_session(entry, view, &run_id, text, existing.as_deref(), settings.restore_millis(), default_thinking, default_permission)
+            self.record_session(entry, view, &run_id, text, existing.as_deref(), settings.restore_millis(), default_thinking, default_permission, new_model.as_ref())
         };
         if session.is_none() && (view == "full" || existing.is_some() || !uploads.is_empty()) {
             self.finish_error(view, action, "无法写入会话，请检查本地数据目录。");
@@ -1629,6 +1760,9 @@ impl App {
         if session.is_some() {
             self.clear_pending_thinking(view);
             self.clear_pending_permission(view);
+            if full_window {
+                self.clear_pending_model(view);
+            }
         }
         self.replacing.set(replacing.clone());
         let mut loaded = session.as_deref().and_then(|id| self.load_session(id));
@@ -1979,7 +2113,7 @@ impl App {
         } else {
             self.view_panel(view).kind.get().entry()
         };
-        if let Some(settings) = self.settings().filter(settings::Settings::is_configured) {
+        if let Ok(settings) = self.request_settings(view, existing.as_deref()) {
             if let Some(plan) = intent::fast_path(text, session.as_ref(), settings.search_configured()) {
                 let accepted = self.start(
                     plan.ask, entry, view, &plan.text, existing, plan.replacing, uploads, plan.target, Some(text),
@@ -2163,6 +2297,7 @@ impl App {
         restore_millis: u64,
         default_thinking: bool,
         default_permission: vault::ToolPermission,
+        model: Option<&settings::ModelRef>,
     ) -> Option<String> {
         let mut slot = self.vault.borrow_mut();
         let Some(store) = slot.as_mut() else {
@@ -2172,7 +2307,7 @@ impl App {
         self.binding.replace(None);
         let resumed = match existing {
             Some(id) => session::continue_with(store, id, run_id, text, at),
-            None if view == "full" => store.create_with_state(entry, &session::title(text), at, Some(default_thinking), Some(default_permission))
+            None if view == "full" => store.create_with_state(entry, &session::title(text), at, Some(default_thinking), Some(default_permission), model)
                 .and_then(|session| session::continue_with(store, &session.id, run_id, text, at)),
             None => session::begin_with_state(store, entry, text, run_id, at, restore_millis, default_thinking, default_permission).map(Some),
         };
@@ -2247,7 +2382,7 @@ impl App {
         } else if self.settings().is_some_and(|settings| settings.is_configured()) {
             String::new()
         } else {
-            render::placeholder("请从托盘打开设置，填写模型配置。")
+            render::placeholder("请从托盘打开设置，配置供应商、模型和默认模型。")
         };
         self.quick.transcript.replace(transcript);
         let html = self.panel_html(&self.quick, kind, &answer);
@@ -2540,6 +2675,7 @@ impl App {
     unsafe fn hide(&self, window: HWND) {
         ShowWindow(window, SW_HIDE);
         if window == self.full.window() {
+            self.clear_pending_model("full");
             self.audience.borrow_mut().release("full");
             return;
         }
@@ -2599,7 +2735,7 @@ impl App {
         let answer = if kind == design::PanelKind::Quick
             && !self.settings().is_some_and(|settings| settings.is_configured())
         {
-            render::placeholder("请从托盘打开设置，填写模型配置。")
+            render::placeholder("请从托盘打开设置，配置供应商、模型和默认模型。")
         } else {
             String::new()
         };
@@ -2973,7 +3109,7 @@ mod webview_tests {
     #[ignore = "需要本机 WebView2 和 Windows 消息循环"]
     fn webview2_layered_motion_keeps_state_synchronous() {
         let chat = design::chat_page(&design::ChatPage {
-            model: "provider/test-model",
+            model_state: "{}",
             history: "<p>会话历史</p>",
             title: "动效测试",
             conversation: &design::welcome(),
@@ -3041,9 +3177,9 @@ mod webview_tests {
         assert_page_ready("full", &chat, &ready, (760, 520));
 
         let settings = design::settings_page(&design::SettingsPage {
-            endpoint: "https://example.invalid",
-            api_key: "",
-            model: "test-model",
+            providers: &[],
+            default_model: None,
+            page_token: 1,
             language: "auto",
             source_language: "auto",
             quick_hotkey: "Ctrl+F1",
@@ -3112,7 +3248,7 @@ mod webview_tests {
         ));
         let gone = history(&row("a", long, true));
         let chat = design::chat_page(&design::ChatPage {
-            model: "test",
+            model_state: "{}",
             history: &same,
             title: "历史列表更新测试",
             conversation: &design::welcome(),
@@ -3165,7 +3301,7 @@ mod webview_tests {
     #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
     fn webview2_history_sidebar_can_be_resized_by_dragging_its_edge() {
         let chat = design::chat_page(&design::ChatPage {
-            model: "test",
+            model_state: "{}",
             history: "",
             title: "历史栏宽度测试",
             conversation: &design::welcome(),
@@ -3252,7 +3388,7 @@ mod webview_tests {
             true,
         );
         let html = design::chat_page(&design::ChatPage {
-            model: "test",
+            model_state: "{}",
             history: "",
             title: "折叠动效测试",
             conversation: &format!("{}{}", full::user_message("问题"), reply),
@@ -3344,7 +3480,7 @@ mod webview_tests {
     #[ignore = "需要本机 WebView2 和 Windows 消息循环"]
     fn webview2_mounts_the_desktop_pages() {
         let chat = design::chat_page(&design::ChatPage {
-            model: "provider/test-model",
+            model_state: "{}",
             history: "<p>会话历史</p>",
             title: "启动测试",
             conversation: &design::welcome(),
@@ -3371,11 +3507,12 @@ mod webview_tests {
           const heading=document.getElementById('title');
           const remove=document.querySelector('[data-action=confirm-delete]');
           const dialog=document.getElementById('delete-dialog');
-          const model=document.getElementById('model');
+          const model=document.getElementById('model-select');
           const think=composer.querySelector('[data-action=thinking]');
           const thinkingInComposer=!!think && !document.querySelector('.topline [data-action=thinking]');
-          const modelFits=model.scrollWidth<=model.clientWidth+1;
           if(!composer || typeof setConversation!=='function') return false;
+          window.setModelState({{models:[{{provider_id:'p',provider_name:'provider',model_id:'test-model',label:'provider · test-model'}}],selected:{{provider_id:'p',model_id:'test-model'}},pinned:false,fallback:false,hint:''}});
+          const modelFits=!!model && model.options.length===1 && model.options[0].textContent==='provider · test-model';
           const opening=composer.getBoundingClientRect();
           const prompt=document.querySelector('.welcome').getBoundingClientRect();
           const startedCentered=opening.top/window.innerHeight>.25 &&
@@ -3388,8 +3525,7 @@ mod webview_tests {
           const docked=composer.getBoundingClientRect().bottom>window.innerHeight-42;
           const translationShown=!!document.querySelector('.user-bubble') &&
             !!document.querySelector('.assistant-row .mark svg') && heading.dataset.tip===title &&
-            heading.textContent.length<=29 && model.textContent==='test-model' &&
-            model.dataset.tip==='provider/test-model';
+            heading.textContent.length<=29 && modelFits;
           setConversation('有来源的回答',{searched},'lookup');
           const attribution=document.querySelectorAll('.lookup-label');
           const lead=document.querySelector('.sourced-reply .answer-text > p');
@@ -3442,9 +3578,9 @@ mod webview_tests {
             assert_page_ready("full", &chat, &full_ready, size);
         }
         let settings = design::settings_page(&design::SettingsPage {
-            endpoint: "https://example.invalid",
-            api_key: "",
-            model: "test-model",
+            providers: &[],
+            default_model: None,
+            page_token: 1,
             language: "auto",
             source_language: "auto",
             quick_hotkey: "Ctrl+F1",
@@ -3713,7 +3849,7 @@ mod webview_tests {
     #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
     fn webview2_chat_reply_copy_button_anchors_to_bottom_right() {
         let chat = design::chat_page(&design::ChatPage {
-            model: "provider/test-model",
+            model_state: "{}",
             history: "<p>会话历史</p>",
             title: "复制按钮测试",
             conversation: &design::welcome(),
@@ -3759,9 +3895,9 @@ mod webview_tests {
     fn webview2_theme_preference_switches_page_tokens() {
         let page = theme::themed_html(
             &design::settings_page(&design::SettingsPage {
-                endpoint: "https://example.invalid",
-                api_key: "",
-                model: "test-model",
+                providers: &[],
+                default_model: None,
+                page_token: 1,
                 language: "auto",
                 source_language: "auto",
                 quick_hotkey: "Ctrl+F1",
@@ -3814,7 +3950,7 @@ mod webview_tests {
     fn webview2_shows_a_custom_tooltip_for_titles_and_image_alts() {
         let history = r#"<button class="side-row" type="button" data-history="long" title="Z:\学习资料\研究生学习资料\Weighted Prediction of Multimodal Documents for a Very Long File Name That Should Wrap Comfortably">路径历史</button><img class="tip-test-image" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" alt="DeepSeek 模型">"#;
         let page = design::chat_page(&design::ChatPage {
-            model: "provider/test-model",
+            model_state: "{}",
             history,
             title: "提示层测试",
             conversation: "",
@@ -3921,9 +4057,9 @@ mod webview_tests {
     #[ignore = "需要本机 WebView2 和 Windows 消息循环"]
     fn webview2_select_menus_use_custom_motion_and_global_scrollbars() {
         let page = design::settings_page(&design::SettingsPage {
-            endpoint: "https://example.invalid",
-            api_key: "",
-            model: "test-model",
+            providers: &[],
+            default_model: None,
+            page_token: 1,
             language: "auto",
             source_language: "auto",
             quick_hotkey: "Ctrl+F1",
@@ -4153,7 +4289,7 @@ mod webview_tests {
         );
         let conversation = full::reply(&md, &[], "chart-run", None, None);
         let html = design::chat_page(&design::ChatPage {
-            model: "test",
+            model_state: "{}",
             history: "",
             title: "图表测试",
             conversation: &conversation,
@@ -4277,7 +4413,7 @@ mod webview_tests {
             full::reply(&render::cited_markdown(markdown, &[]), &[], "stream-run", None, None)
         };
         let html = design::chat_page(&design::ChatPage {
-            model: "test",
+            model_state: "{}",
             history: "",
             title: "流式富内容测试",
             conversation: &reply(&format!("```chart\n{chart}\n```")),
@@ -4425,7 +4561,7 @@ mod webview_tests {
             Some("回答中…"),
         );
         let html = design::chat_page(&design::ChatPage {
-            model: "test",
+            model_state: "{}",
             history: "",
             title: "流式 token 渐强测试",
             conversation: &older,
@@ -4559,7 +4695,7 @@ mod webview_tests {
             "旧回答", &[thinking("旧回答的思考")], &[], "older-run", None, None, true,
         );
         let html = design::chat_page(&design::ChatPage {
-            model: "test",
+            model_state: "{}",
             history: "",
             title: "工作链流式更新测试",
             conversation: &format!("{older}{}", stream(&first, "", Some(""))),
@@ -4699,7 +4835,7 @@ mod webview_tests {
         };
         let older = full::reply("旧回答", &[], "older-run", None, None);
         let html = design::chat_page(&design::ChatPage {
-            model: "test",
+            model_state: "{}",
             history: "",
             title: "卡片内工作链流式更新测试",
             conversation: &format!("{older}{}", turn(&first, "", Some(""))),
@@ -4887,7 +5023,7 @@ mod webview_tests {
         let md = render::cited_markdown(markdown, &[]);
         let conversation = full::reply(&md, &[], "rich-run", None, None);
         let html = design::chat_page(&design::ChatPage {
-            model: "test",
+            model_state: "{}",
             history: "",
             title: "样式测试",
             conversation: &conversation,
@@ -5346,6 +5482,18 @@ enum PermissionAction {
     Save,
 }
 
+/// 完整窗口欢迎页的待用模型只属于 `full`；其它视图没有欢迎页模型选择。
+fn pending_for(
+    view: &str,
+    pending: &BTreeMap<&'static str, settings::ModelRef>,
+) -> Option<settings::ModelRef> {
+    if view == "full" {
+        pending.get("full").cloned()
+    } else {
+        None
+    }
+}
+
 /// 这一轮正在生成的那个会话的审批方式锁定；别的空闲会话不受影响。
 fn permission_locked(id: &str, binding: Option<&Binding>, live: bool) -> bool {
     live && binding.is_some_and(|binding| binding.id == id)
@@ -5543,6 +5691,7 @@ unsafe extern "system" fn window_proc(
                 preferences::layout(app);
             }
             preferences::PROBE_DONE if window == app.control => app.report_probe(),
+            preferences::PROVIDERS_DONE if window == app.control => app.report_providers(),
             DEFERRED if window == app.control => {
                 let action = PENDING.with(|slot| slot.borrow_mut().take());
                 match action {
@@ -5942,7 +6091,7 @@ mod streaming_transcript_tests {
             ),
         ];
         let html = design::chat_page(&design::ChatPage {
-            model: "test",
+            model_state: "{}",
             history: "",
             title: "历史会话",
             conversation: &older,
@@ -6139,6 +6288,7 @@ mod turn_tests {
             created_at: 1_000,
             updated_at: 2_000,
             tool_permission: None,
+            model: None,
             run: Run {
                 phase: RunPhase::Streaming,
                 run_id: "3".to_owned(),
@@ -6269,5 +6419,21 @@ mod permission_tests {
         assert_eq!(permission_action(None, false), PermissionAction::Pending);
         assert_eq!(permission_action(Some("a"), true), PermissionAction::Reject);
         assert_eq!(permission_action(Some("a"), false), PermissionAction::Save);
+    }
+
+    #[test]
+    fn pending_model_is_only_for_full_welcome_screen_until_session_created() {
+        let mut pending: BTreeMap<&'static str, settings::ModelRef> = BTreeMap::new();
+        let choice = settings::ModelRef {
+            provider_id: "p-1".to_owned(),
+            model_id: "m-1".to_owned(),
+        };
+        assert_eq!(pending_for("full", &pending), None);
+        pending.insert("full", choice.clone());
+        assert_eq!(pending_for("full", &pending), Some(choice.clone()));
+        assert_eq!(pending_for("quick", &pending), None);
+        assert_eq!(pending_for("result", &pending), None);
+        pending.remove("full");
+        assert_eq!(pending_for("full", &pending), None);
     }
 }

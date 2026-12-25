@@ -10,6 +10,7 @@ use super::{App, ViewScripts};
 use crate::shell;
 use crate::design::{self, ChatPage};
 use crate::selection;
+use crate::settings;
 use crate::vault::{self, Entry, Role, RunPhase, Session, SessionSummary, TurnMode};
 use std::cell::{Cell, RefCell};
 use windows_sys::Win32::Foundation::*;
@@ -178,6 +179,7 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
         render_history(app);
         return;
     };
+    clear_stale_model(app, &mut session);
     let mut current_transcript = None;
     if session.run.is_running() {
         let binding = app.binding.borrow();
@@ -214,6 +216,32 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
     app.apply_permission_script("full", permission);
     set_running(app, running);
     render_history(app);
+    refresh_model(app);
+}
+
+/// 会话 pin 指向已删除的模型时，清除它并回退默认模型；清除失败只记录，不阻塞页面渲染。
+fn clear_stale_model(app: &App, session: &mut Session) {
+    let Some(settings) = app.settings() else {
+        return;
+    };
+    let Some(model) = session.model.clone() else {
+        return;
+    };
+    if settings.contains_model(&model) {
+        return;
+    }
+    let saved = app
+        .vault
+        .borrow_mut()
+        .as_mut()
+        .map(|store| store.set_model(&session.id, None, vault::now_millis()));
+    match saved {
+        Some(Ok(())) => session.model = None,
+        Some(Err(error)) => {
+            selection::diagnostic(&format!("清除失效的模型选择失败（{}）：{error}", session.id));
+        }
+        None => selection::diagnostic("清除失效的模型选择失败：本地会话不可用。"),
+    }
 }
 
 /// 上滚到顶：往前再读一批正文，插在当前内容前面。
@@ -255,9 +283,24 @@ fn load_older(app: &App, message: &serde_json::Value) {
     app.full.run_script(&format!("window.prependTranscript({literal},{more});"));
 }
 
+/// 完整窗口模型下拉当前应显示的 JSON 状态。
+pub fn model_payload(app: &App) -> String {
+    let settings = app.settings().unwrap_or_default();
+    let selection = if current_id(app).is_some() {
+        app.full
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(|session| session.model.clone())
+    } else {
+        app.pending_model("full")
+    };
+    design::model_state_json(&settings, selection.as_ref())
+}
+
 pub fn refresh_model(app: &App) {
-    let model = serde_json::Value::String(app.model_name());
-    app.full.run_script(&format!("window.setModel({model});"));
+    let payload = model_payload(app);
+    app.full.run_script(&format!("window.setModelState({payload});"));
 }
 
 pub fn run_view_script(app: &App, script: &str) {
@@ -281,6 +324,7 @@ pub fn update_references(app: &App, run: u64, references: &[vault::Reference]) {
 pub fn new_session(app: &App) {
     app.clear_pending_thinking("full");
     app.clear_pending_permission("full");
+    app.clear_pending_model("full");
     app.full.current.replace(None);
     app.full.session.replace(None);
     app.full.before.replace(None);
@@ -292,6 +336,7 @@ pub fn new_session(app: &App) {
     app.apply_permission_script("full", vault::ToolPermission::Auto);
     render_history(app);
     app.full.run_script("document.getElementById('draft').focus();");
+    refresh_model(app);
 }
 
 pub fn current_id(app: &App) -> Option<String> {
@@ -364,6 +409,18 @@ pub fn handle(app: &App, message: &serde_json::Value) {
         Some("thinking") => {
             app.set_thinking("full", message["on"].as_bool().unwrap_or(false));
         }
+        Some("model") => match (
+            message["provider_id"].as_str(),
+            message["model_id"].as_str(),
+        ) {
+            (Some(provider_id), Some(model_id)) => {
+                app.set_full_model(settings::ModelRef {
+                    provider_id: provider_id.to_owned(),
+                    model_id: model_id.to_owned(),
+                });
+            }
+            _ => refresh_model(app),
+        },
         Some("tool-permission") => match message["value"]
             .as_str()
             .and_then(vault::ToolPermission::parse)
@@ -418,10 +475,10 @@ pub(super) fn mount(app: &App) {
         None,
         vault::now_millis(),
     );
-    let model = app.model_name();
+    let model_state = model_payload(app);
     let hint = app.compose_hint();
     let html = page(&ChatPage {
-        model: &model,
+        model_state: &model_state,
         history: &history,
         title: "新建会话",
         conversation: &design::welcome(),
@@ -1195,6 +1252,7 @@ mod tests {
             updated_at: 2_000,
             thinking: None,
             tool_permission: None,
+            model: None,
             turns: Vec::new(),
             run: Run {
                 phase,
@@ -1506,7 +1564,7 @@ mod tests {
     #[test]
     fn page_has_the_hooks_the_scripts_touch() {
         let html = page(&ChatPage {
-            model: "m",
+            model_state: "{}",
             history: "<p>今天</p>",
             title: "t",
             conversation: "<p>b</p>",

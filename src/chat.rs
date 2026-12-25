@@ -515,9 +515,7 @@ fn execute(
     approval: Option<ApprovalGate>,
 ) -> Result<Report, String> {
     if !settings.is_configured() {
-        return Err(
-            "还没有配置密钥：settings.json 里的 api_key 是空的。填好后重开窗口。".to_owned(),
-        );
+        return Err(crate::settings::ResolveError::NoDefault.message());
     }
     let prepared = session_settings(settings);
     let settings = &prepared;
@@ -625,9 +623,7 @@ fn intent_request(user: &str) -> CompletionRequest {
 /// 一次短调用判定自然语言意图。调用方只在已配置时调用；输出原样交给 intent 模块解码。
 pub fn classify_intent(settings: &Settings, user: &str) -> Result<String, String> {
     if !settings.is_configured() {
-        return Err(
-            "还没有配置密钥：settings.json 里的 api_key 是空的。填好后重开窗口。".to_owned(),
-        );
+        return Err(crate::settings::ResolveError::NoDefault.message());
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3087,14 +3083,15 @@ mod tests {
 
     #[test]
     fn a_missing_key_fails_before_touching_the_network() {
-        let settings = Settings {
-            api_key: "  ".to_owned(),
-            ..Settings::default()
-        };
+        let settings = Settings::default();
         let stop = AtomicBool::new(false);
         let error = once(&settings, Ask::Translate, "x", &[], &mut |_| {}, &stop)
             .expect_err("没有密钥就不该发请求");
-        assert!(error.contains("api_key"), "错误要指出缺的是什么：{error}");
+        assert_eq!(
+            error,
+            crate::settings::ResolveError::NoDefault.message(),
+            "错误要说明还没有可用的默认模型：{error}"
+        );
     }
 
     #[test]
@@ -3925,5 +3922,25 @@ mod tests {
             "{}",
             tool_message["content"],
         );
+    }
+
+    #[test]
+    fn missing_default_key_reports_no_default_without_settings_json_or_network() {
+        let mut settings = Settings::default();
+        settings.providers[0].api_key.clear();
+        settings.refresh_legacy_mirror();
+        let expected = crate::settings::ResolveError::NoDefault.message();
+        let err = classify_intent(&settings, "你好").unwrap_err();
+        assert_eq!(err, expected);
+        assert!(!err.contains("settings.json"), "{err}");
+        let stop = AtomicBool::new(false);
+        let err = execute(
+            &settings, false, Ask::Translate, "hi", &[], &[],
+            &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {},
+            &stop, None,
+        )
+        .unwrap_err();
+        assert_eq!(err, expected);
+        assert!(!err.contains("settings.json"), "{err}");
     }
 }

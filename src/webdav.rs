@@ -485,7 +485,7 @@ fn strong_etag(header: &reqwest::header::HeaderValue) -> Option<String> {
 }
 
 fn decode_settings(fields: &Map<String, Value>) -> Result<Settings, String> {
-    let settings: Settings = serde_json::from_value(Value::Object(fields.clone()))
+    let settings = Settings::from_value(Value::Object(fields.clone()))
         .map_err(|_| "同步设置含有无效的字段值。".to_owned())?;
     if settings.schema > crate::settings::SCHEMA {
         return Err("同步设置需要更新的应用版本。".to_owned());
@@ -512,8 +512,9 @@ async fn sync_remote(
     };
     for _ in 0..SYNC_ATTEMPTS {
         let fetched = remote.get().await?;
-        let (merged, output, conflicts) = merge_document(&local, previous, fetched.as_ref(), choices);
+        let (merged, mut output, conflicts) = merge_document(&local, previous, fetched.as_ref(), choices);
         let effective = decode_settings(&merged)?;
+        write_back_effective(&mut output, &effective, &conflicts)?;
         let changes = fetched.as_ref().is_none_or(|item| item.document.settings != output);
         if !changes {
             return Ok(finish(effective, fetched, conflicts, None, previous.unreliable_etag.clone()));
@@ -580,6 +581,64 @@ fn finish(
     )
 }
 
+/// 把规范化后的有效设置写回上传内容（覆盖旧版镜像，保留未知键），
+/// 但未决冲突的路径必须继续上传远端一侧，不能把本机选择写回去。
+fn write_back_effective(
+    output: &mut Fields,
+    effective: &Settings,
+    conflicts: &[OpenConflict],
+) -> Result<(), String> {
+    let Value::Object(known) = serde_json::to_value(effective).map_err(|_| "无法读取本机设置。")? else {
+        return Ok(());
+    };
+    let remote_side = Value::Object(output.clone());
+    for (key, value) in known {
+        output.insert(key, value);
+    }
+    let mut upload = Value::Object(output.clone());
+    for conflict in conflicts {
+        let value = remote_side.pointer(&conflict.display.path).cloned();
+        set_pointer(&mut upload, &conflict.display.path, value);
+    }
+    if let Value::Object(fields) = upload {
+        *output = fields;
+    }
+    Ok(())
+}
+
+fn set_pointer(root: &mut Value, path: &str, value: Option<Value>) {
+    let segments: Vec<String> = path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| segment.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    let Some((last, parents)) = segments.split_last() else {
+        return;
+    };
+    let mut current = root;
+    for segment in parents {
+        if !current.is_object() {
+            *current = Value::Object(Map::new());
+        }
+        current = current
+            .as_object_mut()
+            .unwrap()
+            .entry(segment.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
+    }
+    if let Value::Object(fields) = current {
+        match value {
+            Some(value) => {
+                fields.insert(last.clone(), value);
+            }
+            None => {
+                fields.remove(last);
+            }
+        }
+    }
+}
+
 type Fields = Map<String, Value>;
 
 fn merge_document(
@@ -592,15 +651,32 @@ fn merge_document(
     let shared = previous.observed.as_ref().filter(|old| {
         old.document_id == remote.document.document_id && old.revision <= remote.document.revision
     });
+    let mut local = local.clone();
+    let mut remote_settings = remote.document.settings.clone();
+    let mut baseline_settings = shared.map(|old| old.settings.clone());
+    let providers_active = local.contains_key("providers")
+        || remote_settings.contains_key("providers")
+        || baseline_settings.as_ref().is_some_and(|old| old.contains_key("providers"));
+    if providers_active {
+        for fields in [&mut local, &mut remote_settings] {
+            fields.remove("endpoint");
+            fields.remove("api_key");
+            fields.remove("model");
+        }
+        if let Some(old) = baseline_settings.as_mut() {
+            old.remove("endpoint");
+            old.remove("api_key");
+            old.remove("model");
+        }
+    }
     let mut merge = Merge {
         prior_conflicts: if shared.is_some() { &previous.conflicts } else { &[] },
         choices,
         conflicts: Vec::new(),
     };
-    let mut local = local.clone();
     // Preserve future fields this application doesn't know how to edit. Nested
     // provider_params fields are editable and retain their deletion semantics.
-    for (key, value) in &remote.document.settings {
+    for (key, value) in &remote_settings {
         if !local.contains_key(key) {
             local.insert(key.clone(), value.clone());
         }
@@ -608,8 +684,8 @@ fn merge_document(
     let (effective, output) = merge.object(
         "",
         &local,
-        &remote.document.settings,
-        shared.map(|old| &old.settings),
+        &remote_settings,
+        baseline_settings.as_ref(),
         shared.is_some(),
     );
     (effective, output, merge.conflicts)
@@ -783,6 +859,238 @@ mod tests {
         assert_eq!(effective, fields(json!({"provider_params":{"nested":{"a":2,"b":3}}})));
         assert_eq!(effective, server);
         assert!(conflicts.is_empty());
+    }
+
+    fn provider_with(models: Value) -> Value {
+        json!({
+            "id": "p-1",
+            "name": "供应商一",
+            "endpoint": "https://real.example/v1",
+            "api_key": "sk-real",
+            "created_at": 1,
+            "models": models,
+        })
+    }
+
+    #[test]
+    fn providers_merge_by_id_when_both_sides_add_different_models() {
+        let base = json!({
+            "providers": {"p-1": provider_with(json!({"m-a": {"id": "m-a", "added_at": 1}}))},
+            "default_model": ["p-1", "m-a"],
+        });
+        let previous = baseline(base.clone());
+        let mut local = base.clone();
+        local["providers"]["p-1"]["models"]["m-b"] = json!({"id": "m-b", "added_at": 2});
+        let mut remote = base;
+        remote["providers"]["p-1"]["models"]["m-c"] = json!({"id": "m-c", "added_at": 3});
+        let remote = fetched(remote, 2);
+        let (effective, output, conflicts) =
+            merge_document(&fields(local), &previous, Some(&remote), &BTreeMap::new());
+        assert!(conflicts.is_empty(), "不同模型应合并，不产生冲突");
+        for side in [&effective, &output] {
+            let models = side["providers"]["p-1"]["models"].as_object().unwrap();
+            let mut ids: Vec<&str> = models.keys().map(String::as_str).collect();
+            ids.sort();
+            assert_eq!(ids, ["m-a", "m-b", "m-c"]);
+            assert_eq!(side["default_model"], json!(["p-1", "m-a"]));
+        }
+    }
+
+    #[test]
+    fn deleting_a_model_wins_over_unchanged_remote() {
+        let base = json!({
+            "providers": {"p-1": provider_with(json!({
+                "m-a": {"id": "m-a", "added_at": 1},
+                "m-b": {"id": "m-b", "added_at": 2},
+            }))},
+            "default_model": ["p-1", "m-a"],
+        });
+        let previous = baseline(base.clone());
+        let mut local = base.clone();
+        local["providers"]["p-1"]["models"].as_object_mut().unwrap().remove("m-a");
+        local["default_model"] = json!(["p-1", "m-b"]);
+        let remote = fetched(base, 2);
+        let (effective, output, conflicts) =
+            merge_document(&fields(local), &previous, Some(&remote), &BTreeMap::new());
+        assert!(conflicts.is_empty());
+        for side in [&effective, &output] {
+            let models = side["providers"]["p-1"]["models"].as_object().unwrap();
+            assert!(!models.contains_key("m-a"), "本机删除不应被未变的远端复活");
+            assert!(models.contains_key("m-b"));
+            assert_eq!(side["default_model"], json!(["p-1", "m-b"]));
+        }
+    }
+
+    #[test]
+    fn deleting_a_provider_with_remote_edit_opens_conflict_at_provider_path() {
+        let base = json!({
+            "providers": {
+                "p-1": provider_with(json!({"m-a": {"id": "m-a", "added_at": 1}})),
+                "p-2": {
+                    "id": "p-2", "name": "供应商二", "endpoint": "https://two.example/v1",
+                    "api_key": "sk-two", "created_at": 2,
+                    "models": {"m-c": {"id": "m-c", "added_at": 1}},
+                },
+            },
+            "default_model": ["p-1", "m-a"],
+        });
+        let previous = baseline(base.clone());
+        let mut local = base.clone();
+        local["providers"].as_object_mut().unwrap().remove("p-1");
+        local["default_model"] = json!(["p-2", "m-c"]);
+        let mut remote = base;
+        remote["providers"]["p-1"]["name"] = json!("远端改名");
+        let remote = fetched(remote, 2);
+        let (effective, output, conflicts) =
+            merge_document(&fields(local), &previous, Some(&remote), &BTreeMap::new());
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].display.path, "/providers/p-1");
+        assert_eq!(conflicts[0].display.local, None);
+        assert_eq!(conflicts[0].display.remote, Some(remote.document.settings["providers"]["p-1"].clone()));
+        assert_eq!(output["providers"]["p-1"]["name"], "远端改名");
+        assert!(effective["providers"].get("p-1").is_none());
+        assert_eq!(effective["default_model"], json!(["p-2", "m-c"]));
+    }
+
+    #[test]
+    fn concurrent_default_model_changes_conflict_as_whole_pair() {
+        let base = json!({
+            "providers": {
+                "p-1": provider_with(json!({
+                    "m-a": {"id": "m-a", "added_at": 1},
+                    "m-b": {"id": "m-b", "added_at": 2},
+                })),
+                "p-2": {
+                    "id": "p-2", "name": "供应商二", "endpoint": "https://two.example/v1",
+                    "api_key": "sk-two", "created_at": 2,
+                    "models": {"m-c": {"id": "m-c", "added_at": 1}},
+                },
+            },
+            "default_model": ["p-1", "m-a"],
+        });
+        let previous = baseline(base.clone());
+        let mut local = base.clone();
+        local["default_model"] = json!(["p-1", "m-b"]);
+        let mut remote = base;
+        remote["default_model"] = json!(["p-2", "m-c"]);
+        let remote = fetched(remote, 2);
+        let (effective, output, conflicts) =
+            merge_document(&fields(local), &previous, Some(&remote), &BTreeMap::new());
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].display.path, "/default_model");
+        assert_eq!(conflicts[0].display.local, Some(json!(["p-1", "m-b"])));
+        assert_eq!(conflicts[0].display.remote, Some(json!(["p-2", "m-c"])));
+        assert_eq!(effective["default_model"], json!(["p-1", "m-b"]));
+        assert_eq!(output["default_model"], json!(["p-2", "m-c"]));
+    }
+
+    #[test]
+    fn mirror_fields_are_excluded_and_recomputed_when_providers_exist() {
+        let base = json!({
+            "endpoint": "https://real.example/v1",
+            "api_key": "sk-real",
+            "model": "m-a",
+            "providers": {"p-1": provider_with(json!({
+                "m-a": {"id": "m-a", "added_at": 1},
+                "m-b": {"id": "m-b", "added_at": 2},
+            }))},
+            "default_model": ["p-1", "m-a"],
+        });
+        let previous = baseline(base.clone());
+        let mut local = base.clone();
+        local["endpoint"] = json!("https://LOCAL");
+        local["default_model"] = json!(["p-1", "m-b"]);
+        let mut remote = base;
+        remote["endpoint"] = json!("https://REMOTE");
+        let remote = fetched(remote, 2);
+        let (merged, mut output, conflicts) =
+            merge_document(&fields(local), &previous, Some(&remote), &BTreeMap::new());
+        let effective = decode_settings(&merged).unwrap();
+        assert_eq!(effective.endpoint, "https://real.example/v1");
+        assert_eq!(effective.api_key, "sk-real");
+        assert_eq!(effective.model, "m-b");
+        assert_eq!(effective.default_model, Some(crate::settings::ModelRef {
+            provider_id: "p-1".into(),
+            model_id: "m-b".into(),
+        }));
+        let known = serde_json::to_value(&effective).unwrap();
+        for (key, value) in known.as_object().unwrap() {
+            output.insert(key.clone(), value.clone());
+        }
+        assert_eq!(output["endpoint"], "https://real.example/v1");
+        assert_eq!(output["api_key"], "sk-real");
+        assert_eq!(output["model"], "m-b");
+        assert_eq!(output["default_model"], json!(["p-1", "m-b"]));
+        assert!(conflicts.iter().all(|item| {
+            !matches!(item.display.path.as_str(), "/endpoint" | "/api_key" | "/model")
+        }));
+        assert!(conflicts.is_empty(), "远端旧客户端只改镜像字段不应产生冲突");
+    }
+
+    #[test]
+    fn old_documents_without_providers_keep_scalar_merge_behavior() {
+        let base = json!({"endpoint": "https://C", "api_key": "sk", "model": "m"});
+        let previous = baseline(base.clone());
+        let mut local = base.clone();
+        local["endpoint"] = json!("https://A");
+        let mut remote = base;
+        remote["endpoint"] = json!("https://B");
+        let remote = fetched(remote, 2);
+        let (effective, output, conflicts) =
+            merge_document(&fields(local), &previous, Some(&remote), &BTreeMap::new());
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].display.path, "/endpoint");
+        assert_eq!(conflicts[0].display.local, Some(json!("https://A")));
+        assert_eq!(conflicts[0].display.remote, Some(json!("https://B")));
+        assert_eq!(effective["endpoint"], "https://A");
+        assert_eq!(output["endpoint"], "https://B");
+        assert!(effective.get("providers").is_none());
+        assert!(output.get("providers").is_none());
+    }
+
+    #[test]
+    fn normalized_upload_preserves_remote_side_of_open_conflicts() {
+        let base = json!({
+            "providers": {
+                "p-1": provider_with(json!({
+                    "m-a": {"id": "m-a", "added_at": 1},
+                    "m-b": {"id": "m-b", "added_at": 2},
+                })),
+                "p-2": {
+                    "id": "p-2", "name": "供应商二", "endpoint": "https://two.example/v1",
+                    "api_key": "sk-two", "created_at": 2,
+                    "models": {"m-c": {"id": "m-c", "added_at": 1}},
+                },
+            },
+            "default_model": ["p-1", "m-a"],
+        });
+        let previous = baseline(base.clone());
+        let mut local = base.clone();
+        local["providers"]["p-1"]["name"] = json!("本机名");
+        local["default_model"] = json!(["p-1", "m-b"]);
+        local["language"] = json!("日本語");
+        let mut remote = base;
+        remote["providers"]["p-1"]["name"] = json!("远端名");
+        remote["default_model"] = json!(["p-2", "m-c"]);
+        let remote = fetched(remote, 2);
+        let (merged, mut output, conflicts) =
+            merge_document(&fields(local), &previous, Some(&remote), &BTreeMap::new());
+        let effective = decode_settings(&merged).unwrap();
+        write_back_effective(&mut output, &effective, &conflicts).unwrap();
+        let mut paths: Vec<&str> = conflicts.iter().map(|item| item.display.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, ["/default_model", "/providers/p-1/name"]);
+        assert_eq!(output["providers"]["p-1"]["name"], "远端名");
+        assert_eq!(output["default_model"], json!(["p-2", "m-c"]));
+        assert_eq!(output["endpoint"], "https://real.example/v1");
+        assert_eq!(output["api_key"], "sk-real");
+        assert_eq!(output["model"], "m-b");
+        assert_eq!(output["language"], "日本語");
+        assert_eq!(effective.providers[0].name, "本机名");
+        assert_eq!(effective.default_model, Some(crate::settings::ModelRef {
+            provider_id: "p-1".into(),
+            model_id: "m-b".into(),
+        }));
     }
 
     #[test]

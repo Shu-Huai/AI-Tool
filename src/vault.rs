@@ -14,6 +14,7 @@
 //! - 旧版扁平文件 `sessions/<id>.json` 在打开数据目录时自动迁移。
 
 use crate::attachments::{self, Upload};
+use crate::settings::ModelRef;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 会话文件的结构版本。字段只增不改，读旧文件时用 `#[serde(default)]` 兜底。
-pub const SCHEMA: u32 = 6;
+pub const SCHEMA: u32 = 7;
 
 /// 模型发起工具调用时如何决定放行。存在会话里，随对话一起保存与同步。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,6 +303,9 @@ pub struct Session {
     /// 当前会话的工具审批方式。`None` 表示旧会话没记录过，按自动审批。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_permission: Option<ToolPermission>,
+    /// 这个会话固定使用的模型；`None` 表示跟随设置里的默认模型。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<Turn>,
     /// 已落盘的条数。不写进文件，读回时等于消息总数。
@@ -324,6 +328,7 @@ impl PartialEq for Session {
             && self.attachments == other.attachments
             && self.thinking == other.thinking
             && self.tool_permission == other.tool_permission
+            && self.model == other.model
             && self.turns == other.turns
     }
 }
@@ -367,6 +372,8 @@ struct Meta {
     thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_permission: Option<ToolPermission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<ModelRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     turns: Vec<Turn>,
 }
@@ -394,6 +401,7 @@ impl Meta {
             attachments: session.attachments.clone(),
             thinking: session.thinking,
             tool_permission: session.tool_permission,
+            model: session.model.clone(),
             turns: session.turns.clone(),
         }
     }
@@ -414,6 +422,7 @@ impl Meta {
             attachments: self.attachments.clone(),
             thinking: self.thinking,
             tool_permission: self.tool_permission,
+            model: self.model.clone(),
             turns: self.turns.clone(),
             written: 0,
         }
@@ -736,7 +745,7 @@ impl Vault {
     /// 新建一个空会话并立刻落盘，返回可直接编辑的结构。测试用便捷入口。
     #[cfg(test)]
     pub fn create(&mut self, entry: Entry, title: &str, at: u64) -> Result<Session> {
-        self.create_with_state(entry, title, at, None, None)
+        self.create_with_state(entry, title, at, None, None, None)
     }
 
     /// 新建会话并可带上默认思考开关与工具审批方式。
@@ -747,6 +756,7 @@ impl Vault {
         at: u64,
         thinking: Option<bool>,
         tool_permission: Option<ToolPermission>,
+        model: Option<&ModelRef>,
     ) -> Result<Session> {
         let _write = lock_writes();
         let id = self.free_id(at)?;
@@ -764,6 +774,7 @@ impl Vault {
             attachments: Vec::new(),
             thinking,
             tool_permission,
+            model: model.cloned(),
             turns: Vec::new(),
             written: 0,
         };
@@ -1276,6 +1287,16 @@ impl Vault {
             .load(id)?
             .ok_or_else(|| Error::Io(io::Error::new(io::ErrorKind::NotFound, id.to_owned())))?;
         session.tool_permission = Some(permission);
+        self.save_meta_locked(&mut session, at)
+    }
+
+    /// 记住这个会话固定使用的模型；`None` 表示回到设置里的默认模型。
+    pub fn set_model(&mut self, id: &str, model: Option<&ModelRef>, at: u64) -> Result<()> {
+        let _write = lock_writes();
+        let mut session = self
+            .load(id)?
+            .ok_or_else(|| Error::Io(io::Error::new(io::ErrorKind::NotFound, id.to_owned())))?;
+        session.model = model.cloned();
         self.save_meta_locked(&mut session, at)
     }
 
@@ -2500,6 +2521,7 @@ mod tests {
             updated_at: 200,
             thinking: None,
             tool_permission: None,
+            model: None,
             turns: Vec::new(),
             run: Run::default(),
             messages: vec![Message {
@@ -2623,6 +2645,7 @@ mod tests {
             updated_at: 2_000,
             thinking: None,
             tool_permission: None,
+            model: None,
             turns: Vec::new(),
             run: Run::default(),
             messages: vec![Message {
@@ -2742,7 +2765,7 @@ mod tests {
         let mut scratch = Scratch::new();
         let session = scratch
             .vault
-            .create_with_state(Entry::Quick, "会话", 1_000, Some(true), None)
+            .create_with_state(Entry::Quick, "会话", 1_000, Some(true), None, None)
             .unwrap();
         assert_eq!(session.schema, SCHEMA);
         assert_eq!(session.thinking, Some(true));
@@ -2836,7 +2859,7 @@ mod tests {
         let mut scratch = Scratch::new();
         let created = scratch
             .vault
-            .create_with_state(Entry::Quick, "审批", 1_000, Some(true), Some(ToolPermission::Ask))
+            .create_with_state(Entry::Quick, "审批", 1_000, Some(true), Some(ToolPermission::Ask), None)
             .unwrap();
         assert_eq!(created.tool_permission, Some(ToolPermission::Ask));
         let loaded = scratch.reopen().load(&created.id).unwrap().unwrap();
@@ -2862,5 +2885,89 @@ mod tests {
         assert!(value.get("tool_permission").is_none(), "未记录时不写空字段");
         let loaded = scratch.reopen().load(&created.id).unwrap().unwrap();
         assert_eq!(loaded.tool_permission, None);
+    }
+
+    #[test]
+    fn session_model_round_trips_through_index_and_meta() {
+        let model = crate::settings::ModelRef {
+            provider_id: "p-1".into(),
+            model_id: "deepseek/v4".into(),
+        };
+        let mut scratch = Scratch::new();
+        let session = scratch
+            .vault
+            .create_with_state(Entry::Quick, "会话", 1_000, Some(true), None, Some(&model))
+            .unwrap();
+        assert_eq!(session.model.as_ref(), Some(&model));
+        let meta_path = scratch.vault.meta_path(&session.id).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        assert_eq!(value["model"], serde_json::json!(["p-1", "deepseek/v4"]));
+        let reopened = scratch.reopen().load(&session.id).unwrap().unwrap();
+        assert_eq!(reopened.model.as_ref(), Some(&model));
+        let tail = scratch.reopen().tail(&session.id, 10).unwrap().unwrap();
+        assert_eq!(tail.session.model.as_ref(), Some(&model));
+    }
+
+    #[test]
+    fn old_session_without_model_loads_as_none() {
+        let mut scratch = Scratch::new();
+        let session = scratch.vault.create(Entry::Quick, "旧会话", 1_000).unwrap();
+        let mut value = serde_json::to_value(&session).unwrap();
+        value.as_object_mut().unwrap().remove("model");
+        let old: Session = serde_json::from_value(value).unwrap();
+        assert_eq!(old.model, None);
+    }
+
+    #[test]
+    fn set_model_persists_clears_and_bumps_revision() {
+        let mut scratch = Scratch::new();
+        let session = scratch
+            .vault
+            .create_with_state(Entry::Quick, "会话", 1_000, None, None, None)
+            .unwrap();
+        assert_eq!(session.revision, 1);
+        assert_eq!(session.model, None);
+        let meta_path = scratch.vault.meta_path(&session.id).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        assert!(value.get("model").is_none(), "None 时不写空字段");
+
+        let model = crate::settings::ModelRef {
+            provider_id: "p-1".into(),
+            model_id: "deepseek/v4".into(),
+        };
+        scratch.vault.set_model(&session.id, Some(&model), 2_000).unwrap();
+        let loaded = scratch.reopen().load(&session.id).unwrap().unwrap();
+        assert_eq!(loaded.model.as_ref(), Some(&model));
+        assert_eq!(loaded.revision, 2);
+        assert_eq!(loaded.updated_at, 2_000);
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        assert_eq!(value["model"], serde_json::json!(["p-1", "deepseek/v4"]));
+
+        scratch.vault.set_model(&session.id, None, 3_000).unwrap();
+        let cleared = scratch.reopen().load(&session.id).unwrap().unwrap();
+        assert_eq!(cleared.model, None);
+        assert_eq!(cleared.revision, 3);
+        assert_eq!(cleared.updated_at, 3_000);
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        assert!(value.get("model").is_none(), "清除后不写空字段");
+    }
+
+    #[test]
+    fn create_with_state_stores_model_for_new_full_session() {
+        let model = crate::settings::ModelRef {
+            provider_id: "p-2".into(),
+            model_id: "m-1".into(),
+        };
+        let mut scratch = Scratch::new();
+        let created = scratch
+            .vault
+            .create_with_state(Entry::Quick, "完整窗口", 1_000, None, None, Some(&model))
+            .unwrap();
+        assert_eq!(created.model.as_ref(), Some(&model));
+        assert_eq!(created.schema, SCHEMA);
     }
 }

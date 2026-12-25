@@ -19,3 +19,4 @@
 | 12-21 | [本地文件工具](specs/2026-12-21-rig-tools-design.md) | [计划](plans/2026-12-21-rig-tools.md) | 已实施 |
 | 12-21 | [终端工具](specs/2026-12-21-terminal-tool-design.md) | [计划](plans/2026-12-21-terminal-tool.md) | 已实施 |
 | 12-21 | [Tauri 2 迁移](specs/2026-12-21-tauri-migration-design.md) | [计划](plans/2026-12-21-tauri-migration.md) | 已实施，有多处偏差（托盘仍自绘、无 opener、保留 wry 测试宿主等），见设计文顶部 |
+| 12-25 | [多供应商与多模型](specs/2026-12-25-multi-provider-design.md) | [计划](plans/2026-12-25-multi-provider.md) | 已实施；设置页为供应商卡片 + 模型选择弹窗，探测按钮测当前草稿默认模型 |

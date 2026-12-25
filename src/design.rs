@@ -5,7 +5,9 @@
 //! 结构和文案能在普通单测里钉住；窗口、IPC、WebView 由各自模块负责。
 
 use crate::render::escape;
+use crate::settings::{ModelRef, Provider, Settings};
 use crate::vault::ToolPermission;
+use serde::Serialize;
 
 /// 界面样式表。编译期嵌进二进制，运行时不依赖仓库目录。
 pub const CSS: &str = include_str!("../assets/ui.css");
@@ -89,10 +91,120 @@ pub fn shell(inner: &str, script: &str) -> String {
     )
 }
 
+/// 完整窗口模型下拉中的一项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelOption {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub model_id: String,
+    pub label: String,
+}
+
+/// 发送回后端的模型选择；与 `settings::ModelRef` 形状一致，但只用于页面载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelChoice {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+/// 完整窗口模型下拉的初始状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelState {
+    pub models: Vec<ModelOption>,
+    pub selected: Option<ModelChoice>,
+    pub pinned: bool,
+    pub fallback: bool,
+    pub hint: String,
+}
+
+fn model_choice(reference: &ModelRef) -> ModelChoice {
+    ModelChoice {
+        provider_id: reference.provider_id.clone(),
+        model_id: reference.model_id.clone(),
+    }
+}
+
+fn provider_host(endpoint: &str) -> String {
+    reqwest::Url::parse(endpoint.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "未知主机".to_owned())
+}
+
+/// 计算完整窗口模型下拉的状态：全部供应商/模型按配置顺序列出，选中项按会话 pin 或默认模型解析。
+pub fn model_state(settings: &Settings, selection: Option<&ModelRef>) -> ModelState {
+    let mut models = Vec::new();
+    for provider in &settings.providers {
+        let name = if provider.name.trim().is_empty() {
+            "未命名供应商".to_owned()
+        } else {
+            provider.name.trim().to_owned()
+        };
+        let duplicate = settings
+            .providers
+            .iter()
+            .filter(|other| other.name.trim() == name)
+            .count()
+            > 1;
+        let host = provider_host(&provider.endpoint);
+        for model in &provider.models {
+            let label = if duplicate {
+                format!("{name}（{host}） · {}", model.id)
+            } else {
+                format!("{name} · {}", model.id)
+            };
+            models.push(ModelOption {
+                provider_id: provider.id.clone(),
+                provider_name: name.clone(),
+                model_id: model.id.clone(),
+                label,
+            });
+        }
+    }
+    let pin_exists = selection.is_some_and(|reference| settings.contains_model(reference));
+    let default_valid = settings
+        .default_model
+        .as_ref()
+        .is_some_and(|reference| settings.contains_model(reference));
+    let fallback = selection.is_some() && !pin_exists;
+    let selected_ref = if pin_exists {
+        selection
+    } else if default_valid {
+        settings.default_model.as_ref()
+    } else {
+        None
+    };
+    let selected = selected_ref.map(model_choice);
+    let hint = if fallback && selected.is_some() {
+        "本会话所选模型已被删除，当前使用默认模型。".to_owned()
+    } else if fallback {
+        "本会话所选模型已被删除，当前没有可用的默认模型。".to_owned()
+    } else if selected.is_none() {
+        "还没有可用的默认模型，请到设置里配置。".to_owned()
+    } else {
+        String::new()
+    };
+    ModelState {
+        models,
+        selected,
+        pinned: pin_exists,
+        fallback,
+        hint,
+    }
+}
+
+/// 把 `ModelState` 序列成可嵌进内联 `<script type="application/json">` 的文本。
+pub fn model_state_json(settings: &Settings, selection: Option<&ModelRef>) -> String {
+    let json = serde_json::to_string(&model_state(settings, selection)).unwrap_or_else(|_| "{}".to_owned());
+    json.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
 /// 完整窗口的数据。
 pub struct ChatPage<'a> {
-    /// 顶栏右侧显示的模型名。
-    pub model: &'a str,
+    /// 顶栏右侧模型下拉的初始状态（已转义的 JSON）。
+    pub model_state: &'a str,
     /// 左栏历史列表（已按「今天 / 更早」分组、已转义）。
     pub history: &'a str,
     /// 会话标题。
@@ -134,7 +246,7 @@ pub fn chat_page_with_state(page: &ChatPage<'_>, thinking: bool, permission: Too
   <section class="conversation">
     <div class="topline">
       <div class="conversation-name"><h1 id="title">{title}</h1></div>
-      <div class="conversation-actions"><span class="model" id="model" title="{model}">{model}</span>
+      <div class="conversation-actions"><span class="select-wrap model-wrap"><select class="model-select" id="model-select" aria-label="本会话模型" title="切换本会话使用的模型（下一轮生效）"></select>{model_chevron}</span>
         <button type="button" class="icon-btn delete-action" data-action="confirm-delete" aria-label="删除会话" title="删除会话" hidden>{trash}</button>
       </div>
     </div>
@@ -155,6 +267,7 @@ pub fn chat_page_with_state(page: &ChatPage<'_>, thinking: bool, permission: Too
     </div>
   </form>
 </dialog>
+<script type="application/json" id="model-initial">{model_state}</script>
 </article>"#,
         new = button("新建会话", "new", Some("plus"), "soft"),
         find = format!(
@@ -165,7 +278,8 @@ pub fn chat_page_with_state(page: &ChatPage<'_>, thinking: bool, permission: Too
         trash = icon("trash"),
         composer = composer("消息输入", "", thinking, permission),
         title = escape(page.title),
-        model = escape(page.model),
+        model_state = page.model_state,
+        model_chevron = icon("chevron"),
         history = page.history,
         conversation = page.conversation,
     );
@@ -1697,12 +1811,64 @@ const CHAT_SCRIPT: &str = r#"(function(){
   window.setNotice=function(text){
     window.updateNotice(document.getElementById('hint'),text);
   };
-  window.setModel=function(text){
-    var model=document.getElementById('model');
-    model.textContent=text.split('/').pop()||text;
-    model.setAttribute('data-tip',text);
+  var modelSelect=document.getElementById('model-select'), modelState=null, modelOptions=[], modelRunning=false;
+  window.setModelState=function(state){
+    if(!modelSelect){ return; }
+    modelState=state||null;
+    modelOptions=[];
+    modelSelect.textContent='';
+    var models=(state&&Array.isArray(state.models))?state.models:[];
+    if(!models.length){
+      var placeholder=document.createElement('option');
+      placeholder.value=''; placeholder.textContent='未配置模型'; placeholder.disabled=true; placeholder.selected=true;
+      modelSelect.appendChild(placeholder);
+      modelSelect.disabled=true;
+      var emptyTip=(state&&state.hint)||'还没有可用的默认模型';
+      modelSelect.title=emptyTip; modelSelect.setAttribute('aria-description',emptyTip);
+      modelSelect.dataset.pinned='false';
+      return;
+    }
+    var groups={}, order=[];
+    models.forEach(function(model,index){
+      var providerId=String(model.provider_id);
+      if(!groups[providerId]){
+        groups[providerId]=document.createElement('optgroup');
+        groups[providerId].label=model.provider_name||'未命名供应商';
+        order.push(providerId);
+      }
+      var option=document.createElement('option');
+      option.value=String(index); option.textContent=model.label; option.title=model.label;
+      groups[providerId].appendChild(option);
+      modelOptions.push(model);
+    });
+    order.forEach(function(id){ modelSelect.appendChild(groups[id]); });
+    var selectedIndex=-1;
+    if(state&&state.selected){
+      for(var i=0;i<modelOptions.length;i++){
+        if(modelOptions[i].provider_id===state.selected.provider_id&&modelOptions[i].model_id===state.selected.model_id){ selectedIndex=i; break; }
+      }
+    }
+    modelSelect.value=String(selectedIndex>=0?selectedIndex:0);
+    var tip=(state&&state.hint)||'切换本会话使用的模型（下一轮生效）';
+    modelSelect.title=tip; modelSelect.setAttribute('aria-description',tip);
+    modelSelect.dataset.pinned=(state&&state.pinned)?'true':'false';
+    modelSelect.disabled=modelRunning;
   };
-  window.setModel(document.getElementById('model').textContent);
+  var baseSetRunning=window.setRunning;
+  window.setRunning=function(value){
+    if(baseSetRunning){ baseSetRunning(value); }
+    var running=!!value;
+    modelRunning=running;
+    if(modelSelect){ modelSelect.disabled=running||!modelState||!modelState.models.length; }
+  };
+  if(modelSelect){
+    modelSelect.addEventListener('change',function(){
+      var choice=modelOptions[Number(modelSelect.value)];
+      if(!choice){ return; }
+      post({kind:'model',provider_id:choice.provider_id,model_id:choice.model_id});
+    });
+  }
+  try{ window.setModelState(JSON.parse(document.getElementById('model-initial').textContent||'{}')); }catch(error){ window.setModelState(null); }
   document.getElementById('draft').focus();
 })();"#;
 
@@ -2013,9 +2179,9 @@ const TOOLBAR_SCRIPT: &str = r#"(function(){
 
 /// 设置页的数据。模型供应商字段来自 `settings::Settings`。
 pub struct SettingsPage<'a> {
-    pub endpoint: &'a str,
-    pub api_key: &'a str,
-    pub model: &'a str,
+    pub providers: &'a [Provider],
+    pub default_model: Option<&'a ModelRef>,
+    pub page_token: u64,
     pub language: &'a str,
     pub source_language: &'a str,
     pub quick_hotkey: &'a str,
@@ -2046,6 +2212,36 @@ fn permission_options(current: ToolPermission) -> String {
     .collect()
 }
 
+fn provider_draft_json(
+    providers: &[Provider],
+    default_model: Option<&ModelRef>,
+    page_token: u64,
+) -> String {
+    let payload = serde_json::json!({
+        "page_token": page_token,
+        "providers": providers.iter().map(|provider| serde_json::json!({
+            "id": provider.id,
+            "name": provider.name,
+            "endpoint": provider.endpoint,
+            "api_key": provider.api_key,
+            "created_at": provider.created_at,
+            "models": provider.models.iter().map(|model| serde_json::json!({
+                "id": model.id,
+                "added_at": model.added_at,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "default_model": default_model.map(|selection| serde_json::json!({
+            "provider_id": selection.provider_id,
+            "model_id": selection.model_id,
+        })),
+    });
+    payload
+        .to_string()
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+}
+
 /// 设置页。常规选项共用保存栏，同步和更新各自提供操作入口。
 pub fn settings_page(page: &SettingsPage<'_>) -> String {
     let nav = [
@@ -2071,21 +2267,26 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
         r#"<div class="probe-row"><button class="btn line-btn" type="button" data-action="probe" data-probe="{key}">{}{label}</button><span class="status" data-probe-status="{key}" role="status"></span></div>"#,
         icon("sync")
     );
+    let initial = provider_draft_json(page.providers, page.default_model, page.page_token);
     let model_section = format!(
-        r#"<section class="settings-section"><h2>模型供应商</h2>
-  <label class="field"><div>API 端点</div><div><input data-field="endpoint" type="url" value="{endpoint}" placeholder="https://api.example.com/v1"></div></label>
-  <label class="field"><div>API Key</div><div class="field-control"><input data-field="api_key" type="password" value="{key}"><button class="btn line-btn" type="button" data-action="reveal">显示</button></div></label>
-  <label class="field"><div>模型</div><div><input data-field="model" value="{model}" placeholder="deepseek-chat"></div></label>
+        r#"<section class="settings-section"><h2>默认模型</h2>
+  <label class="field"><div>默认模型<small>快捷功能（翻译、搜索、解释等）使用默认模型；对话中的模型下拉可以为单个会话切换模型。</small></div>
+    <div>{default_select}</div></label>
   <div class="settings-info">{model_probe}{vision_probe}</div>
 </section>
+<section class="settings-section"><h2>模型供应商</h2>
+  <div class="field"><div>供应商<small>添加 OpenAI 兼容的端点，拉取模型列表后勾选要启用的模型。</small></div>
+    <div class="probe-row"><button class="btn soft" type="button" data-action="provider-add">{add_icon}添加供应商</button></div></div>
+  <script type="application/json" id="providers-initial">{initial}</script>
+</section>
+<div id="provider-cards"></div>
 <section class="settings-section"><h2>联网搜索</h2>
   <label class="field"><div>Tavily API Key<small>启用搜索后，查询会交给 Tavily MCP。</small></div>
     <div><input data-field="tavily_api_key" type="password" value="{tavily_key}" spellcheck="false"></div></label>
   <div class="settings-info">{search_probe}</div>
 </section>"#,
-        endpoint = escape(page.endpoint),
-        key = escape(page.api_key),
-        model = escape(page.model),
+        default_select = select(r#"id="default-model" aria-label="默认模型""#, ""),
+        add_icon = icon("plus"),
         model_probe = probe("model", "检测模型连通性"),
         vision_probe = probe("vision", "检测多模态（图片）"),
         search_probe = probe("search", "检测搜索连通性"),
@@ -2218,6 +2419,27 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
       </div>
     </form>
   </dialog>
+  <dialog class="confirm-dialog model-picker" id="model-picker" aria-labelledby="picker-title">
+    <div class="model-picker-head">
+      <div class="model-picker-heading">
+        <h2 id="picker-title">选择模型</h2>
+        <p id="picker-context"></p>
+      </div>
+      <button class="btn subtle model-picker-close" id="picker-close" type="button" aria-label="关闭">×</button>
+    </div>
+    <label class="field model-picker-search"><div>搜索模型</div><div><input id="picker-search" type="search" placeholder="按模型名称筛选…" autocomplete="off" spellcheck="false"></div></label>
+    <div class="model-picker-list" id="picker-list"></div>
+    <p class="model-picker-empty" id="picker-empty" hidden>没有匹配的模型。</p>
+    <div class="model-picker-foot">
+      <span class="status" id="picker-count" role="status"></span>
+      <div class="model-picker-actions">
+        <button class="btn line-btn" id="picker-all" type="button">全选</button>
+        <button class="btn line-btn" id="picker-invert" type="button">反选</button>
+        <button class="btn line-btn" id="picker-cancel" type="button">取消</button>
+        <button class="btn solid" id="picker-add" type="button" disabled>添加</button>
+      </div>
+    </div>
+  </dialog>
 </article>"#,
         back = icon("back"),
         nav = nav,
@@ -2343,9 +2565,6 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
     document.getElementById('settings-title').textContent=titles[key];
     document.querySelector('.preferences-scroll').scrollTop=0;
     footer.hidden=key==='sync'||key==='update';
-    var keyInput=document.querySelector('[data-field=api_key]');
-    keyInput.type='password';
-    document.querySelector('[data-action=reveal]').textContent='显示';
     showStatus();
   }
   function updateNode(id){ return document.getElementById('update-'+id); }
@@ -2430,6 +2649,7 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
     var action=event.target.closest('[data-action]');
     if(!action){ return; }
     var name=action.getAttribute('data-action');
+    if(action.closest('#provider-cards')||name==='provider-add'){ return; }
     if(name==='update-check'){
       updateCheck.disabled=true;
       post({kind:'update-check'});
@@ -2455,16 +2675,15 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
       post({kind:name,choices:choices});
       return;
     }
-    if(name==='reveal'){
-      var input=document.querySelector('[data-field=api_key]');
-      var show=input.type==='password';
-      input.type=show?'text':'password';
-      action.textContent=show?'隐藏':'显示';
-      return;
-    }
     if(name==='save'||name==='probe'){
       var fields={kind:name,page:current};
       if(name==='probe'){ fields.probe=action.dataset.probe; }
+      if(current==='model'&&(name==='save'||action.dataset.probe==='model'||action.dataset.probe==='vision')){
+        var payload=providerPayload();
+        fields.providers=payload.providers;
+        fields.default_model=payload.default_model;
+        fields.tavily_api_key=((document.querySelector('[data-field=tavily_api_key]')||{}).value||'').trim();
+      }
       document.querySelectorAll('[data-page='+current+'] [data-field]').forEach(function(node){
         if(node===shortcut){ return; }
         var value=fieldValue(node);
@@ -2501,11 +2720,455 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
       window.replayMotion(active,'is-arriving');
     }
   };
+
+  // ---- 模型供应商与默认模型 ----
+  var draft={providers:[],default_model:null};
+  var providerBaseline='', providerPageToken=0, providerInitialToken=0, providerSeq=0;
+  var pendingFetches=Object.create(null), revealed=Object.create(null), defaultOptions=[];
+  var editing=Object.create(null), picker=null;
+  var pickerDialog=document.getElementById('model-picker');
+  var pickerTitle=document.getElementById('picker-title');
+  var pickerContext=document.getElementById('picker-context');
+  var pickerSearch=document.getElementById('picker-search');
+  var pickerList=document.getElementById('picker-list');
+  var pickerEmpty=document.getElementById('picker-empty');
+  var pickerCount=document.getElementById('picker-count');
+  var pickerAdd=document.getElementById('picker-add');
+  var pickerAll=document.getElementById('picker-all');
+  var pickerInvert=document.getElementById('picker-invert');
+  var pickerClose=document.getElementById('picker-close');
+  var pickerCancel=document.getElementById('picker-cancel');
+  function clone(value){ return JSON.parse(JSON.stringify(value)); }
+  function providerById(id){ return draft.providers.find(function(p){ return p.id===id; }); }
+  function providerPayload(){
+    return {
+      providers: draft.providers.map(function(p){
+        return {
+          id: p.id, name: p.name||'', endpoint: p.endpoint||'', api_key: p.api_key||'', created_at: p.created_at||0,
+          models: (p.models||[]).map(function(m){ return {id: m.id, added_at: m.added_at||0}; })
+        };
+      }),
+      default_model: draft.default_model?{provider_id:draft.default_model.provider_id,model_id:draft.default_model.model_id}:null
+    };
+  }
+  function providerDraftString(){
+    return JSON.stringify(providerPayload());
+  }
+  function hasUnsavedDraft(){ return providerDraftString()!==providerBaseline; }
+  function modelExists(ref){
+    return !!ref&&draft.providers.some(function(p){
+      return p.id===ref.provider_id&&p.models.some(function(m){ return m.id===ref.model_id; });
+    });
+  }
+  function totalModels(){
+    return draft.providers.reduce(function(total,p){ return total+p.models.length; },0);
+  }
+  function repairDefault(){
+    if(modelExists(draft.default_model)){ return; }
+    draft.default_model=null;
+    for(var i=0;i<draft.providers.length;i++){
+      var p=draft.providers[i];
+      if(p.models.length){ draft.default_model={provider_id:p.id,model_id:p.models[0].id}; return; }
+    }
+  }
+  function providerLabel(p){
+    var name=p.name||'未命名供应商';
+    var duplicate=draft.providers.filter(function(other){ return (other.name||'')===(p.name||''); }).length>1;
+    if(!duplicate){ return name; }
+    var host='';
+    try{ host=new URL(p.endpoint).host; }catch(error){}
+    return name+(host?' ('+host+')':'');
+  }
+  function setModelStatus(text,tone){ window.setStatus('model',tone||'',text||''); }
+  function providerSnapshotMatches(p,request){
+    return !!p&&!!request&&p.endpoint===request.endpoint&&p.api_key===request.api_key&&providerPageToken===providerInitialToken;
+  }
+  function renderDefaultSelect(){
+    var select=document.getElementById('default-model');
+    if(!select){ return; }
+    select.textContent='';
+    defaultOptions=[];
+    draft.providers.forEach(function(p){
+      p.models.forEach(function(m){ defaultOptions.push({provider_id:p.id,model_id:m.id}); });
+    });
+    if(!defaultOptions.length){
+      var empty=document.createElement('option');
+      empty.value=''; empty.disabled=true; empty.textContent='还没有模型，请先在下方添加供应商并获取模型。';
+      select.append(empty); select.disabled=true;
+      return;
+    }
+    select.disabled=false;
+    draft.providers.forEach(function(p){
+      if(!p.models.length){ return; }
+      var group=document.createElement('optgroup'); group.label=providerLabel(p);
+      p.models.forEach(function(m){
+        var index=defaultOptions.findIndex(function(option){ return option.provider_id===p.id&&option.model_id===m.id; });
+        var option=document.createElement('option');
+        option.value=String(index); option.textContent=m.id;
+        group.append(option);
+      });
+      select.append(group);
+    });
+    var selected=defaultOptions.findIndex(function(option){
+      return !!draft.default_model&&option.provider_id===draft.default_model.provider_id&&option.model_id===draft.default_model.model_id;
+    });
+    select.value=selected>=0?String(selected):'';
+  }
+  function providerHost(endpoint){
+    try{ return new URL(endpoint).host; }catch(error){ return (endpoint||'').trim()||'未填写端点'; }
+  }
+  function providerSummaryText(p){
+    return providerHost(p.endpoint)+' · '+(p.api_key?'已配置密钥':'未配置密钥');
+  }
+  function createCheckIcon(){
+    var check=document.createElementNS('http://www.w3.org/2000/svg','svg');
+    check.setAttribute('class','ico'); check.setAttribute('viewBox','0 0 24 24'); check.setAttribute('aria-hidden','true');
+    var checkPath=document.createElementNS('http://www.w3.org/2000/svg','path'); checkPath.setAttribute('d','m5 12 4 4L19 6');
+    check.append(checkPath); return check;
+  }
+  function renderProviderCards(){
+    var host=document.getElementById('provider-cards');
+    if(!host){ return; }
+    if(picker&&!providerById(picker.providerId)){ closePicker(); }
+    host.textContent='';
+    if(!draft.providers.length){
+      var empty=document.createElement('section'); empty.className='settings-section';
+      var emptyText=document.createElement('p'); emptyText.className='settings-info';
+      emptyText.textContent='还没有供应商。点击「添加供应商」开始配置。';
+      empty.append(emptyText); host.append(empty); return;
+    }
+    draft.providers.forEach(function(p){
+      if(!Array.isArray(p.models)){ p.models=[]; }
+      var card=document.createElement('section'); card.className='settings-section provider-card'; card.dataset.providerId=p.id;
+
+      var summary=document.createElement('div'); summary.className='provider-summary';
+      var identity=document.createElement('div'); identity.className='provider-identity';
+      var titleRow=document.createElement('div'); titleRow.className='provider-title-row';
+      var title=document.createElement('span'); title.className='provider-title'; title.textContent=p.name||'未命名供应商';
+      var count=document.createElement('span'); count.className='provider-count'; count.textContent=p.models.length+' 个模型';
+      titleRow.append(title,count);
+      var sub=document.createElement('div'); sub.className='provider-sub'; sub.textContent=providerSummaryText(p);
+      identity.append(titleRow,sub);
+      var summaryActions=document.createElement('div'); summaryActions.className='provider-summary-actions';
+      var isEditing=!!editing[p.id];
+      var toggle=document.createElement('button'); toggle.type='button'; toggle.className='btn subtle';
+      toggle.dataset.action='provider-toggle'; toggle.setAttribute('aria-expanded',isEditing?'true':'false'); toggle.textContent=isEditing?'收起':'编辑';
+      toggle.addEventListener('click',function(){ editing[p.id]=!editing[p.id]; renderProviderCards(); });
+      var remove=document.createElement('button'); remove.type='button'; remove.className='btn subtle provider-danger';
+      remove.dataset.action='provider-delete'; remove.textContent='删除';
+      remove.addEventListener('click',function(){
+        var isDefaultP=!!draft.default_model&&draft.default_model.provider_id===p.id;
+        var message='删除供应商「'+(p.name||'未命名供应商')+'」？其下 '+p.models.length+' 个模型会一并删除。'+(isDefaultP?'默认模型会改选其他模型。':'');
+        if(!window.confirm(message)){ return; }
+        if(picker&&picker.providerId===p.id){ closePicker(); }
+        var index=draft.providers.indexOf(p);
+        if(index>=0){ draft.providers.splice(index,1); }
+        delete pendingFetches[p.id]; delete revealed[p.id]; delete editing[p.id];
+        repairDefault(); renderProviderPage();
+      });
+      summaryActions.append(toggle,remove);
+      summary.append(identity,summaryActions); card.append(summary);
+
+      var modelsBlock=document.createElement('div'); modelsBlock.className='provider-models-block';
+      var modelsHead=document.createElement('div'); modelsHead.className='provider-models-head';
+      var modelsTitle=document.createElement('span'); modelsTitle.className='provider-models-title'; modelsTitle.textContent='已添加的模型';
+      var modelsActions=document.createElement('div'); modelsActions.className='probe-row';
+      var fetchButton=document.createElement('button'); fetchButton.type='button'; fetchButton.className='btn line-btn';
+      fetchButton.dataset.action='provider-fetch'; fetchButton.disabled=!!p.fetching; fetchButton.textContent=p.fetching?'正在获取模型…':'获取模型';
+      fetchButton.addEventListener('click',function(){
+        if(p.fetching){ return; }
+        p.fetchError=''; p.fetchMessage=''; p.fetchCandidates=null;
+        var endpoint=(p.endpoint||'').trim(), key=(p.api_key||'').trim();
+        if(!(endpoint.indexOf('http://')===0||endpoint.indexOf('https://')===0)){ p.fetchError='请填写以 http:// 或 https:// 开头的 API 端点。'; renderProviderCards(); return; }
+        if(!key){ p.fetchError='请先填写 API Key。'; renderProviderCards(); return; }
+        pendingFetches[p.id]={endpoint:p.endpoint,api_key:p.api_key};
+        p.fetching=true; renderProviderCards();
+        post({kind:'provider-fetch',page_token:providerPageToken,provider_id:p.id,endpoint:p.endpoint,api_key:p.api_key});
+      });
+      modelsActions.append(fetchButton);
+      modelsHead.append(modelsTitle,modelsActions);
+      modelsBlock.append(modelsHead);
+      if(p.fetchError||p.fetchMessage){
+        var fetchStatus=document.createElement('p'); fetchStatus.className='status provider-status'+(p.fetchError?' error':'');
+        fetchStatus.setAttribute('role','status'); fetchStatus.textContent=p.fetchError||p.fetchMessage; modelsBlock.append(fetchStatus);
+      }
+      if(!p.models.length){
+        var none=document.createElement('p'); none.className='provider-empty';
+        none.textContent='尚未添加模型。点击「获取模型」从供应商拉取模型列表。'; modelsBlock.append(none);
+      } else {
+        var list=document.createElement('div'); list.className='provider-models-list';
+        p.models.forEach(function(m){
+          var modelRow=document.createElement('div'); modelRow.className='provider-model-row';
+          var modelName=document.createElement('span'); modelName.className='provider-model-name'; modelName.textContent=m.id; modelName.title=m.id;
+          var removeModel=document.createElement('button'); removeModel.type='button'; removeModel.className='btn subtle';
+          removeModel.dataset.action='model-delete'; removeModel.textContent='删除';
+          removeModel.addEventListener('click',function(){
+            var index=p.models.indexOf(m); if(index>=0){ p.models.splice(index,1); }
+            if(!p.models.length&&draft.default_model&&draft.default_model.provider_id===p.id){ draft.default_model=null; }
+            repairDefault();
+            if(totalModels()===0){ draft.default_model=null; setModelStatus('已删除最后一个模型，请添加模型或供应商。',''); }
+            renderProviderPage();
+          });
+          modelRow.append(modelName,removeModel); list.append(modelRow);
+        });
+        modelsBlock.append(list);
+      }
+      card.append(modelsBlock);
+
+      if(isEditing){
+        var editor=document.createElement('div'); editor.className='provider-editor';
+        var nameRow=document.createElement('div'); nameRow.className='field';
+        var nameLabel=document.createElement('div'); nameLabel.textContent='供应商名称';
+        var nameControl=document.createElement('div');
+        var nameInput=document.createElement('input'); nameInput.type='text'; nameInput.dataset.providerField='name';
+        nameInput.value=p.name||''; nameInput.placeholder='例如：主网关'; nameInput.setAttribute('aria-label','供应商名称');
+        nameInput.addEventListener('input',function(){ p.name=nameInput.value; title.textContent=p.name||'未命名供应商'; renderDefaultSelect(); });
+        nameControl.append(nameInput); nameRow.append(nameLabel,nameControl); editor.append(nameRow);
+
+        var endpointRow=document.createElement('div'); endpointRow.className='field';
+        var endpointLabel=document.createElement('div'); endpointLabel.textContent='API 端点';
+        var endpointControl=document.createElement('div');
+        var endpointInput=document.createElement('input'); endpointInput.type='url'; endpointInput.value=p.endpoint||'';
+        endpointInput.placeholder='https://api.example.com/v1'; endpointInput.setAttribute('aria-label','API 端点');
+        endpointInput.addEventListener('input',function(){ p.endpoint=endpointInput.value; sub.textContent=providerSummaryText(p); renderDefaultSelect(); });
+        endpointControl.append(endpointInput); endpointRow.append(endpointLabel,endpointControl); editor.append(endpointRow);
+
+        var keyRow=document.createElement('div'); keyRow.className='field';
+        var keyLabel=document.createElement('div'); keyLabel.textContent='API Key';
+        var keyControl=document.createElement('div'); keyControl.className='field-control';
+        var keyInput=document.createElement('input'); keyInput.type=revealed[p.id]?'text':'password'; keyInput.value=p.api_key||'';
+        keyInput.placeholder='sk-...'; keyInput.spellcheck=false; keyInput.autocomplete='new-password'; keyInput.setAttribute('aria-label','API Key');
+        keyInput.addEventListener('input',function(){ p.api_key=keyInput.value; sub.textContent=providerSummaryText(p); });
+        var revealKey=document.createElement('button'); revealKey.type='button'; revealKey.className='btn line-btn'; revealKey.textContent=revealed[p.id]?'隐藏':'显示';
+        revealKey.addEventListener('click',function(){ revealed[p.id]=!revealed[p.id]; renderProviderCards(); });
+        keyControl.append(keyInput,revealKey); keyRow.append(keyLabel,keyControl); editor.append(keyRow);
+        card.append(editor);
+      }
+      host.append(card);
+    });
+  }
+  function renderProviderPage(){ renderProviderCards(); renderDefaultSelect(); }
+  function closePicker(){
+    var current=picker;
+    picker=null;
+    if(current){
+      var p=providerById(current.providerId);
+      if(p){ p.fetchCandidates=null; }
+    }
+    if(pickerDialog&&pickerDialog.open){ pickerDialog.close(); }
+  }
+  function visiblePickerItems(){
+    if(!picker){ return []; }
+    var query=picker.query.trim().toLowerCase();
+    if(!query){ return picker.items; }
+    return picker.items.filter(function(id){ return id.toLowerCase().indexOf(query)>=0; });
+  }
+  function selectedPickerCount(){
+    if(!picker){ return 0; }
+    var selected=0;
+    picker.items.forEach(function(id){ if(picker.selected[id]){ selected++; } });
+    return selected;
+  }
+  function updatePickerFooter(items){
+    if(!picker){ return; }
+    var visible=items||visiblePickerItems();
+    var total=picker.items.length, selected=selectedPickerCount();
+    pickerCount.textContent='已选 '+selected+' / '+total+(visible.length!==total?'（当前显示 '+visible.length+' 个）':'');
+    pickerAll.textContent='全选（当前 '+visible.length+' 个）';
+    pickerInvert.textContent='反选（当前 '+visible.length+' 个）';
+    pickerAll.disabled=visible.length===0;
+    pickerInvert.disabled=visible.length===0;
+    pickerAdd.disabled=selected===0;
+    pickerAdd.textContent=selected>0?'添加 '+selected+' 个':'添加';
+  }
+  function renderPickerList(resetScroll){
+    if(!picker){ return; }
+    var scroll=pickerList.scrollTop;
+    pickerList.textContent='';
+    var items=visiblePickerItems();
+    items.forEach(function(id){
+      var label=document.createElement('label'); label.className='model-option';
+      label.dataset.modelId=id;
+      var wrap=document.createElement('span'); wrap.className='check-wrap';
+      var checkbox=document.createElement('input'); checkbox.type='checkbox'; checkbox.checked=!!picker.selected[id];
+      checkbox.addEventListener('change',function(){
+        if(!picker){ return; }
+        picker.selected[id]=checkbox.checked;
+        label.classList.toggle('is-selected',checkbox.checked);
+        updatePickerFooter();
+      });
+      wrap.append(checkbox,createCheckIcon());
+      var text=document.createElement('span'); text.className='model-option-name'; text.textContent=id; text.title=id;
+      label.append(wrap,text); pickerList.append(label);
+    });
+    pickerEmpty.hidden=items.length>0;
+    pickerEmpty.textContent=picker.query.trim()?'没有匹配的模型。':'没有可添加的模型。';
+    if(resetScroll){ pickerList.scrollTop=0; } else { pickerList.scrollTop=scroll; }
+    updatePickerFooter(items);
+  }
+  function openPicker(providerId){
+    var p=providerById(providerId);
+    if(!p||!Array.isArray(p.fetchCandidates)||!p.fetchCandidates.length){ return; }
+    if(!pickerDialog){ return; }
+    var existing=Object.create(null); p.models.forEach(function(m){ existing[m.id]=true; });
+    var seen=Object.create(null), items=[];
+    p.fetchCandidates.forEach(function(id){
+      if(typeof id!=='string'||!id||existing[id]||seen[id]){ return; }
+      seen[id]=true; items.push(id);
+    });
+    if(!items.length){ p.fetchMessage='接口返回的模型都已添加。'; p.fetchCandidates=null; renderProviderCards(); return; }
+    picker={providerId:providerId, items:items, selected:Object.create(null), query:''};
+    pickerTitle.textContent='为「'+(p.name||'未命名供应商')+'」选择模型';
+    pickerContext.textContent='共 '+items.length+' 个可添加的模型；已添加的模型不会显示在这里。';
+    pickerSearch.value='';
+    renderPickerList(true);
+    if(!pickerDialog.open){ pickerDialog.showModal(); }
+    pickerSearch.focus();
+  }
+  function confirmPicker(){
+    if(!picker){ return; }
+    var p=providerById(picker.providerId);
+    if(!p){ closePicker(); return; }
+    var added=[], now=Date.now(), offset=0;
+    picker.items.forEach(function(id){
+      if(!picker.selected[id]){ return; }
+      if(p.models.some(function(m){ return m.id===id; })){ return; }
+      added.push(id); p.models.push({id:id, added_at:now+offset++});
+    });
+    var providerId=p.id;
+    closePicker();
+    p.fetchError=''; p.fetchMessage='';
+    if(!modelExists(draft.default_model)&&added.length){ draft.default_model={provider_id:providerId,model_id:added[0]}; }
+    renderProviderPage();
+  }
+  window.onProviderModels=function(payload){
+    if(!payload){ return; }
+    var id=payload.provider_id;
+    var p=providerById(id), request=pendingFetches[id];
+    if(!p||!request){ return; }
+    delete pendingFetches[id];
+    p.fetching=false;
+    if(!providerSnapshotMatches(p,request)){ renderProviderCards(); return; }
+    if(payload.ok){
+      p.fetchError='';
+      var raw=Array.isArray(payload.models)?payload.models.slice():[];
+      var seen=Object.create(null); p.models.forEach(function(m){ seen[m.id]=true; });
+      var selectable=[];
+      raw.forEach(function(modelId){
+        if(typeof modelId!=='string'||!modelId.trim()||seen[modelId]){ return; }
+        seen[modelId]=true; selectable.push(modelId);
+      });
+      p.fetchCandidates=selectable;
+      p.fetchMessage=selectable.length?'':(raw.length?'接口返回的模型都已添加。':'接口返回了空的模型列表。');
+      renderProviderCards();
+      if(selectable.length){ openPicker(id); }
+    } else {
+      p.fetchCandidates=null; p.fetchError=payload.error||'获取模型列表失败。'; p.fetchMessage='';
+      renderProviderCards();
+    }
+  };
+  window.applyProviderSettings=function(payload){
+    if(!payload){ return; }
+    closePicker();
+    var next={providers:clone(payload.providers||[]),default_model:payload.default_model?{provider_id:payload.default_model.provider_id,model_id:payload.default_model.model_id}:null};
+    var nextBaseline=JSON.stringify({providers:next.providers,default_model:next.default_model});
+    if(hasUnsavedDraft()){
+      providerBaseline=nextBaseline;
+      window.setStatus('model','','设置已在后台更新；当前页有未保存修改，保存将以当前页为准。');
+      return;
+    }
+    providerBaseline=nextBaseline;
+    draft=next;
+    renderProviderPage();
+  };
+  window.providerDraftSaved=function(payload){
+    if(!payload){ return; }
+    closePicker();
+    draft={providers:clone(payload.providers||[]),default_model:payload.default_model?{provider_id:payload.default_model.provider_id,model_id:payload.default_model.model_id}:null};
+    providerBaseline=providerDraftString();
+    renderProviderPage();
+  };
+  (function initProviders(){
+    var initial={page_token:0,providers:[],default_model:null}, failed=false;
+    try{
+      var node=document.getElementById('providers-initial');
+      initial=JSON.parse((node&&node.textContent)||'{}')||{};
+    }catch(error){ failed=true; }
+    draft={providers:clone(initial.providers||[]),default_model:initial.default_model?{provider_id:initial.default_model.provider_id,model_id:initial.default_model.model_id}:null};
+    providerBaseline=providerDraftString();
+    providerPageToken=initial.page_token||0;
+    providerInitialToken=providerPageToken;
+    repairDefault();
+    renderProviderPage();
+    if(failed){ window.setStatus('model','error','供应商配置无法读取，请刷新设置页重试。'); }
+    if(pickerDialog){
+      pickerClose.addEventListener('click',closePicker);
+      pickerCancel.addEventListener('click',closePicker);
+      pickerAdd.addEventListener('click',confirmPicker);
+      pickerAll.addEventListener('click',function(){
+        if(!picker){ return; }
+        visiblePickerItems().forEach(function(id){ picker.selected[id]=true; });
+        renderPickerList(false);
+      });
+      pickerInvert.addEventListener('click',function(){
+        if(!picker){ return; }
+        visiblePickerItems().forEach(function(id){ picker.selected[id]=!picker.selected[id]; });
+        renderPickerList(false);
+      });
+      pickerSearch.addEventListener('input',function(){
+        if(!picker){ return; }
+        picker.query=pickerSearch.value;
+        renderPickerList(true);
+      });
+      pickerDialog.addEventListener('cancel',function(event){ event.preventDefault(); closePicker(); });
+      pickerDialog.addEventListener('click',function(event){ if(event.target===pickerDialog){ closePicker(); } });
+    }
+    var add=document.querySelector('[data-action=provider-add]');
+    if(add){ add.addEventListener('click',function(){
+      var id='p-'+Date.now().toString(16)+'-'+(++providerSeq);
+      draft.providers.push({id:id,name:'',endpoint:'',api_key:'',created_at:Date.now(),models:[]});
+      editing[id]=true; delete revealed[id];
+      renderProviderPage();
+      var host=document.getElementById('provider-cards');
+      var card=host?host.querySelector('[data-provider-id="'+id+'"]'):null;
+      if(card){
+        card.scrollIntoView({block:'nearest'});
+        var nameField=card.querySelector('[data-provider-field="name"]');
+        if(nameField){ nameField.focus(); }
+      }
+    }); }
+    var defaultSelect=document.getElementById('default-model');
+    if(defaultSelect){ defaultSelect.addEventListener('change',function(){
+      var option=defaultOptions[Number(defaultSelect.value)];
+      draft.default_model=option?{provider_id:option.provider_id,model_id:option.model_id}:null;
+      renderDefaultSelect();
+    }); }
+  })();
+
 })();"#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settings_page_fixture() -> SettingsPage<'static> {
+        SettingsPage {
+            providers: &[],
+            default_model: None,
+            page_token: 1,
+            language: "简体中文",
+            source_language: "auto",
+            quick_hotkey: "Alt+Q",
+            restore_minutes: 3,
+            launch_at_login: false,
+            active_hotkey: None,
+            tavily_api_key: "",
+            theme: "system",
+            webdav_state: "{}",
+            update_state: "{}",
+            status: "",
+        }
+    }
 
     #[test]
     fn style_has_an_explicit_light_dark_and_system_color_scheme() {
@@ -2569,7 +3232,7 @@ mod tests {
     #[test]
     fn chat_page_has_every_hook_the_script_uses() {
         let page = chat_page(&ChatPage {
-            model: "deepseek-chat",
+            model_state: "{}",
             history: "<p>今天</p>",
             title: "问个问题",
             conversation: "<p>回答</p>",
@@ -2600,7 +3263,7 @@ mod tests {
         // Windows 检出可能把 CSS 转成 CRLF；断言只关心规则内容，不关心换行符。
         let css = CSS.replace("\r\n", "\n");
         let page = chat_page(&ChatPage {
-            model: "deepseek-chat",
+            model_state: "{}",
             history: "<p>今天</p>",
             title: "问个问题",
             conversation: "<p>回答</p>",
@@ -2624,7 +3287,7 @@ mod tests {
     #[test]
     fn thinking_button_reflects_the_requested_state_in_both_windows() {
         let chat = ChatPage {
-            model: "deepseek-chat",
+            model_state: "{}",
             history: "",
             title: "",
             conversation: "",
@@ -2668,22 +3331,7 @@ mod tests {
             "小窗的思考按钮不应留在标题栏：{small}"
         );
         // 设置页不再有「禁用思考」：思考跟着会话与窗口走。
-        let settings = SettingsPage {
-            endpoint: "https://example.com".into(),
-            api_key: "".into(),
-            model: "m".into(),
-            language: "简体中文".into(),
-            source_language: "自动识别".into(),
-            quick_hotkey: "Alt+Q".into(),
-            restore_minutes: 3,
-            launch_at_login: false,
-            active_hotkey: None,
-            tavily_api_key: "".into(),
-            theme: "system",
-            webdav_state: "".into(),
-            update_state: "".into(),
-            status: "".into(),
-        };
+        let settings = settings_page_fixture();
         let page = settings_page(&settings);
         assert!(!page.contains("quick_disable_thinking"), "{page}");
         assert!(!page.contains("快捷功能禁用思考"), "{page}");
@@ -2692,7 +3340,7 @@ mod tests {
     #[test]
     fn composer_carries_a_compact_permission_select() {
         let chat = ChatPage {
-            model: "deepseek-chat",
+            model_state: "{}",
             history: "",
             title: "",
             conversation: "",
@@ -2739,22 +3387,7 @@ mod tests {
 
     #[test]
     fn settings_page_no_longer_offers_tool_permission() {
-        let page = settings_page(&SettingsPage {
-            endpoint: "https://example.com",
-            api_key: "",
-            model: "m",
-            language: "简体中文",
-            source_language: "自动识别",
-            quick_hotkey: "Alt+Q",
-            restore_minutes: 3,
-            launch_at_login: false,
-            active_hotkey: None,
-            tavily_api_key: "",
-            theme: "system",
-            webdav_state: "",
-            update_state: "",
-            status: "",
-        });
+        let page = settings_page(&settings_page_fixture());
         assert!(!page.contains(r#"data-field="tool_permission""#), "{page}");
         assert!(!page.contains("工具权限"), "{page}");
         assert!(!page.contains("用户审批——每次工具调用都要你允许"), "{page}");
@@ -2780,7 +3413,7 @@ mod tests {
             assert!(page.contains(r#"<textarea id="draft" aria-label="#));
         }
         let chat = chat_page(&ChatPage {
-            model: "",
+            model_state: "{}",
             history: "",
             title: "",
             conversation: "",
@@ -2791,7 +3424,7 @@ mod tests {
 
     #[test]
     fn chat_composers_have_no_network_toggle_but_the_selection_bar_keeps_its_search() {
-        let chat = chat_page(&ChatPage { model: "", history: "", title: "", conversation: "", hint: "" });
+        let chat = chat_page(&ChatPage { model_state: "{}", history: "", title: "", conversation: "", hint: "" });
         let panel = panel_page(&PanelPage { kind: PanelKind::Quick, target: "", pinned: false, conversation: "" });
         for page in [chat, panel] {
             assert!(!page.contains(r#"id="web-search""#), "{page}");
@@ -2915,7 +3548,7 @@ mod tests {
     #[test]
     fn chat_page_escapes_the_title_and_shows_the_hint() {
         let page = chat_page(&ChatPage {
-            model: "<b>m</b>",
+            model_state: "{}",
             history: "",
             title: "<script>x</script>",
             conversation: "",
@@ -2924,7 +3557,6 @@ mod tests {
         assert!(!page.contains("<script>x</script>"), "{page}");
         assert!(page.contains("&lt;script&gt;"), "{page}");
         assert!(page.contains("还没有配置密钥"));
-        assert!(page.contains("&lt;b&gt;m&lt;/b&gt;"));
     }
 
     #[test]
@@ -2995,9 +3627,9 @@ mod tests {
     #[test]
     fn settings_page_has_separate_sync_and_update_actions() {
         let page = settings_page(&SettingsPage {
-            endpoint: "https://api.example.com/v1",
-            api_key: "k",
-            model: "deepseek-chat",
+            providers: &[],
+            default_model: None,
+            page_token: 1,
             language: "简体中文",
             source_language: "auto",
             quick_hotkey: "Ctrl+F1",
@@ -3024,7 +3656,9 @@ mod tests {
             "默认应选中跟随系统"
         );
         assert!(page.contains("data-action=\"save\""));
-        assert!(page.contains("data-field=\"endpoint\""));
+        assert!(page.contains(r#"<select id="default-model""#));
+        assert!(page.contains(r#"data-action="provider-add""#));
+        assert!(!page.contains("data-field=\"endpoint\""));
         assert!(!page.contains("quick_disable_thinking"));
         assert!(!page.contains("快捷功能禁用思考"));
         assert!(page.contains(r#"data-probe="vision""#));
@@ -3053,9 +3687,9 @@ mod tests {
     #[test]
     fn settings_page_marks_the_login_launch_switch_when_it_is_on() {
         let page = settings_page(&SettingsPage {
-            endpoint: "https://api.example.com/v1",
-            api_key: "",
-            model: "deepseek-chat",
+            providers: &[],
+            default_model: None,
+            page_token: 1,
             language: "简体中文",
             source_language: "auto",
             quick_hotkey: "Ctrl+F1",
@@ -3240,5 +3874,295 @@ mod tests {
             !CHAT_SCRIPT.contains("await ") && !SETTINGS_SCRIPT.contains("await "),
             "动效不能把会话或设置状态改成异步"
         );
+    }
+
+    fn model_state_settings(
+        providers: Vec<crate::settings::Provider>,
+        default_model: Option<crate::settings::ModelRef>,
+    ) -> crate::settings::Settings {
+        let mut settings = crate::settings::Settings {
+            providers,
+            default_model,
+            ..crate::settings::Settings::default()
+        };
+        settings.normalize();
+        settings
+    }
+
+    fn provider(id: &str, name: &str, endpoint: &str, models: &[&str]) -> crate::settings::Provider {
+        crate::settings::Provider {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            endpoint: endpoint.to_owned(),
+            api_key: "sk-test".to_owned(),
+            created_at: 1,
+            models: models
+                .iter()
+                .map(|id| crate::settings::ProviderModel {
+                    id: (*id).to_owned(),
+                    added_at: 1,
+                })
+                .collect(),
+        }
+    }
+
+    fn model_ref(provider_id: &str, model_id: &str) -> crate::settings::ModelRef {
+        crate::settings::ModelRef {
+            provider_id: provider_id.to_owned(),
+            model_id: model_id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn model_state_lists_models_with_provider_labels_and_disambiguates_duplicate_names() {
+        let settings = model_state_settings(
+            vec![
+                provider("p-a", "gateway", "https://api.a.com/v1", &["m1"]),
+                provider("p-b", "gateway", "https://api.b.com/v1", &["m1"]),
+            ],
+            Some(model_ref("p-a", "m1")),
+        );
+        let state = model_state(&settings, None);
+        assert_eq!(state.models.len(), 2);
+        assert!(state.models.iter().all(|m| m.label.contains("api.a.com") || m.label.contains("api.b.com")));
+        assert_eq!(state.selected.as_ref().map(|c| (c.provider_id.as_str(), c.model_id.as_str())), Some(("p-a", "m1")));
+        assert!(!state.pinned);
+        assert!(!state.fallback);
+        assert_eq!(state.hint, "");
+
+        let unique = model_state_settings(
+            vec![provider("p-a", "甲", "https://api.a.com/v1", &["m1"])],
+            Some(model_ref("p-a", "m1")),
+        );
+        let state = model_state(&unique, None);
+        assert_eq!(state.models[0].label, "甲 · m1");
+    }
+
+    #[test]
+    fn model_state_pin_selects_it_and_missing_pin_falls_back_to_default_with_hint() {
+        let settings = model_state_settings(
+            vec![
+                provider("p-a", "甲", "https://api.a.com/v1", &["m1"]),
+                provider("p-b", "乙", "https://api.b.com/v1", &["m2"]),
+            ],
+            Some(model_ref("p-a", "m1")),
+        );
+        let pinned = model_state(&settings, Some(&model_ref("p-b", "m2")));
+        assert_eq!(pinned.selected.as_ref().map(|c| (c.provider_id.as_str(), c.model_id.as_str())), Some(("p-b", "m2")));
+        assert!(pinned.pinned);
+        assert!(!pinned.fallback);
+        assert_eq!(pinned.hint, "");
+
+        let missing = model_state(&settings, Some(&model_ref("p-gone", "m-gone")));
+        assert_eq!(missing.selected.as_ref().map(|c| (c.provider_id.as_str(), c.model_id.as_str())), Some(("p-a", "m1")));
+        assert!(!missing.pinned);
+        assert!(missing.fallback);
+        assert_eq!(missing.hint, "本会话所选模型已被删除，当前使用默认模型。");
+    }
+
+    #[test]
+    fn model_state_without_models_has_empty_selection_and_hint() {
+        let settings = model_state_settings(Vec::new(), None);
+        let state = model_state(&settings, None);
+        assert!(state.models.is_empty());
+        assert!(state.selected.is_none());
+        assert!(state.hint.contains("还没有可用的默认模型"));
+
+        let settings = model_state_settings(
+            vec![provider("p-a", "甲", "https://api.a.com/v1", &["m1"])],
+            Some(model_ref("p-a", "m1")),
+        );
+        let missing = model_state(&settings, Some(&model_ref("p-gone", "m-gone")));
+        assert_eq!(missing.hint, "本会话所选模型已被删除，当前使用默认模型。");
+    }
+
+    #[test]
+    fn model_state_json_escapes_html_script_breakout() {
+        let settings = model_state_settings(
+            vec![provider(
+                "p-a",
+                "</script><img src=x onerror=1>",
+                "https://api.a.com/v1",
+                &["a<b>&c"],
+            )],
+            Some(model_ref("p-a", "a<b>&c")),
+        );
+        let json = model_state_json(&settings, None);
+        assert!(!json.contains("</script>"), "{json}");
+        assert!(json.contains("\\u003c/script\\u003e"), "{json}");
+        let state: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(state["models"][0]["model_id"], "a<b>&c");
+    }
+
+    #[test]
+    fn chat_page_has_model_select_and_initial_state_script() {
+        let page = chat_page(&ChatPage {
+            model_state: r#"{"models":[],"selected":null,"pinned":false,"fallback":false,"hint":""}"#,
+            history: "",
+            title: "会话",
+            conversation: "",
+            hint: "",
+        });
+        assert!(page.contains(r#"<select class="model-select" id="model-select""#), "{page}");
+        assert!(!page.contains(r#"id="model""#), "{page}");
+        assert!(!page.contains("window.setModel("), "{page}");
+        assert!(page.contains(r#"<script type="application/json" id="model-initial">"#), "{page}");
+        assert!(page.contains("window.setModelState=function"), "{page}");
+    }
+
+    #[test]
+    fn chat_script_posts_model_choice_and_disables_while_running() {
+        assert!(CHAT_SCRIPT.contains("post({kind:'model',provider_id:"), "{}", "CHAT_SCRIPT 必须提交模型选择");
+        assert!(CHAT_SCRIPT.contains("modelSelect.disabled=running"), "{}", "生成中必须禁用模型下拉");
+        assert!(CHAT_SCRIPT.contains("document.getElementById('model-initial')"));
+    }
+
+    #[test]
+    fn settings_page_renders_provider_management_and_default_model_select() {
+        let page = settings_page(&settings_page_fixture());
+        assert!(page.contains(r#"<select id="default-model""#), "{page}");
+        assert!(page.contains(r#"data-action="provider-add""#), "{page}");
+        assert!(page.contains(r#"id="provider-cards""#), "{page}");
+        assert!(page.contains(r#"id="providers-initial""#), "{page}");
+        assert!(!page.contains(r#"data-field="endpoint""#));
+        assert!(!page.contains(r#"data-field="model""#));
+        assert!(page.contains(r#"data-probe="model""#));
+        assert!(page.contains(r#"data-probe="vision""#));
+    }
+
+    #[test]
+    fn provider_settings_reuse_global_components() {
+        let page = settings_page(&settings_page_fixture());
+        assert!(page.contains(r#"<label class="field"><div>默认模型<small>"#), "{page}");
+        assert!(page.contains(r#"<span class="select-wrap"><select id="default-model""#), "{page}");
+        assert!(!page.contains(r#"class="hint""#), "{page}");
+        for class in ["settings-section", "field", "field-control", "probe-row", "settings-info", "check-wrap"] {
+            assert!(SETTINGS_SCRIPT.contains(class), "供应商界面应复用全局 {class}");
+        }
+        for legacy in ["provider-card", "provider-toolbar", "provider-field", "provider-actions", "candidate-row", "model-row", "model-id", "provider-error", "provider-fetch-result", "provider-models"] {
+            assert!(!SETTINGS_SCRIPT.contains(&format!("className='{legacy}'")), "供应商界面不应保留自定义 {legacy}");
+            assert!(!CSS.contains(&format!(".{legacy} ")) && !CSS.contains(&format!(".{legacy}{{")), "全局样式不应保留自定义 .{legacy}");
+        }
+    }
+
+    #[test]
+    fn settings_page_embeds_initial_draft_json_escaped() {
+        use crate::settings::{Provider, ProviderModel};
+        let mut settings = Settings::default();
+        settings.providers = vec![Provider {
+            id: "p-1".to_owned(),
+            name: "</script><img src=x onerror=1>".to_owned(),
+            endpoint: "https://a/v1".to_owned(),
+            api_key: "k".to_owned(),
+            created_at: 1,
+            models: vec![ProviderModel { id: "a<b>&c".to_owned(), added_at: 1 }],
+        }];
+        settings.default_model = Some(ModelRef {
+            provider_id: "p-1".to_owned(),
+            model_id: "a<b>&c".to_owned(),
+        });
+        settings.normalize();
+        let page = settings_page(&SettingsPage {
+            providers: &settings.providers,
+            default_model: settings.default_model.as_ref(),
+            page_token: 7,
+            ..settings_page_fixture()
+        });
+        assert!(!page.contains("</script><img"), "{page}");
+        assert!(page.contains("\\u003c/script\\u003e"), "{page}");
+        let marker = r#"<script type="application/json" id="providers-initial">"#;
+        let start = page.find(marker).expect("缺少供应商初始 JSON") + marker.len();
+        let end = start + page[start..].find("</script>").expect("初始 JSON 未闭合");
+        let parsed: serde_json::Value = serde_json::from_str(&page[start..end]).unwrap();
+        assert_eq!(parsed["page_token"], 7);
+        assert_eq!(parsed["default_model"], serde_json::json!({"provider_id":"p-1","model_id":"a<b>&c"}));
+        assert_eq!(parsed["providers"][0]["name"], "</script><img src=x onerror=1>");
+        assert_eq!(parsed["providers"][0]["models"][0]["id"], "a<b>&c");
+    }
+
+    #[test]
+    fn settings_script_handles_provider_cards_candidates_and_result_callback() {
+        assert!(SETTINGS_SCRIPT.contains("window.onProviderModels=function"), "{}", "缺少模型拉取回调");
+        assert!(SETTINGS_SCRIPT.contains("'provider-fetch'"), "{}", "缺少 provider-fetch 提交");
+        assert!(SETTINGS_SCRIPT.contains("picker-add") && SETTINGS_SCRIPT.contains("confirmPicker"), "{}", "缺少模型选择弹窗的添加操作");
+        assert!(SETTINGS_SCRIPT.contains("post({kind:'provider-fetch'"), "{}", "缺少模型拉取请求");
+        assert!(SETTINGS_SCRIPT.contains("window.applyProviderSettings=function"), "{}", "缺少后台更新应用");
+        assert!(SETTINGS_SCRIPT.contains("provider-add") && SETTINGS_SCRIPT.contains("model-delete"), "{}", "缺少供应商/模型操作");
+    }
+
+    #[test]
+    fn provider_model_picker_is_dialog_not_inline_candidate_wall() {
+        let page = settings_page(&settings_page_fixture());
+        for needle in [
+            r#"<dialog class="confirm-dialog model-picker" id="model-picker""#,
+            r#"id="picker-search""#,
+            r#"id="picker-list""#,
+            r#"id="picker-count""#,
+            r#"id="picker-add""#,
+            r#"id="picker-cancel""#,
+            r#"id="picker-all""#,
+            r#"id="picker-invert""#,
+        ] {
+            assert!(page.contains(needle), "缺少 {needle}");
+        }
+        for js in [
+            "function openPicker(providerId)",
+            "function renderPickerList(resetScroll)",
+            "function confirmPicker()",
+            "window.onProviderModels=function",
+            "picker.items.forEach(function(id)",
+            "existing[id]",
+            "visiblePickerItems()",
+            "providerSummaryText(p)",
+            "className='settings-section provider-card'",
+            "provider-editor",
+            "provider-models-list",
+        ] {
+            assert!(SETTINGS_SCRIPT.contains(js), "缺少 {js}");
+        }
+        assert!(!SETTINGS_SCRIPT.contains("p.selectedCandidates"), "选择状态应属于弹窗，不写入供应商草稿");
+        assert!(SETTINGS_SCRIPT.contains("pickerDialog.showModal()"), "候选应通过模态对话框展示");
+        assert!(!SETTINGS_SCRIPT.contains("className='candidate-row'"), "候选不应回退为内联列表");
+        assert!(CSS.contains(".model-picker-list {"), "缺少弹窗列表全局组件样式");
+        assert!(CSS.contains("max-height: min(46vh, 420px)"), "弹窗列表应有界滚动");
+        assert!(CSS.contains("grid-template-columns: repeat(2, minmax(0, 1fr))"), "候选应为两列网格");
+        assert!(CSS.contains(".provider-summary {") && CSS.contains(".provider-models-list {"), "缺少供应商摘要/已添加模型全局组件样式");
+        assert!(page.contains(r#"class="btn soft" type="button" data-action="provider-add""#), "添加供应商应为次要按钮");
+    }
+
+    #[test]
+    fn settings_script_posts_full_draft_on_save_and_probe() {
+        assert!(SETTINGS_SCRIPT.contains("if(name==='save'||name==='probe')"));
+        assert!(SETTINGS_SCRIPT.contains("kind:name"));
+        assert!(SETTINGS_SCRIPT.contains("fields.probe=action.dataset.probe"));
+        assert!(SETTINGS_SCRIPT.contains("fields.providers=payload.providers"));
+        assert!(SETTINGS_SCRIPT.contains("fields.default_model=payload.default_model"));
+        assert!(!SETTINGS_SCRIPT.contains("page_token=pageToken"), "检测请求不能引用已不存在的 pageToken，否则点击会在发消息前抛 ReferenceError。");
+        assert!(SETTINGS_SCRIPT.contains("window.setProbeStatus"));
+        assert!(SETTINGS_SCRIPT.contains("window.setStatus"));
+    }
+
+    #[test]
+    fn settings_script_commits_draft_after_successful_save() {
+        assert!(SETTINGS_SCRIPT.contains("window.providerDraftSaved=function"));
+    }
+
+    #[test]
+    fn settings_script_discards_results_when_provider_fields_changed() {
+        assert!(SETTINGS_SCRIPT.contains("pendingFetches"));
+        assert!(SETTINGS_SCRIPT.contains("providerSnapshotMatches"));
+        assert!(SETTINGS_SCRIPT.contains("p.endpoint===request.endpoint"));
+    }
+
+    #[test]
+    fn settings_script_uses_text_content_not_unescaped_html() {
+        assert!(!SETTINGS_SCRIPT.contains("innerHTML"), "设置页脚本不应使用 innerHTML");
+        assert!(SETTINGS_SCRIPT.contains("textContent"));
+    }
+
+    #[test]
+    fn settings_script_marks_unsaved_draft_when_background_settings_arrive() {
+        assert!(SETTINGS_SCRIPT.contains("hasUnsavedDraft"));
+        assert!(SETTINGS_SCRIPT.contains("设置已在后台更新；当前页有未保存修改，保存将以当前页为准。"));
     }
 }

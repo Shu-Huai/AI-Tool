@@ -8,6 +8,7 @@
 //! 所以字段只增不改，旧版本读到不认识的键要能继续工作。
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,183 @@ pub const DEFAULT_RESTORE_MINUTES: u32 = 3;
 /// 写进配置里的默认端点。用户可以在 JSON 里改。
 const DEFAULT_ENDPOINT: &str = "https://api.commandcode.ai/provider/v1";
 const DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash";
+const DEFAULT_PROVIDER_ID: &str = "default";
+const DEFAULT_PROVIDER_NAME: &str = "默认供应商";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderModel {
+    pub id: String,
+    pub added_at: u64,
+}
+
+impl Default for ProviderModel {
+    fn default() -> Self {
+        Self { id: String::new(), added_at: 0 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Provider {
+    pub id: String,
+    pub name: String,
+    pub endpoint: String,
+    pub api_key: String,
+    pub created_at: u64,
+    #[serde(default, with = "model_map")]
+    pub models: Vec<ProviderModel>,
+}
+
+impl Default for Provider {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            endpoint: String::new(),
+            api_key: String::new(),
+            created_at: 0,
+            models: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRef {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+impl Serialize for ModelRef {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        (&self.provider_id, &self.model_id).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let (provider_id, model_id) = <(String, String)>::deserialize(deserializer)?;
+        Ok(Self { provider_id, model_id })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedModel {
+    pub selection: ModelRef,
+    pub provider_name: String,
+    pub endpoint: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+impl ResolvedModel {
+    /// 只覆盖请求使用的三个镜像字段，其他设置原样保留。
+    pub fn apply(&self, settings: &mut Settings) {
+        settings.endpoint = self.endpoint.clone();
+        settings.api_key = self.api_key.clone();
+        settings.model = self.model.clone();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveError {
+    PinnedGone,
+    NoDefault,
+    Unusable(String),
+}
+
+impl ResolveError {
+    pub fn message(&self) -> String {
+        match self {
+            ResolveError::PinnedGone => "所选模型已不存在，请重新选择模型。".to_owned(),
+            ResolveError::NoDefault => {
+                "还没有可用的默认模型：请到设置里添加供应商、获取模型并选择默认模型。".to_owned()
+            }
+            ResolveError::Unusable(text) => text.clone(),
+        }
+    }
+}
+
+impl Provider {
+    pub fn unusable_reason(&self) -> Option<String> {
+        let name = if self.name.trim().is_empty() {
+            "未命名供应商"
+        } else {
+            self.name.trim()
+        };
+        let endpoint = self.endpoint.trim();
+        if endpoint.is_empty() || !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+            return Some(format!("供应商「{name}」的 API 端点是空的或格式不对。"));
+        }
+        if self.api_key.trim().is_empty() {
+            return Some(format!("供应商「{name}」还没有填写 API Key。"));
+        }
+        None
+    }
+
+}
+
+mod model_map {
+    use super::ProviderModel;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S>(models: &Vec<ProviderModel>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let map: BTreeMap<&str, &ProviderModel> = models.iter().map(|model| (model.id.as_str(), model)).collect();
+        map.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<ProviderModel>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let map = BTreeMap::<String, ProviderModel>::deserialize(deserializer)?;
+        Ok(map
+            .into_iter()
+            .map(|(id, mut model)| {
+                model.id = id;
+                model
+            })
+            .collect())
+    }
+}
+
+mod provider_map {
+    use super::Provider;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S>(providers: &Vec<Provider>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let map: BTreeMap<&str, &Provider> = providers.iter().map(|provider| (provider.id.as_str(), provider)).collect();
+        map.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<Provider>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let map = BTreeMap::<String, Provider>::deserialize(deserializer)?;
+        Ok(map
+            .into_iter()
+            .map(|(id, mut provider)| {
+                provider.id = id;
+                provider
+            })
+            .collect())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,6 +208,14 @@ pub struct Settings {
     pub api_key: String,
     /// 模型标识，原样透传给网关。
     pub model: String,
+    /// 全部模型供应商；JSON 里是供应商 id 索引的对象。
+    #[serde(default, with = "provider_map")]
+    pub providers: Vec<Provider>,
+    /// 默认模型；JSON 里是 `[provider_id, model_id]` 两元素数组或 null。
+    pub default_model: Option<ModelRef>,
+    /// 未来版本写入的未知顶层键，原样保留。
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
     /// 翻译的目标语言，写进提示词。
     pub language: String,
     pub source_language: String,
@@ -55,11 +241,28 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
+        let provider = Provider {
+            id: DEFAULT_PROVIDER_ID.to_owned(),
+            name: DEFAULT_PROVIDER_NAME.to_owned(),
+            endpoint: DEFAULT_ENDPOINT.to_owned(),
+            api_key: String::new(),
+            created_at: 0,
+            models: vec![ProviderModel {
+                id: DEFAULT_MODEL.to_owned(),
+                added_at: 0,
+            }],
+        };
         Settings {
             schema: SCHEMA,
             endpoint: DEFAULT_ENDPOINT.to_owned(),
             api_key: String::new(),
             model: DEFAULT_MODEL.to_owned(),
+            providers: vec![provider],
+            default_model: Some(ModelRef {
+                provider_id: DEFAULT_PROVIDER_ID.to_owned(),
+                model_id: DEFAULT_MODEL.to_owned(),
+            }),
+            extra: BTreeMap::new(),
             language: "auto".to_owned(),
             source_language: "auto".to_owned(),
             quick_hotkey: crate::hotkey::DEFAULT.to_owned(),
@@ -202,6 +405,19 @@ impl Settings {
         Settings::load_from(&Settings::path())
     }
 
+    /// 反序列化设置：旧格式先迁移成供应商/模型形状，再规范化。
+    pub fn from_value(value: serde_json::Value) -> Result<Settings, serde_json::Error> {
+        let mut value = value;
+        if let Some(object) = value.as_object_mut() {
+            // 已退役的旧键不再写回文件；其余未知键保留在 extra 里。
+            object.remove("tool_permission");
+        }
+        upgrade_providers(&mut value);
+        let mut settings: Settings = serde_json::from_value(value)?;
+        settings.normalize();
+        Ok(settings)
+    }
+
     pub fn load_from(path: &Path) -> io::Result<Settings> {
         match fs::read(path) {
             Ok(bytes) => {
@@ -213,7 +429,7 @@ impl Settings {
                 };
                 let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(invalid)?;
                 upgrade_restore_units(&mut value);
-                serde_json::from_value(value).map_err(invalid)
+                Settings::from_value(value).map_err(invalid)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let settings = Settings::default();
@@ -230,7 +446,9 @@ impl Settings {
                 fs::create_dir_all(parent)?;
             }
         }
-        let mut text = serde_json::to_vec_pretty(self)
+        let mut normalized = self.clone();
+        normalized.normalize();
+        let mut text = serde_json::to_vec_pretty(&normalized)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
         text.push(b'\n');
         write_atomic(path, &text)
@@ -238,7 +456,142 @@ impl Settings {
 
     /// 真正发请求用；没配密钥就不要发，直接在界面上说清楚。
     pub fn is_configured(&self) -> bool {
-        !self.api_key.trim().is_empty() && !self.endpoint.trim().is_empty()
+        self.resolve_model(None).is_ok()
+    }
+
+    /// 解析一次请求要用的供应商与模型；指定模型失效与可用性问题返回不同错误。
+    pub fn resolve_model(&self, pinned: Option<&ModelRef>) -> Result<ResolvedModel, ResolveError> {
+        let selection = match pinned {
+            Some(selection) => {
+                if !self.contains_model(selection) {
+                    return Err(ResolveError::PinnedGone);
+                }
+                selection.clone()
+            }
+            None => {
+                let selection = self.default_model.clone().ok_or(ResolveError::NoDefault)?;
+                if !self.contains_model(&selection) {
+                    return Err(ResolveError::NoDefault);
+                }
+                selection
+            }
+        };
+        let provider = self
+            .providers
+            .iter()
+            .find(|provider| provider.id == selection.provider_id)
+            .ok_or(ResolveError::NoDefault)?;
+        if let Some(reason) = provider.unusable_reason() {
+            return Err(ResolveError::Unusable(reason));
+        }
+        Ok(ResolvedModel {
+            selection: selection.clone(),
+            provider_name: provider.name.clone(),
+            endpoint: provider.endpoint.clone(),
+            api_key: provider.api_key.clone(),
+            model: selection.model_id,
+        })
+    }
+
+    /// 为一次请求准备有效设置；仅当指定模型已不存在时清除它并回退默认模型。
+    pub fn prepare_request(&self, pinned: Option<&ModelRef>) -> Result<(Settings, bool), ResolveError> {
+        match self.resolve_model(pinned) {
+            Ok(resolved) => {
+                let mut effective = self.clone();
+                resolved.apply(&mut effective);
+                Ok((effective, false))
+            }
+            Err(ResolveError::PinnedGone) if pinned.is_some() => {
+                let resolved = self.resolve_model(None)?;
+                let mut effective = self.clone();
+                resolved.apply(&mut effective);
+                Ok((effective, true))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 清理并排序供应商/模型，修复无效默认模型，再刷新旧字段镜像。
+    pub fn normalize(&mut self) {
+        for provider in &mut self.providers {
+            provider.id = provider.id.trim().to_owned();
+            provider.name = provider.name.trim().to_owned();
+            provider.endpoint = provider.endpoint.trim().to_owned();
+            provider.api_key = provider.api_key.trim().to_owned();
+            for model in &mut provider.models {
+                model.id = model.id.trim().to_owned();
+            }
+        }
+        self.providers.retain(|provider| !provider.id.is_empty());
+        for provider in &mut self.providers {
+            provider.models.retain(|model| !model.id.is_empty());
+            provider.models.sort_by(|a, b| {
+                a.added_at
+                    .cmp(&b.added_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let mut seen = BTreeSet::new();
+            provider.models.retain(|model| seen.insert(model.id.clone()));
+            if provider.name.is_empty() {
+                provider.name = "未命名供应商".to_owned();
+            }
+        }
+        self.providers.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut seen_providers = BTreeSet::new();
+        self.providers
+            .retain(|provider| seen_providers.insert(provider.id.clone()));
+
+        let valid_default = self
+            .default_model
+            .as_ref()
+            .is_some_and(|selection| self.contains_model(selection));
+        if !valid_default {
+            self.default_model = self.providers.iter().find_map(|provider| {
+                provider.models.first().map(|model| ModelRef {
+                    provider_id: provider.id.clone(),
+                    model_id: model.id.clone(),
+                })
+            });
+        }
+        self.refresh_legacy_mirror();
+    }
+
+    /// 把默认模型对应的端点和密钥写回旧版扁平字段，供旧版本读取。
+    pub fn refresh_legacy_mirror(&mut self) {
+        self.endpoint.clear();
+        self.api_key.clear();
+        self.model.clear();
+        let Some(selection) = &self.default_model else {
+            return;
+        };
+        let Some(provider) = self
+            .providers
+            .iter()
+            .find(|provider| provider.id == selection.provider_id)
+        else {
+            return;
+        };
+        let Some(model) = provider
+            .models
+            .iter()
+            .find(|model| model.id == selection.model_id)
+        else {
+            return;
+        };
+        self.endpoint = provider.endpoint.clone();
+        self.api_key = provider.api_key.clone();
+        self.model = model.id.clone();
+    }
+
+    pub fn contains_model(&self, selection: &ModelRef) -> bool {
+        self.providers.iter().any(|provider| {
+            provider.id == selection.provider_id
+                && provider.models.iter().any(|model| model.id == selection.model_id)
+        })
     }
 
     pub fn search_configured(&self) -> bool {
@@ -264,6 +617,56 @@ fn upgrade_restore_units(value: &mut serde_json::Value) {
     };
     let minutes = serde_json::Value::from(seconds.div_ceil(60));
     object.insert("restore_minutes".to_owned(), minutes);
+}
+
+/// 旧版只有一组 endpoint/api_key/model；迁移成唯一默认供应商，并固定 id 与时间戳。
+fn upgrade_providers(value: &mut serde_json::Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    if object.contains_key("providers") {
+        return;
+    }
+    let endpoint = object
+        .get("endpoint")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(DEFAULT_ENDPOINT)
+        .trim()
+        .to_owned();
+    let api_key = object
+        .get("api_key")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let model = object
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(DEFAULT_MODEL)
+        .trim()
+        .to_owned();
+    let mut models = serde_json::Map::new();
+    let default_model = if model.is_empty() {
+        serde_json::Value::Null
+    } else {
+        models.insert(
+            model.clone(),
+            serde_json::json!({"id": model, "added_at": 0}),
+        );
+        serde_json::json!(["default", model])
+    };
+    let provider = serde_json::json!({
+        "id": DEFAULT_PROVIDER_ID,
+        "name": DEFAULT_PROVIDER_NAME,
+        "endpoint": endpoint,
+        "api_key": api_key,
+        "created_at": 0,
+        "models": models,
+    });
+    let mut providers = serde_json::Map::new();
+    providers.insert(DEFAULT_PROVIDER_ID.to_owned(), provider);
+    object.insert("providers".to_owned(), serde_json::Value::Object(providers));
+    object.insert("default_model".to_owned(), default_model);
 }
 
 #[cfg(test)]
@@ -359,6 +762,298 @@ mod tests {
         dir
     }
 
+    fn sample_two_providers() -> Settings {
+        let mut settings = Settings::default();
+        settings.providers = vec![
+            Provider {
+                id: "p-1".to_owned(),
+                name: "commandcode".to_owned(),
+                endpoint: "https://api.example.com/v1".to_owned(),
+                api_key: "sk-test".to_owned(),
+                created_at: 10,
+                models: vec![
+                    ProviderModel { id: "deepseek/v4".to_owned(), added_at: 10 },
+                    ProviderModel { id: "second".to_owned(), added_at: 20 },
+                ],
+            },
+            Provider {
+                id: "p-2".to_owned(),
+                name: "备用".to_owned(),
+                endpoint: "https://api.second.com/v1".to_owned(),
+                api_key: "sk-second".to_owned(),
+                created_at: 20,
+                models: vec![ProviderModel { id: "other".to_owned(), added_at: 30 }],
+            },
+        ];
+        settings.default_model = Some(ModelRef {
+            provider_id: "p-1".to_owned(),
+            model_id: "deepseek/v4".to_owned(),
+        });
+        settings.normalize();
+        settings
+    }
+
+    #[test]
+    fn providers_and_models_serialize_as_id_keyed_maps_and_default_as_pair() {
+        let s = sample_two_providers();
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v["providers"].is_object());
+        assert!(v["providers"]["p-1"]["models"].is_object());
+        assert_eq!(v["providers"]["p-1"]["models"]["deepseek/v4"]["id"], "deepseek/v4");
+        assert_eq!(v["default_model"], serde_json::json!(["p-1", "deepseek/v4"]));
+        let back: Settings = serde_json::from_value(v).unwrap();
+        assert_eq!(back.providers, s.providers);
+        assert_eq!(back.default_model, s.default_model);
+    }
+
+    #[test]
+    fn old_settings_migrate_to_default_provider_with_fixed_id_and_zero_times() {
+        let old = serde_json::json!({"schema":1,"endpoint":"https://x/v1","api_key":"k","model":"m"});
+        let s = Settings::from_value(old).unwrap();
+        assert_eq!(s.providers.len(), 1);
+        assert_eq!(s.providers[0].id, "default");
+        assert_eq!(s.providers[0].name, "默认供应商");
+        assert_eq!(s.providers[0].created_at, 0);
+        assert_eq!(s.providers[0].models, vec![ProviderModel { id: "m".into(), added_at: 0 }]);
+        assert_eq!(s.default_model, Some(ModelRef { provider_id: "default".into(), model_id: "m".into() }));
+    }
+
+    #[test]
+    fn new_settings_have_default_provider_and_model() {
+        let s = Settings::default();
+        assert_eq!(s.providers.len(), 1);
+        assert_eq!(s.providers[0].id, "default");
+        assert_eq!(s.providers[0].created_at, 0);
+        assert_eq!(s.providers[0].models, vec![ProviderModel { id: DEFAULT_MODEL.into(), added_at: 0 }]);
+        assert_eq!(s.default_model, Some(ModelRef { provider_id: "default".into(), model_id: DEFAULT_MODEL.into() }));
+        assert_eq!((s.endpoint.as_str(), s.api_key.as_str(), s.model.as_str()), (DEFAULT_ENDPOINT, "", DEFAULT_MODEL));
+    }
+
+    #[test]
+    fn empty_providers_object_does_not_revive_from_legacy_fields() {
+        let s = Settings::from_value(serde_json::json!({
+            "providers": {}, "endpoint": "https://old/v1", "api_key": "k", "model": "m"
+        })).unwrap();
+        assert!(s.providers.is_empty());
+        assert_eq!(s.default_model, None);
+        assert_eq!((s.endpoint.as_str(), s.api_key.as_str(), s.model.as_str()), ("", "", ""));
+    }
+
+    #[test]
+    fn normalize_repairs_default_model_in_provider_then_model_order() {
+        let mut s = Settings::default();
+        s.providers = vec![
+            Provider {
+                id: "p-late".to_owned(),
+                name: "后建".to_owned(),
+                endpoint: "https://late/v1".to_owned(),
+                api_key: "late-key".to_owned(),
+                created_at: 20,
+                models: vec![],
+            },
+            Provider {
+                id: "p-early".to_owned(),
+                name: "先建".to_owned(),
+                endpoint: "https://early/v1".to_owned(),
+                api_key: "early-key".to_owned(),
+                created_at: 10,
+                models: vec![
+                    ProviderModel { id: "m2".to_owned(), added_at: 20 },
+                    ProviderModel { id: "m1".to_owned(), added_at: 10 },
+                ],
+            },
+        ];
+        s.default_model = Some(ModelRef { provider_id: "p-early".to_owned(), model_id: "gone".to_owned() });
+        s.normalize();
+        assert_eq!(s.default_model, Some(ModelRef { provider_id: "p-early".into(), model_id: "m1".into() }));
+        assert_eq!((s.endpoint.as_str(), s.api_key.as_str(), s.model.as_str()), ("https://early/v1", "early-key", "m1"));
+        assert_eq!(s.providers[0].id, "p-early");
+    }
+
+    #[test]
+    fn normalize_drops_empty_and_duplicate_ids_and_keeps_earliest_model_added_at() {
+        let mut s = Settings::default();
+        s.providers = vec![
+            Provider {
+                id: " p ".to_owned(),
+                name: "  ".to_owned(),
+                endpoint: " https://p/v1 ".to_owned(),
+                api_key: " k ".to_owned(),
+                created_at: 5,
+                models: vec![
+                    ProviderModel { id: " m ".to_owned(), added_at: 30 },
+                    ProviderModel { id: "m".to_owned(), added_at: 10 },
+                    ProviderModel { id: "  ".to_owned(), added_at: 20 },
+                ],
+            },
+            Provider {
+                id: "p".to_owned(),
+                name: "重复".to_owned(),
+                endpoint: "https://dup/v1".to_owned(),
+                api_key: "dup-key".to_owned(),
+                created_at: 9,
+                models: vec![ProviderModel { id: "x".to_owned(), added_at: 1 }],
+            },
+            Provider {
+                id: "  ".to_owned(),
+                name: "空".to_owned(),
+                endpoint: "https://empty/v1".to_owned(),
+                api_key: "empty-key".to_owned(),
+                created_at: 1,
+                models: vec![],
+            },
+        ];
+        s.normalize();
+        assert_eq!(s.providers.len(), 1);
+        assert_eq!(s.providers[0].id, "p");
+        assert_eq!(s.providers[0].name, "未命名供应商");
+        assert_eq!(s.providers[0].endpoint, "https://p/v1");
+        assert_eq!(s.providers[0].api_key, "k");
+        assert_eq!(s.providers[0].models, vec![ProviderModel { id: "m".into(), added_at: 10 }]);
+    }
+
+    #[test]
+    fn providers_or_models_with_wrong_shape_are_format_errors() {
+        assert!(Settings::from_value(serde_json::json!({"providers": []})).is_err());
+        assert!(Settings::from_value(serde_json::json!({
+            "providers": {"p":{"id":"p","models":[]}}
+        })).is_err());
+    }
+
+    #[test]
+    fn unknown_future_keys_survive_migration_and_save_round_trip() {
+        let dir = scratch("future");
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, br#"{"schema":1,"endpoint":"https://x/v1","api_key":"k","model":"m","future_flag":true}"#).unwrap();
+        let s = Settings::load_from(&path).unwrap();
+        assert!(!s.providers.is_empty());
+        assert_eq!(s.extra["future_flag"], serde_json::json!(true));
+        let value = serde_json::to_value(&s).unwrap();
+        assert_eq!(value["future_flag"], serde_json::json!(true));
+        s.save_to(&path).unwrap();
+        let back = Settings::load_from(&path).unwrap();
+        assert_eq!(back.extra["future_flag"], serde_json::json!(true));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn provider_with(name: &str, endpoint: &str, key: &str) -> Settings {
+        let mut settings = Settings::default();
+        settings.providers[0].name = name.to_owned();
+        settings.providers[0].endpoint = endpoint.to_owned();
+        settings.providers[0].api_key = key.to_owned();
+        settings.refresh_legacy_mirror();
+        settings
+    }
+
+    #[test]
+    fn resolve_default_returns_endpoint_key_and_model() {
+        let s = sample_two_providers();
+        let r = s.resolve_model(None).unwrap();
+        assert_eq!(r.selection, s.default_model.clone().unwrap());
+        assert_eq!(r.endpoint, "https://api.example.com/v1");
+        assert_eq!(r.api_key, "sk-test");
+        assert_eq!(r.provider_name, "commandcode");
+    }
+
+    #[test]
+    fn resolve_pin_missing_provider_or_model_is_pinned_gone() {
+        let s = sample_two_providers();
+        assert_eq!(
+            s.resolve_model(Some(&ModelRef { provider_id: "nope".into(), model_id: "m".into() })),
+            Err(ResolveError::PinnedGone)
+        );
+        assert_eq!(
+            s.resolve_model(Some(&ModelRef { provider_id: "p-1".into(), model_id: "gone".into() })),
+            Err(ResolveError::PinnedGone)
+        );
+    }
+
+    #[test]
+    fn resolve_no_models_is_no_default() {
+        let mut s = sample_two_providers();
+        s.providers.clear();
+        s.default_model = None;
+        s.refresh_legacy_mirror();
+        assert_eq!(s.resolve_model(None), Err(ResolveError::NoDefault));
+        assert!(!s.is_configured());
+    }
+
+    #[test]
+    fn resolve_unusable_provider_names_the_provider() {
+        let s = provider_with("供应商甲", "https://x/v1", "");
+        assert_eq!(
+            s.resolve_model(None).unwrap_err(),
+            ResolveError::Unusable("供应商「供应商甲」还没有填写 API Key。".into())
+        );
+        let s = provider_with("供应商乙", "ftp://x/v1", "k");
+        assert_eq!(
+            s.resolve_model(None).unwrap_err(),
+            ResolveError::Unusable("供应商「供应商乙」的 API 端点是空的或格式不对。".into())
+        );
+        let s = provider_with("供应商丙", "", "k");
+        assert_eq!(
+            s.resolve_model(None).unwrap_err(),
+            ResolveError::Unusable("供应商「供应商丙」的 API 端点是空的或格式不对。".into())
+        );
+    }
+
+    #[test]
+    fn prepare_request_clears_missing_pin_and_uses_default() {
+        let s = sample_two_providers();
+        let gone = ModelRef { provider_id: "gone".into(), model_id: "m".into() };
+        let (effective, cleared) = s.prepare_request(Some(&gone)).unwrap();
+        assert!(cleared);
+        assert_eq!(effective.model, s.default_model.as_ref().unwrap().model_id);
+        assert!(effective.api_key.len() > 0 && effective.endpoint.starts_with("https://"));
+    }
+
+    #[test]
+    fn prepare_request_keeps_unusable_pin_error_without_falling_back() {
+        let mut s = sample_two_providers();
+        s.providers[0].api_key.clear();
+        s.refresh_legacy_mirror();
+        let pin = ModelRef {
+            provider_id: "p-1".into(),
+            model_id: s.providers[0].models[0].id.clone(),
+        };
+        let err = s.prepare_request(Some(&pin)).unwrap_err();
+        assert!(matches!(err, ResolveError::Unusable(_)));
+        assert!(err.message().contains("commandcode"));
+    }
+
+    #[test]
+    fn resolved_apply_only_overwrites_endpoint_key_model() {
+        let s = sample_two_providers();
+        let mut target = s.clone();
+        target.language = "ja".into();
+        target.tavily_api_key = "t".into();
+        let r = s.resolve_model(None).unwrap();
+        r.apply(&mut target);
+        assert_eq!(
+            (target.endpoint.as_str(), target.api_key.as_str(), target.model.as_str()),
+            (r.endpoint.as_str(), r.api_key.as_str(), r.model.as_str())
+        );
+        assert_eq!((target.language.as_str(), target.tavily_api_key.as_str()), ("ja", "t"));
+    }
+
+    #[test]
+    fn resolve_default_model_pointing_at_missing_object_is_no_default() {
+        let mut s = sample_two_providers();
+        s.default_model = Some(ModelRef { provider_id: "p-1".into(), model_id: "gone".into() });
+        assert_eq!(s.resolve_model(None), Err(ResolveError::NoDefault));
+    }
+
+    #[test]
+    fn resolve_error_messages_are_exact() {
+        assert_eq!(ResolveError::PinnedGone.message(), "所选模型已不存在，请重新选择模型。");
+        assert_eq!(
+            ResolveError::NoDefault.message(),
+            "还没有可用的默认模型：请到设置里添加供应商、获取模型并选择默认模型。"
+        );
+        assert_eq!(ResolveError::Unusable("原因".into()).message(), "原因");
+    }
+
     #[test]
     fn creates_a_readable_default_when_the_file_is_absent() {
         let dir = scratch("default");
@@ -378,7 +1073,7 @@ mod tests {
     fn round_trips_every_field_including_the_key() {
         let dir = scratch("roundtrip");
         let path = dir.join("settings.json");
-        let original = Settings {
+        let mut original = Settings {
             api_key: "user-abc".to_owned(),
             language: "English".to_owned(),
             max_tokens: 512,
@@ -386,6 +1081,7 @@ mod tests {
             quick_disable_thinking: false,
             ..Settings::default()
         };
+        original.providers[0].api_key = "user-abc".to_owned();
         original.save_to(&path).expect("应能写入");
         let loaded = Settings::load_from(&path).expect("应能读回");
         assert_eq!(loaded, original);
@@ -454,12 +1150,16 @@ mod tests {
         let dir = scratch("temp");
         let path = dir.join("settings.json");
         Settings::default().save_to(&path).unwrap();
-        Settings {
-            model: "other".to_owned(),
-            ..Settings::default()
-        }
-        .save_to(&path)
-        .unwrap();
+        let mut updated = Settings::default();
+        updated.providers[0]
+            .models
+            .push(ProviderModel { id: "other".to_owned(), added_at: 1 });
+        updated.default_model = Some(ModelRef {
+            provider_id: "default".to_owned(),
+            model_id: "other".to_owned(),
+        });
+        updated.refresh_legacy_mirror();
+        updated.save_to(&path).unwrap();
         assert!(!dir.join("settings.json.tmp").exists(), "临时文件应已改名");
         let loaded = Settings::load_from(&path).unwrap();
         assert_eq!(loaded.model, "other");
@@ -469,12 +1169,15 @@ mod tests {
     #[test]
     fn blank_key_or_endpoint_means_not_configured() {
         let mut settings = Settings::default();
-        settings.api_key = "   ".to_owned();
+        settings.providers[0].api_key = "   ".to_owned();
+        settings.refresh_legacy_mirror();
         assert!(!settings.is_configured());
-        settings.api_key = "k".to_owned();
-        settings.endpoint = String::new();
+        settings.providers[0].api_key = "k".to_owned();
+        settings.providers[0].endpoint = String::new();
+        settings.refresh_legacy_mirror();
         assert!(!settings.is_configured());
-        settings.endpoint = DEFAULT_ENDPOINT.to_owned();
+        settings.providers[0].endpoint = DEFAULT_ENDPOINT.to_owned();
+        settings.refresh_legacy_mirror();
         assert!(settings.is_configured());
     }
 
@@ -518,7 +1221,7 @@ mod tests {
     fn settings_ignores_a_legacy_tool_permission_key() {
         let mut value = serde_json::to_value(Settings::default()).unwrap();
         value["tool_permission"] = serde_json::json!("full");
-        let settings: Settings = serde_json::from_value(value).unwrap();
+        let settings = Settings::from_value(value).unwrap();
         let written = serde_json::to_value(&settings).unwrap();
         assert!(written.get("tool_permission").is_none(), "工具审批不再写进全局设置：{written}");
     }

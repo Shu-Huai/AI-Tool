@@ -7,8 +7,10 @@ use super::{App, ViewScripts};
 use crate::shell;
 use crate::design::{self, SettingsPage};
 use crate::selection;
-use crate::settings::Settings;
+use crate::settings::{ModelRef, Provider, ProviderModel, Settings};
+use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -17,6 +19,25 @@ pub(super) const SIZE: (i32, i32) = (980, 700);
 
 /// 后台检测跑完后回界面线程的消息。
 pub const PROBE_DONE: u32 = WM_APP + 3;
+
+/// 模型列表拉取完成后回界面线程的消息。
+pub const PROVIDERS_DONE: u32 = WM_APP + 7;
+
+#[derive(Debug)]
+pub struct ProviderFetch {
+    pub page_token: u64,
+    pub provider_id: String,
+    pub result: Result<Vec<String>, String>,
+}
+
+static PROVIDER_FETCHES: std::sync::Mutex<Vec<ProviderFetch>> = std::sync::Mutex::new(Vec::new());
+
+pub fn take_provider_fetches() -> Vec<ProviderFetch> {
+    PROVIDER_FETCHES
+        .lock()
+        .map(|mut items| std::mem::take(&mut *items))
+        .unwrap_or_default()
+}
 
 #[derive(Clone, Copy)]
 pub enum Probe {
@@ -76,6 +97,8 @@ pub struct Preferences {
     scripts: ViewScripts,
     testing: [Cell<bool>; 4],
     capturing_shortcut: Cell<bool>,
+    /// 模型页每次重画换一个编号，迟到的拉取结果按它丢弃。
+    page_token: Cell<u64>,
 }
 
 impl Preferences {
@@ -87,6 +110,7 @@ impl Preferences {
             scripts: ViewScripts::default(),
             testing: Default::default(),
             capturing_shortcut: Cell::new(false),
+            page_token: Cell::new(0),
         }
     }
 
@@ -101,6 +125,31 @@ impl Preferences {
 
     pub fn capturing_shortcut(&self) -> bool {
         self.capturing_shortcut.get()
+    }
+
+    pub fn next_page_token(&self) -> u64 {
+        let next = self.page_token.get().wrapping_add(1).max(1);
+        self.page_token.set(next);
+        next
+    }
+
+    pub fn show_provider_models(
+        &self,
+        page_token: u64,
+        provider_id: &str,
+        result: &Result<Vec<String>, String>,
+    ) {
+        if !deliver_provider_result(self.page_token.get(), page_token) || self.view.borrow().is_none() {
+            return;
+        }
+        let script = provider_models_script(provider_id, result);
+        self.run_script(&script);
+    }
+
+    /// 模型页保存成功后把规范化的草稿与基线一起推回页面。
+    pub fn provider_saved(&self, settings: &Settings) {
+        let payload = provider_payload(settings);
+        self.run_script(&format!("window.providerDraftSaved&&window.providerDraftSaved({payload});"));
     }
 
     pub(super) fn run_script(&self, script: &str) {
@@ -158,6 +207,8 @@ impl Preferences {
         let active = serde_json::json!(active_shortcut);
         let fields = serde_json::to_value(settings).unwrap_or_default();
         self.run_script(&format!("window.applySettingsFields?.({fields},{active});"));
+        let payload = provider_payload(settings);
+        self.run_script(&format!("window.applyProviderSettings?.({payload});"));
     }
 
     fn webdav_error(&self, text: &str) {
@@ -204,10 +255,11 @@ pub fn render(app: &App) {
     let active_hotkey = app.shortcut_label();
     let webdav_state = app.sync.view(true).to_string();
     let update_state = app.updates.view().to_string();
+    let page_token = app.preferences.next_page_token();
     let html = design::settings_page(&SettingsPage {
-        endpoint: &settings.endpoint,
-        api_key: &settings.api_key,
-        model: &settings.model,
+        providers: &settings.providers,
+        default_model: settings.default_model.as_ref(),
+        page_token,
         language: &settings.language,
         source_language: &settings.source_language,
         quick_hotkey: &settings.quick_hotkey,
@@ -260,6 +312,7 @@ pub fn handle(app: &App, message: &serde_json::Value) {
         }
         Some("capture-shortcut") => app.preferences.capturing_shortcut.set(message["active"] == true),
         Some("set-shortcut") => set_shortcut(app, message),
+        Some("provider-fetch") => fetch_models(app, message),
         Some("update-check" | "update-install" | "update-auto" | "update-dismiss") => {
             match message["kind"].as_str() {
                 Some("update-check") => { app.updates.check(true); }
@@ -335,16 +388,10 @@ fn edited(app: &App, message: &serde_json::Value, page: &str) -> Result<Settings
         }
         return Ok(settings);
     }
-    let endpoint = text("endpoint");
-    let model = text("model");
-    if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) || model.is_empty() {
-        return Err("请填写以 HTTP 或 HTTPS 开头的 API 端点，以及模型名称。".to_owned());
+    if page == "model" {
+        return draft_settings(&settings, message, true);
     }
-    settings.endpoint = endpoint;
-    settings.api_key = text("api_key");
-    settings.tavily_api_key = text("tavily_api_key");
-    settings.model = model;
-    Ok(settings)
+    Err("未知的设置页。".to_owned())
 }
 
 fn set_shortcut(app: &App, message: &serde_json::Value) {
@@ -382,6 +429,11 @@ fn save(app: &App, message: &serde_json::Value) {
         }
         settings.save_to(&Settings::path()).map_err(|error| format!("保存失败：{error}"))?;
         app.set_settings(settings);
+        if page == "model" {
+            if let Some(saved) = app.settings() {
+                app.preferences.provider_saved(&saved);
+            }
+        }
         if page == "appearance" {
             // 保存成功才换外观；apply_theme 幂等，同一种模式再保存不会重画图表。
             app.apply_theme();
@@ -407,7 +459,10 @@ fn probe_job(app: &App, message: &serde_json::Value, probe: Probe) -> Result<Pro
             ..Settings::default()
         }
     } else {
-        edited(app, message, "model")?
+        let current = app.settings().unwrap_or_default();
+        let settings = draft_settings(&current, message, false)?;
+        let (settings, _) = settings.prepare_request(None).map_err(|error| error.message())?;
+        settings
     };
     Ok(Box::new(move || {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
@@ -447,3 +502,412 @@ fn test(app: &App, message: &serde_json::Value, probe: Probe) {
 
 /// 窗口尺寸变了或换屏了，把渲染层贴回客户区。
 pub fn layout(_app: &App) {}
+
+fn deliver_provider_result(current_token: u64, token: u64) -> bool {
+    token == current_token
+}
+
+fn escape_script_json(text: &str) -> String {
+    text.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+}
+
+fn provider_models_script(provider_id: &str, result: &Result<Vec<String>, String>) -> String {
+    let payload = json!({
+        "provider_id": provider_id,
+        "ok": result.is_ok(),
+        "models": result.clone().unwrap_or_default(),
+        "error": result.as_ref().err().cloned(),
+    });
+    let payload = escape_script_json(&payload.to_string());
+    format!("window.onProviderModels&&window.onProviderModels({payload});")
+}
+
+fn provider_payload(settings: &Settings) -> Value {
+    json!({
+        "providers": settings.providers.iter().map(|provider| json!({
+            "id": provider.id,
+            "name": provider.name,
+            "endpoint": provider.endpoint,
+            "api_key": provider.api_key,
+            "created_at": provider.created_at,
+            "models": provider.models.iter().map(|model| json!({
+                "id": model.id,
+                "added_at": model.added_at,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "default_model": settings.default_model.as_ref().map(|selection| json!({
+            "provider_id": selection.provider_id,
+            "model_id": selection.model_id,
+        })),
+    })
+}
+
+/// 把模型页草稿解析为设置。`strict` 为保存：校验完整并拒绝缺项；
+/// 为 `false` 时用于探测：只要求默认模型那张卡可用，其余缺项交给 `normalize`。
+fn draft_settings(current: &Settings, message: &Value, strict: bool) -> Result<Settings, String> {
+    let mut settings = current.clone();
+    if let Some(tavily) = message.get("tavily_api_key").and_then(Value::as_str) {
+        settings.tavily_api_key = tavily.trim().to_owned();
+    }
+    let raw_providers = message
+        .get("providers")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "缺少供应商配置，请刷新设置页后重试。".to_owned())?;
+    let mut providers = Vec::new();
+    let mut seen_provider_ids = BTreeSet::new();
+    for raw in raw_providers {
+        let field = |key: &str| {
+            raw.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned()
+        };
+        let id = field("id");
+        let name = field("name");
+        let endpoint = field("endpoint");
+        let api_key = field("api_key");
+        let created_at = raw.get("created_at").and_then(Value::as_u64).unwrap_or(0);
+        if strict {
+            if id.is_empty() || !seen_provider_ids.insert(id.clone()) {
+                return Err("供应商标识为空或重复，请刷新设置页后重试。".to_owned());
+            }
+            if name.is_empty() {
+                return Err("请填写供应商名称。".to_owned());
+            }
+            if !endpoint.is_empty()
+                && !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+            {
+                return Err(format!(
+                    "供应商「{}」的 API 端点必须以 http:// 或 https:// 开头。",
+                    name
+                ));
+            }
+        }
+        let mut models = Vec::new();
+        let mut seen_models = BTreeSet::new();
+        match raw.get("models") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(list)) => {
+                for raw_model in list {
+                    let model_id = raw_model
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if model_id.is_empty() {
+                        if strict {
+                            return Err("模型 ID 不能为空。".to_owned());
+                        }
+                        continue;
+                    }
+                    if strict && !seen_models.insert(model_id.clone()) {
+                        return Err("同一个供应商下不能有重复的模型 ID。".to_owned());
+                    }
+                    let added_at = raw_model.get("added_at").and_then(Value::as_u64).unwrap_or(0);
+                    models.push(ProviderModel { id: model_id, added_at });
+                }
+            }
+            Some(_) if strict => return Err("模型列表格式不正确。".to_owned()),
+            Some(_) => {}
+        }
+        providers.push(Provider { id, name, endpoint, api_key, created_at, models });
+    }
+    let default = match message.get("default_model") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => {
+            let provider_id = map
+                .get("provider_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let model_id = map
+                .get("model_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if provider_id.is_empty() || model_id.is_empty() {
+                if strict {
+                    return Err("默认模型格式不正确。".to_owned());
+                }
+                None
+            } else {
+                Some(ModelRef { provider_id, model_id })
+            }
+        }
+        Some(_) => {
+            if strict {
+                return Err("默认模型格式不正确。".to_owned());
+            }
+            None
+        }
+    };
+    if strict {
+        if let Some(reference) = &default {
+            let exists = providers.iter().any(|provider| {
+                provider.id == reference.provider_id
+                    && provider.models.iter().any(|model| model.id == reference.model_id)
+            });
+            if !exists {
+                return Err("默认模型指向不存在的供应商或模型。".to_owned());
+            }
+        }
+    }
+    settings.providers = providers;
+    settings.default_model = default;
+    settings.normalize();
+    Ok(settings)
+}
+
+#[derive(Debug)]
+struct FetchRequest {
+    page_token: u64,
+    provider_id: String,
+    endpoint: String,
+    api_key: String,
+}
+
+fn fetch_request(message: &Value) -> FetchRequest {
+    let text = |key: &str| {
+        message
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    };
+    FetchRequest {
+        page_token: message.get("page_token").and_then(Value::as_u64).unwrap_or(0),
+        provider_id: text("provider_id"),
+        endpoint: text("endpoint"),
+        api_key: text("api_key"),
+    }
+}
+
+fn validate_fetch(request: &FetchRequest) -> Result<(), String> {
+    let endpoint = request.endpoint.trim();
+    if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+        return Err("请填写以 http:// 或 https:// 开头的 API 端点。".to_owned());
+    }
+    if request.api_key.trim().is_empty() {
+        return Err("请先填写 API Key。".to_owned());
+    }
+    Ok(())
+}
+
+fn fetch_models(app: &App, message: &Value) {
+    let request = fetch_request(message);
+    if let Err(error) = validate_fetch(&request) {
+        app.preferences.show_provider_models(
+            request.page_token,
+            &request.provider_id,
+            &Err(error),
+        );
+        return;
+    }
+    let control = app.control as isize;
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::models::fetch_models(&request.endpoint, &request.api_key)
+        }))
+        .unwrap_or_else(|_| Err("获取模型列表异常中止，请重试。".to_owned()));
+        if let Ok(mut slot) = PROVIDER_FETCHES.lock() {
+            slot.push(ProviderFetch {
+                page_token: request.page_token,
+                provider_id: request.provider_id,
+                result,
+            });
+        }
+        unsafe { PostMessageW(control as HWND, PROVIDERS_DONE, 0, 0) };
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{ModelRef, Provider, ProviderModel};
+    use serde_json::json;
+
+    fn settings_with_two_providers() -> Settings {
+        let mut settings = Settings {
+            providers: vec![
+                Provider {
+                    id: "p-1".to_owned(),
+                    name: "甲".to_owned(),
+                    endpoint: "https://a/v1".to_owned(),
+                    api_key: "k1".to_owned(),
+                    created_at: 1,
+                    models: vec![
+                        ProviderModel { id: "m1".to_owned(), added_at: 1 },
+                        ProviderModel { id: "m2".to_owned(), added_at: 2 },
+                    ],
+                },
+                Provider {
+                    id: "p-2".to_owned(),
+                    name: "乙".to_owned(),
+                    endpoint: "https://b/v1".to_owned(),
+                    api_key: "".to_owned(),
+                    created_at: 2,
+                    models: vec![],
+                },
+            ],
+            default_model: Some(ModelRef {
+                provider_id: "p-1".to_owned(),
+                model_id: "m1".to_owned(),
+            }),
+            ..Settings::default()
+        };
+        settings.normalize();
+        settings
+    }
+
+    fn provider_json(id: &str, name: &str, endpoint: &str, api_key: &str, created_at: u64, models: &[&str]) -> serde_json::Value {
+        json!({
+            "id": id,
+            "name": name,
+            "endpoint": endpoint,
+            "api_key": api_key,
+            "created_at": created_at,
+            "models": models.iter().map(|id| json!({"id": id, "added_at": 1})).collect::<Vec<_>>(),
+        })
+    }
+
+    #[test]
+    fn draft_settings_accepts_partial_provider_and_auto_selects_first_model() {
+        let mut base = Settings::default();
+        base.language = "English".to_owned();
+        let message = json!({
+            "providers": [
+                provider_json("p-1", "甲", "", "", 1, &["m1"]),
+                provider_json("p-2", "乙", "https://b/v1", "", 2, &[]),
+            ],
+            "default_model": null,
+            "tavily_api_key": "  tv  ",
+        });
+        let out = draft_settings(&base, &message, true).unwrap();
+        assert_eq!(out.providers.len(), 2);
+        assert_eq!(
+            out.default_model,
+            Some(ModelRef { provider_id: "p-1".to_owned(), model_id: "m1".to_owned() })
+        );
+        assert_eq!(out.tavily_api_key, "tv");
+        assert_eq!(out.language, "English");
+    }
+
+    #[test]
+    fn draft_settings_rejects_bad_name_endpoint_model_and_duplicate_ids() {
+        let base = settings_with_two_providers();
+        let message = |providers: serde_json::Value, default_model: serde_json::Value| json!({
+            "providers": providers,
+            "default_model": default_model,
+        });
+        let err = draft_settings(&base, &message(json!([provider_json("p-1", "  ", "", "", 1, &[])]), json!(null)), true).unwrap_err();
+        assert!(err.contains("供应商名称"), "{err}");
+        for endpoint in ["ftp://x", "api.x"] {
+            let err = draft_settings(&base, &message(json!([provider_json("p-1", "甲", endpoint, "", 1, &[])]), json!(null)), true).unwrap_err();
+            assert!(err.contains("http://"), "{err}");
+        }
+        let err = draft_settings(&base, &message(json!([provider_json("p-1", "甲", "", "", 1, &[" "])]), json!(null)), true).unwrap_err();
+        assert!(err.contains("模型 ID"), "{err}");
+        let err = draft_settings(&base, &message(json!([provider_json("p-1", "甲", "", "", 1, &["m1", "m1"])]), json!(null)), true).unwrap_err();
+        assert!(err.contains("重复"), "{err}");
+        let err = draft_settings(
+            &base,
+            &message(
+                json!([
+                    provider_json("p-1", "甲", "", "", 1, &[]),
+                    provider_json("p-1", "乙", "", "", 2, &[]),
+                ]),
+                json!(null),
+            ),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("供应商标识"), "{err}");
+        let err = draft_settings(
+            &base,
+            &message(
+                json!([provider_json("p-1", "甲", "", "", 1, &["m1"])]),
+                json!({"provider_id": "p-1", "model_id": "missing"}),
+            ),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("默认模型"), "{err}");
+    }
+
+    #[test]
+    fn draft_settings_lenient_for_probe_allows_other_incomplete_provider() {
+        let base = settings_with_two_providers();
+        let message = json!({
+            "providers": [
+                provider_json("p-1", "", "ftp://bad", "", 1, &[]),
+                provider_json("p-2", "乙", "https://b/v1", "k2", 2, &["m2"]),
+            ],
+            "default_model": {"provider_id": "p-2", "model_id": "m2"},
+        });
+        assert!(draft_settings(&base, &message, true).is_err());
+        let lenient = draft_settings(&base, &message, false).unwrap();
+        let resolved = lenient.prepare_request(None).unwrap().0;
+        assert_eq!(resolved.endpoint, "https://b/v1");
+        assert_eq!(resolved.api_key, "k2");
+        assert_eq!(resolved.model, "m2");
+    }
+
+    #[test]
+    fn draft_settings_requires_providers_on_model_page() {
+        let base = settings_with_two_providers();
+        let err = draft_settings(&base, &json!({"tavily_api_key": "t"}), true).unwrap_err();
+        assert!(err.contains("缺少供应商配置"), "{err}");
+    }
+
+    #[test]
+    fn provider_payload_uses_page_draft_shape_with_models_array() {
+        let payload = provider_payload(&settings_with_two_providers());
+        assert!(payload["providers"].is_array());
+        assert!(payload["providers"][0]["models"].is_array());
+        assert_eq!(
+            payload["default_model"],
+            json!({"provider_id": "p-1", "model_id": "m1"})
+        );
+    }
+
+    #[test]
+    fn provider_models_script_embeds_provider_id_and_result_as_json() {
+        let ok = provider_models_script("p-1", &Ok(vec!["m</script>".to_owned()]));
+        assert!(ok.starts_with("window.onProviderModels&&window.onProviderModels("), "{ok}");
+        assert!(!ok.contains("</script>"), "{ok}");
+        assert!(ok.contains("\\u003c/script\\u003e"), "{ok}");
+        let err = provider_models_script("p-1", &Err("key 坏了 \"<x>\"".to_owned()));
+        assert!(err.contains("\"ok\":false"), "{err}");
+        assert!(err.contains("\\u003c"), "{err}");
+        assert!(err.contains("\"provider_id\":\"p-1\""), "{err}");
+    }
+
+    #[test]
+    fn fetch_request_validation_requires_key_and_http_endpoint() {
+        let request = |endpoint: &str, api_key: &str| FetchRequest {
+            page_token: 1,
+            provider_id: "p-1".to_owned(),
+            endpoint: endpoint.to_owned(),
+            api_key: api_key.to_owned(),
+        };
+        let err = validate_fetch(&request("ftp://x", "k")).unwrap_err();
+        assert!(err.contains("http://"), "{err}");
+        let err = validate_fetch(&request("https://a/v1", "  ")).unwrap_err();
+        assert_eq!(err, "请先填写 API Key。");
+        assert!(validate_fetch(&request("https://a/v1", "k")).is_ok());
+    }
+
+    #[test]
+    fn provider_result_for_stale_page_token_is_dropped() {
+        assert!(deliver_provider_result(7, 7));
+        assert!(!deliver_provider_result(7, 6));
+        assert!(!deliver_provider_result(7, 8));
+    }
+}

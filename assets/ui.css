@@ -684,6 +684,8 @@ body.is-resizing-sidebar, body.is-resizing-sidebar * {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.model-wrap { flex: 0 1 auto; max-width: min(37vw, 220px); min-width: 0; }
+.model-wrap > .model-select { font-size: 11.5px; color: var(--ink-muted); }
 .delete-action:hover { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
 
 .feed { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; }
@@ -1517,6 +1519,7 @@ details[open]::details-content {
 .settings-section > .settings-info:first-of-type { border-top: 1px solid var(--line); }
 .settings-info .probe-row + .probe-row { margin-top: 7px; }
 .probe-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.probe-row > label { display: inline-flex; align-items: center; gap: 6px; }
 .probe-row .status:empty { display: none; }
 .probe-row .btn { min-height: 32px; padding: 5px 9px; font-size: 12px; }
 .sync-actions, .update-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -1610,6 +1613,31 @@ details[open]::details-content {
 .hljs-emphasis { font-style: italic; }
 .hljs-strong { font-weight: 600; }
 
+/* ---------- 供应商卡片 ---------- */
+.provider-summary { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 13px 18px; }
+.provider-identity { min-width: 0; }
+.provider-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.provider-title { color: var(--ink); font-size: 13.5px; font-weight: 650; line-height: 1.4; overflow-wrap: anywhere; }
+.provider-count { padding: 1px 8px; border: 1px solid var(--line); border-radius: var(--radius-pill); color: var(--ink-muted); font-size: 11px; line-height: 1.5; white-space: nowrap; }
+.provider-sub { margin-top: 2px; color: var(--ink-muted); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.provider-summary-actions { display: flex; flex: none; align-items: center; gap: 2px; }
+.provider-summary-actions .btn { min-height: 30px; padding: 4px 8px; font-size: 12px; }
+.provider-danger { color: var(--danger); }
+.provider-danger:hover:not(:disabled) { color: var(--danger); background: var(--danger-soft); }
+.provider-models-block { padding: 10px 18px 12px; border-top: 1px solid var(--line); }
+.provider-models-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.provider-models-title { color: var(--ink); font-size: 12.5px; font-weight: 600; }
+.provider-models-head .btn { min-height: 32px; padding: 5px 9px; font-size: 12px; }
+.provider-status { margin: 8px 0 0; }
+.provider-empty { margin-top: 6px; color: var(--ink-muted); font-size: 12px; line-height: 1.6; }
+.provider-models-list { display: grid; gap: 2px; max-height: 190px; margin: 8px -6px 0; overflow-y: auto; }
+.provider-model-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; padding: 3px 6px; border-radius: var(--radius-sm); }
+.provider-model-row:hover { background: var(--field-bg); }
+.provider-model-name { min-width: 0; color: var(--ink); font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.provider-model-row .btn { flex: none; min-height: 28px; padding: 3px 8px; color: var(--ink-muted); font-size: 11.5px; }
+.provider-model-row .btn:hover:not(:disabled) { color: var(--danger); background: var(--danger-soft); }
+.provider-editor { border-top: 1px solid var(--line); }
+
 /* ---------- 对话框 ---------- */
 
 .confirm-dialog {
@@ -1627,6 +1655,23 @@ details[open]::details-content {
 .confirm-dialog h2 { font-size: 17px; font-weight: 650; letter-spacing: -.01em; }
 .confirm-dialog p { margin-top: 8px; color: var(--ink-muted); font-size: 13px; line-height: 1.65; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+
+.model-picker { width: min(720px, calc(100% - 28px)); max-height: min(86vh, 760px); padding: 0; overflow: hidden; }
+.model-picker[open] { display: flex; flex-direction: column; }
+.model-picker-head { flex: none; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 18px 20px 12px; }
+.model-picker-head p { margin-top: 4px; color: var(--ink-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.model-picker-close { flex: none; min-height: 30px; padding: 0 9px; color: var(--ink-muted); font-size: 18px; line-height: 1; }
+.model-picker-search { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding-top: 10px; padding-bottom: 10px; }
+.model-picker-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 8px; flex: 1 1 auto; min-height: 96px; max-height: min(46vh, 420px); padding: 8px 14px 10px; overflow-y: auto; }
+.model-picker-list > label { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 6px 8px; border-radius: var(--radius-sm); color: var(--ink); font-size: 12.5px; line-height: 1.35; cursor: pointer; transition: background var(--dur-2) var(--ease-out), color var(--dur-2) var(--ease-out); }
+.model-picker-list > label:hover { background: var(--field-bg); }
+.model-picker-list > label.is-selected { background: var(--brand-soft); color: var(--brand-strong); }
+.model-option-name { min-width: 0; overflow-wrap: anywhere; }
+.model-picker-empty { margin: 0; padding: 28px 18px; text-align: center; color: var(--ink-muted); font-size: 12.5px; }
+.model-picker-foot { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 20px 16px; border-top: 1px solid var(--line); }
+.model-picker-foot .status { flex: 1 1 110px; min-width: 0; }
+.model-picker-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+@media (max-width: 560px) { .model-picker-list { grid-template-columns: 1fr; } }
 
 /* ---------- 自绘提示（title / alt） ---------- */
 

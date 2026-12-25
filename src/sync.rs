@@ -215,28 +215,57 @@ fn sync_sessions(device: &Device) -> Result<Option<Report>, String> {
     crate::vault_sync::sync(&mut vault, &mut dav, &id, now_millis()).map(Some)
 }
 
-fn field_label(path: &str) -> &str {
+fn field_label(path: &str) -> String {
+    let segments: Vec<String> = path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| segment.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    if segments.first().map(String::as_str) == Some("providers") {
+        return match segments.as_slice() {
+            [_] => "模型供应商".to_owned(),
+            [_, _provider] => "供应商".to_owned(),
+            [_, _provider, field] => match field.as_str() {
+                "name" => "供应商名称".to_owned(),
+                "endpoint" => "供应商 API 端点".to_owned(),
+                "api_key" => "供应商 API Key".to_owned(),
+                "created_at" => "供应商创建时间".to_owned(),
+                "models" => "供应商的模型".to_owned(),
+                _ => path.to_owned(),
+            },
+            [_, _provider, models, model] if models == "models" => {
+                format!("模型「{model}」")
+            }
+            [_, _provider, models, _model, field] if models == "models" && field == "added_at" => {
+                "模型添加时间".to_owned()
+            }
+            _ => path.to_owned(),
+        };
+    }
     match path {
-        "/endpoint" => "模型端点",
-        "/api_key" => "模型 API Key",
-        "/tavily_api_key" => "Tavily API Key",
-        "/model" => "模型",
-        "/reasoning" => "推理强度",
-        "/quick_hotkey" => "快捷聊天热键",
-        "/restore_minutes" => "恢复最近会话时长（分钟）",
+        "/endpoint" => "模型端点".to_owned(),
+        "/api_key" => "模型 API Key".to_owned(),
+        "/tavily_api_key" => "Tavily API Key".to_owned(),
+        "/model" => "模型".to_owned(),
+        "/default_model" => "默认模型".to_owned(),
+        "/reasoning" => "推理强度".to_owned(),
+        "/quick_hotkey" => "快捷聊天热键".to_owned(),
+        "/restore_minutes" => "恢复最近会话时长（分钟）".to_owned(),
         // 旧配置里的秒数在读取时已折算成分钟，同步对比时仍认这个键。
-        "/restore_seconds" => "恢复最近会话时长（分钟）",
-        "/launch_at_login" => "开机自启",
-        "/quick_disable_thinking" => "快捷功能禁用思考",
-        "/language" => "译文语言",
-        "/source_language" => "源语言",
-        path => path,
+        "/restore_seconds" => "恢复最近会话时长（分钟）".to_owned(),
+        "/launch_at_login" => "开机自启".to_owned(),
+        "/quick_disable_thinking" => "快捷功能禁用思考".to_owned(),
+        "/language" => "译文语言".to_owned(),
+        "/source_language" => "源语言".to_owned(),
+        path => path.to_owned(),
     }
 }
 
 fn display_value(path: &str, value: Option<&Value>) -> String {
     let Some(value) = value else { return "已删除".to_owned(); };
     let secret = matches!(path, "/api_key" | "/tavily_api_key")
+        || path.ends_with("/api_key")
         || (path.starts_with("/provider_params") && value.is_string())
         || path.is_empty() || value.is_object() || value.is_array();
     if secret {
@@ -267,7 +296,10 @@ fn reapply_local(base: &Settings, current: &Settings, merged: &Settings) -> Resu
     let encode = |settings: &Settings| serde_json::to_value(settings).map_err(|_| "无法合并本机设置。".to_owned());
     let values = [encode(base)?, encode(current)?, encode(merged)?];
     let settings = rebase(Some(&values[0]), Some(&values[1]), Some(&values[2])).ok_or("设置合并结果为空。")?;
-    serde_json::from_value(settings).map_err(|_| "无法读回合并后的设置。".to_owned())
+    let mut result: Settings =
+        serde_json::from_value(settings).map_err(|_| "无法读回合并后的设置。".to_owned())?;
+    result.normalize();
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -278,16 +310,57 @@ mod tests {
     fn an_edit_during_sync_survives_while_unrelated_remote_values_are_applied() {
         let original = Settings::default();
         let mut current = original.clone();
-        current.model = "local-new".to_owned();
+        current.providers[0].name = "本机改名".to_owned();
+        current.providers[0].api_key = "local-key".to_owned();
+        current.refresh_legacy_mirror();
         current.provider_params.insert("custom".to_owned(), 2.into());
         let mut remote = original.clone();
         remote.language = "English".to_owned();
         remote.provider_params.insert("other".to_owned(), 3.into());
         let result = reapply_local(&original, &current, &remote).unwrap();
-        assert_eq!(result.model, "local-new");
+        assert_eq!(result.providers[0].name, "本机改名");
+        assert_eq!(result.api_key, "local-key");
+        assert_eq!(result.model, result.resolve_model(None).unwrap().model);
         assert_eq!(result.language, "English");
         assert_eq!(result.provider_params["custom"], 2);
         assert_eq!(result.provider_params["other"], 3);
+    }
+
+    #[test]
+    fn reapply_local_keeps_provider_edit_and_refreshes_mirrors() {
+        let base = Settings::default();
+        let mut current = base.clone();
+        current.providers[0].name = "本机改名".to_owned();
+        current.providers[0].endpoint = "https://local.example/v1".to_owned();
+        current.providers[0].api_key = "local-key".to_owned();
+        current.providers[0].models.push(crate::settings::ProviderModel {
+            id: "m-local".to_owned(),
+            added_at: 10,
+        });
+        current.default_model = Some(crate::settings::ModelRef {
+            provider_id: "default".to_owned(),
+            model_id: "m-local".to_owned(),
+        });
+        // 同步期间镜像字段可能是旧的；reapply_local 返回前按有效默认模型重算。
+        current.endpoint = "https://stale.invalid".to_owned();
+        current.api_key = "stale-key".to_owned();
+        current.model = "stale".to_owned();
+        let mut merged = base.clone();
+        merged.language = "English".to_owned();
+        let result = reapply_local(&base, &current, &merged).unwrap();
+        assert_eq!(result.providers[0].name, "本机改名");
+        assert!(result.providers[0].models.iter().any(|model| model.id == "m-local"));
+        assert_eq!(result.default_model, Some(crate::settings::ModelRef {
+            provider_id: "default".to_owned(),
+            model_id: "m-local".to_owned(),
+        }));
+        let resolved = result.resolve_model(None).unwrap();
+        assert_eq!(result.endpoint, "https://local.example/v1");
+        assert_eq!(result.api_key, "local-key");
+        assert_eq!(result.model, "m-local");
+        assert_eq!(result.endpoint, resolved.endpoint);
+        assert_eq!(result.api_key, resolved.api_key);
+        assert_eq!(result.language, "English");
     }
 
     #[test]
@@ -328,5 +401,44 @@ mod tests {
             assert!(!display_value(path, Some(&json!("synthetic-secret"))).contains("synthetic-secret"));
         }
         assert_eq!(display_value("/quick_hotkey", Some(&json!("Ctrl+F2"))), "Ctrl+F2");
+    }
+
+    #[test]
+    fn provider_api_key_paths_are_masked_in_conflict_display() {
+        assert_eq!(
+            display_value("/providers/p-1/api_key", Some(&json!("sk-secret"))),
+            "已设置（内容隐藏）"
+        );
+        assert_eq!(display_value("/providers/p-1/api_key", Some(&json!(""))), "未填写");
+        assert_eq!(display_value("/providers/p-1/api_key", None), "已删除");
+        assert_eq!(
+            display_value("/providers/p-1/models/m", Some(&json!("m"))),
+            "m"
+        );
+        assert_eq!(
+            display_value("/providers/p-1/models/m/added_at", Some(&json!(1_700))),
+            "1700"
+        );
+        assert_eq!(
+            display_value("/providers/p-1/endpoint", Some(&json!("https://real.example/v1"))),
+            "https://real.example/v1"
+        );
+    }
+
+    #[test]
+    fn field_label_decodes_pointer_and_names_provider_paths() {
+        assert_eq!(field_label("/providers/p~1a/models/m~0x"), "模型「m~x」");
+        assert_eq!(field_label("/providers/p-1/api_key"), "供应商 API Key");
+        assert_eq!(field_label("/default_model"), "默认模型");
+        assert_eq!(field_label("/providers"), "模型供应商");
+        assert_eq!(field_label("/providers/p-1"), "供应商");
+        assert_eq!(field_label("/providers/p-1/name"), "供应商名称");
+        assert_eq!(field_label("/providers/p-1/endpoint"), "供应商 API 端点");
+        assert_eq!(field_label("/providers/p-1/created_at"), "供应商创建时间");
+        assert_eq!(field_label("/providers/p-1/models"), "供应商的模型");
+        assert_eq!(field_label("/providers/p-1/models/m-1/added_at"), "模型添加时间");
+        assert_eq!(field_label("/providers/p-1/unknown"), "/providers/p-1/unknown");
+        assert_eq!(field_label("/endpoint"), "模型端点");
+        assert_eq!(field_label("/model"), "模型");
     }
 }
