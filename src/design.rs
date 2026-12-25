@@ -2409,6 +2409,16 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
       </footer>
     </section>
   </div>
+  <dialog class="confirm-dialog" id="provider-delete-dialog" aria-labelledby="provider-delete-title" aria-describedby="provider-delete-detail">
+    <form method="dialog">
+      <h2 id="provider-delete-title">删除供应商？</h2>
+      <p id="provider-delete-detail"></p>
+      <div class="confirm-actions">
+        <button class="btn line-btn" type="submit" value="cancel" autofocus>取消</button>
+        <button class="btn destructive" type="submit" value="delete">删除供应商</button>
+      </div>
+    </form>
+  </dialog>
   <dialog class="confirm-dialog" id="update-dialog" aria-labelledby="update-title" aria-describedby="update-detail">
     <form method="dialog">
       <h2 id="update-title">安装更新？</h2>
@@ -2727,6 +2737,9 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
   var pendingFetches=Object.create(null), revealed=Object.create(null), defaultOptions=[];
   var editing=Object.create(null), picker=null;
   var pickerDialog=document.getElementById('model-picker');
+  var providerDeleteDialog=document.getElementById('provider-delete-dialog');
+  var providerDeleteDetail=document.getElementById('provider-delete-detail');
+  var pendingProviderDelete=null;
   var pickerTitle=document.getElementById('picker-title');
   var pickerContext=document.getElementById('picker-context');
   var pickerSearch=document.getElementById('picker-search');
@@ -2856,16 +2869,7 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
       toggle.addEventListener('click',function(){ editing[p.id]=!editing[p.id]; renderProviderCards(); });
       var remove=document.createElement('button'); remove.type='button'; remove.className='btn subtle provider-danger';
       remove.dataset.action='provider-delete'; remove.textContent='删除';
-      remove.addEventListener('click',function(){
-        var isDefaultP=!!draft.default_model&&draft.default_model.provider_id===p.id;
-        var message='删除供应商「'+(p.name||'未命名供应商')+'」？其下 '+p.models.length+' 个模型会一并删除。'+(isDefaultP?'默认模型会改选其他模型。':'');
-        if(!window.confirm(message)){ return; }
-        if(picker&&picker.providerId===p.id){ closePicker(); }
-        var index=draft.providers.indexOf(p);
-        if(index>=0){ draft.providers.splice(index,1); }
-        delete pendingFetches[p.id]; delete revealed[p.id]; delete editing[p.id];
-        repairDefault(); renderProviderPage();
-      });
+      remove.addEventListener('click',function(){ requestProviderDelete(p); });
       summaryActions.append(toggle,remove);
       summary.append(identity,summaryActions); card.append(summary);
 
@@ -2956,6 +2960,27 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
       if(p){ p.fetchCandidates=null; }
     }
     if(pickerDialog&&pickerDialog.open){ pickerDialog.close(); }
+  }
+  function requestProviderDelete(p){
+    if(!providerDeleteDialog){ return; }
+    var detail='供应商「'+(p.name||'未命名供应商')+'」及其下 '+(p.models||[]).length+' 个模型会一并删除。';
+    if(draft.default_model&&draft.default_model.provider_id===p.id){ detail+='默认模型会改选其他模型。'; }
+    providerDeleteDetail.textContent=detail;
+    pendingProviderDelete=p.id;
+    providerDeleteDialog.returnValue='';
+    providerDeleteDialog.showModal();
+  }
+  function confirmProviderDelete(){
+    var id=pendingProviderDelete;
+    pendingProviderDelete=null;
+    if(!id){ return; }
+    var p=providerById(id);
+    if(!p){ return; }
+    if(picker&&picker.providerId===id){ closePicker(); }
+    var index=draft.providers.indexOf(p);
+    if(index>=0){ draft.providers.splice(index,1); }
+    delete pendingFetches[id]; delete revealed[id]; delete editing[id];
+    repairDefault(); renderProviderPage();
   }
   function visiblePickerItems(){
     if(!picker){ return []; }
@@ -3122,6 +3147,12 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
       });
       pickerDialog.addEventListener('cancel',function(event){ event.preventDefault(); closePicker(); });
       pickerDialog.addEventListener('click',function(event){ if(event.target===pickerDialog){ closePicker(); } });
+    }
+    if(providerDeleteDialog){
+      providerDeleteDialog.addEventListener('close',function(){
+        if(providerDeleteDialog.returnValue==='delete'){ confirmProviderDelete(); }
+        else { pendingProviderDelete=null; }
+      });
     }
     var add=document.querySelector('[data-action=provider-add]');
     if(add){ add.addEventListener('click',function(){
@@ -4128,6 +4159,28 @@ mod tests {
         assert!(CSS.contains("grid-template-columns: repeat(2, minmax(0, 1fr))"), "候选应为两列网格");
         assert!(CSS.contains(".provider-summary {") && CSS.contains(".provider-models-list {"), "缺少供应商摘要/已添加模型全局组件样式");
         assert!(page.contains(r#"class="btn soft" type="button" data-action="provider-add""#), "添加供应商应为次要按钮");
+    }
+
+    #[test]
+    fn provider_delete_uses_in_app_confirmation_dialog() {
+        let page = settings_page(&settings_page_fixture());
+        for needle in [
+            r#"<dialog class="confirm-dialog" id="provider-delete-dialog""#,
+            r#"id="provider-delete-title""#,
+            r#"id="provider-delete-detail""#,
+            r#"class="btn destructive" type="submit" value="delete""#,
+        ] {
+            assert!(page.contains(needle), "缺少 {needle}");
+        }
+        assert!(SETTINGS_SCRIPT.contains("providerDeleteDialog.showModal()"), "供应商删除应使用应用内模态确认");
+        assert!(SETTINGS_SCRIPT.contains("providerDeleteDetail.textContent=detail"), "删除说明必须用 textContent 写入");
+        assert!(SETTINGS_SCRIPT.contains("providerDeleteDialog.addEventListener('close'"), "关闭确认框后应处理结果");
+        assert!(!SETTINGS_SCRIPT.contains("window.confirm("), "设置页不应再使用浏览器原生确认框");
+        for script in [COMMON_SCRIPT, CHAT_SCRIPT, PANEL_SCRIPT, TOOLBAR_SCRIPT, SETTINGS_SCRIPT] {
+            for banned in ["confirm(", "alert(", "prompt("] {
+                assert!(!script.contains(banned), "界面脚本不应调用浏览器原生对话框 {banned}");
+            }
+        }
     }
 
     #[test]
