@@ -119,13 +119,20 @@ pub fn replace_translation(
     direction: Option<vault::TranslationDirection>,
     thinking: bool,
     anchor: &str,
+    note: Option<&str>,
     at: u64,
 ) -> vault::Result<()> {
     let Some(mut session) = vault.load(id)? else {
-        return Ok(());
+        return Err(vault::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("会话不存在：{id}"),
+        )));
     };
     let Some((question, next)) = translation_turn(&session, old_round) else {
-        return Ok(());
+        return Err(vault::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("找不到要重译的回合：{old_round}"),
+        )));
     };
     // 重译是同一张翻译卡片换了语言，卡片上方那条用户消息保持不变。
     let input = session.turn(old_round).and_then(|turn| turn.input.clone());
@@ -133,6 +140,16 @@ pub fn replace_translation(
     // 提问、答复和附注都归到新回合，这样历史里只留一张卡、一段连续标识。
     let run_id = session.run.run_id.clone();
     let answer = question + 1;
+    // 旧答复完成时的附注紧跟其后，语言重译后内容已不成立，先清掉再按新结果补。
+    let mut notice_end = next;
+    while session.messages.get(notice_end).is_some_and(|message| {
+        message.role == Role::Notice && message.run_id.as_deref() == Some(old_round)
+    }) {
+        notice_end += 1;
+    }
+    if notice_end > next {
+        session.messages.drain(next..notice_end);
+    }
     let message = vault::Message {
         role: Role::Assistant,
         text: text.to_owned(),
@@ -142,6 +159,15 @@ pub fn replace_translation(
         reasoning: reasoning.to_owned(),
         work: work.to_vec(),
     };
+    let notice = note.map(|text| vault::Message {
+        role: Role::Notice,
+        text: text.to_owned(),
+        at,
+        run_id: Some(run_id.clone()),
+        reply_kind: None,
+        reasoning: String::new(),
+        work: Vec::new(),
+    });
     for message in &mut session.messages {
         if message.run_id.as_deref() == Some(old_round) {
             message.run_id = Some(run_id.clone());
@@ -151,6 +177,9 @@ pub fn replace_translation(
         session.messages[answer] = message;
     } else {
         session.messages.insert(answer, message);
+    }
+    if let Some(notice) = notice {
+        session.messages.insert(answer + 1, notice);
     }
     session.turns.retain(|turn| turn.run_id != old_round && turn.run_id != run_id);
     session.turns.push(vault::Turn {
@@ -317,7 +346,7 @@ mod tests {
         assert!(live.find("这句怎么用？").unwrap() < live.find("用来引出已知事实").unwrap());
         // 换目标语言重译：同一个提问只留一条答复。
         vault.begin_run(&session.id, "3", at + 19).expect("重译开始");
-        replace_translation(&mut vault, &session.id, "1", "ご存知のとおり", "", &[], Some(direction.clone()), false, "As you know", at + 20)
+        replace_translation(&mut vault, &session.id, "1", "ご存知のとおり", "", &[], Some(direction.clone()), false, "As you know", None, at + 20)
             .expect("重译回写");
         let reloaded = vault.load(&session.id).expect("读回").expect("会话还在");
         let replies = reloaded
@@ -344,9 +373,74 @@ mod tests {
         let session = begin(&mut vault, Entry::Translate, "As you know", "1", at, 180_000).expect("开一轮");
         // 上一轮失败没有答复，重译得起一条新的。
         vault.begin_run(&session.id, "2", at + 19).expect("重译开始");
-        replace_translation(&mut vault, &session.id, "1", "如你所知", "", &[], None, false, "As you know", at + 20).expect("补一条");
+        replace_translation(&mut vault, &session.id, "1", "如你所知", "", &[], None, false, "As you know", None, at + 20).expect("补一条");
         let reloaded = vault.load(&session.id).expect("读回").expect("会话还在");
         assert_eq!(reloaded.messages.iter().filter(|m| m.role == Role::Assistant).count(), 1);
+    }
+
+    #[test]
+    fn retranslation_replaces_the_previous_turns_notice() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let at = crate::vault::now_millis();
+        let session = begin(&mut vault, Entry::Translate, "As you know", "1", at, 180_000).expect("开一轮");
+        let direction = vault::TranslationDirection { source: "auto".to_owned(), target: "日本語".to_owned() };
+        complete_with_note(
+            &mut vault,
+            &session.id,
+            "如你所知",
+            "",
+            &[],
+            Some("旧提示"),
+            Some(vault::ReplyKind::Translation(direction.clone())),
+            at + 10,
+        )
+        .expect("完成");
+        vault.begin_run(&session.id, "2", at + 20).expect("重译开始");
+        replace_translation(
+            &mut vault,
+            &session.id,
+            "1",
+            "ご存知のとおり",
+            "",
+            &[],
+            Some(direction),
+            false,
+            "As you know",
+            Some("新提示"),
+            at + 21,
+        )
+        .expect("重译回写");
+        let reloaded = vault.load(&session.id).unwrap().unwrap();
+        assert_eq!(reloaded.messages[1].text, "ご存知のとおり");
+        assert_eq!(reloaded.messages[2].role, Role::Notice);
+        assert_eq!(reloaded.messages[2].text, "新提示");
+        assert_eq!(reloaded.messages[2].run_id.as_deref(), Some("2"));
+        assert_eq!(reloaded.messages.iter().filter(|message| message.role == Role::Notice).count(), 1,
+            "旧答复的完成提示不能留下，新提示只跟着新答复");
+    }
+
+    #[test]
+    fn retranslation_reports_a_missing_original_turn() {
+        let scratch = Scratch::new();
+        let mut vault = scratch.reopen();
+        let at = crate::vault::now_millis();
+        let session = begin(&mut vault, Entry::Translate, "As you know", "1", at, 180_000).expect("开一轮");
+        vault.begin_run(&session.id, "2", at + 20).expect("重译开始");
+        let outcome = replace_translation(
+            &mut vault,
+            &session.id,
+            "missing",
+            "ご存知のとおり",
+            "",
+            &[],
+            None,
+            false,
+            "As you know",
+            None,
+            at + 21,
+        );
+        assert!(outcome.is_err(), "找不到旧回合时不能静默吞掉新译文");
     }
 
     #[test]
@@ -824,6 +918,7 @@ mod tests {
             Some(direction.clone()),
             true,
             "As you know",
+            None,
             at + 21,
         )
         .expect("重译回写");

@@ -220,40 +220,134 @@ fn add_slide(prs: &mut Presentation, spec: &SlideSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// pptx-rs2 的 `Slides::iter` 暴露了私有 `SlideEntry` 类型，crate 外拿不到 `&Slide`；
-/// 所以读取走 OPC 包本身：按页号排序 `ppt/slides/slideN.xml`，提取 `<a:t>` 文本，并读取备注页。
+struct PptxRelationship {
+    id: String,
+    rel_type: String,
+    target: String,
+}
+
+const OFFICE_REL_ID_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+fn relationships_path(part: &str) -> String {
+    match part.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part}.rels"),
+    }
+}
+
+fn resolve_zip_target(base_dir: &str, target: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if !target.starts_with('/') {
+        parts.extend(base_dir.split('/').filter(|segment| !segment.is_empty()));
+    }
+    for segment in target.trim_start_matches('/').split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn read_relationships(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    part: &str,
+) -> Result<Vec<PptxRelationship>, String> {
+    let rels_name = relationships_path(part);
+    let Some(xml) = read_zip_text(archive, &rels_name) else {
+        return Ok(Vec::new());
+    };
+    let document = roxmltree::Document::parse(&xml)
+        .map_err(|error| format!("无法解析关系文件 {rels_name}：{error}"))?;
+    let mut relationships = Vec::new();
+    for node in document
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "Relationship")
+    {
+        if node
+            .attribute("TargetMode")
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("External"))
+        {
+            continue;
+        }
+        let Some(id) = node.attribute("Id") else { continue };
+        let Some(target) = node.attribute("Target") else { continue };
+        if target.is_empty() {
+            continue;
+        }
+        relationships.push(PptxRelationship {
+            id: id.to_owned(),
+            rel_type: node.attribute("Type").unwrap_or_default().to_owned(),
+            target: target.to_owned(),
+        });
+    }
+    Ok(relationships)
+}
+
+/// 幻灯片顺序以 presentation.xml 的 sldIdLst 为准，不能按 slideN.xml 的文件名猜。
+fn ordered_slide_parts(archive: &mut zip::ZipArchive<std::fs::File>) -> Result<Vec<String>, String> {
+    let presentation = "ppt/presentation.xml";
+    let xml = read_zip_text(archive, presentation)
+        .ok_or_else(|| "PowerPoint 包缺少 ppt/presentation.xml".to_owned())?;
+    let document = roxmltree::Document::parse(&xml)
+        .map_err(|error| format!("无法解析 ppt/presentation.xml：{error}"))?;
+    let targets: std::collections::HashMap<String, String> = read_relationships(archive, presentation)?
+        .into_iter()
+        .map(|relationship| (relationship.id, relationship.target))
+        .collect();
+    let mut parts = Vec::new();
+    for node in document
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "sldId")
+    {
+        let relationship_id = node
+            .attribute((OFFICE_REL_ID_NS, "id"))
+            .or_else(|| node.attribute("r:id"))
+            .ok_or_else(|| "演示文稿的幻灯片列表项缺少关系 ID".to_owned())?;
+        let target = targets
+            .get(relationship_id)
+            .ok_or_else(|| format!("演示文稿引用的幻灯片关系不存在：{relationship_id}"))?;
+        parts.push(resolve_zip_target("ppt", target));
+    }
+    Ok(parts)
+}
+
+fn slide_notes(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    slide_part: &str,
+) -> Result<Option<String>, String> {
+    let Some(relationship) = read_relationships(archive, slide_part)?
+        .into_iter()
+        .find(|relationship| relationship.rel_type.ends_with("/notesSlide"))
+    else {
+        return Ok(None);
+    };
+    let base_dir = slide_part.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let notes_part = resolve_zip_target(base_dir, &relationship.target);
+    let xml = read_zip_text(archive, &notes_part)
+        .ok_or_else(|| format!("幻灯片备注关系指向的文件不存在：{notes_part}"))?;
+    let text = extract_pptx_text(&xml);
+    Ok(if text.is_empty() { None } else { Some(text) })
+}
+
+/// 读取走 OPC 包本身：按 sldIdLst 顺序提取 `<a:t>` 文本，备注沿每张幻灯片自己的关系查找。
 fn read_presentation(path: &std::path::Path) -> String {
     let mut slides: Vec<Value> = Vec::new();
     let result: Result<(), String> = (|| {
         let file = std::fs::File::open(path).map_err(|error| format!("无法打开 PowerPoint 文件：{error}"))?;
         let mut archive = zip::ZipArchive::new(file).map_err(|error| format!("不是有效的 .pptx 文件：{error}"))?;
-        let mut names: Vec<String> = Vec::new();
-        for index in 0..archive.len() {
-            if let Ok(entry) = archive.by_index(index) {
-                names.push(entry.name().to_owned());
-            }
-        }
-        let mut slide_names: Vec<(u32, String)> = names
-            .iter()
-            .filter_map(|name| {
-                let number = name
-                    .strip_prefix("ppt/slides/slide")?
-                    .strip_suffix(".xml")?
-                    .parse::<u32>()
-                    .ok()?;
-                Some((number, name.clone()))
-            })
-            .collect();
-        slide_names.sort_by_key(|(number, _)| *number);
-        for (number, name) in &slide_names {
-            let xml = read_zip_text(&mut archive, name)
-                .ok_or_else(|| format!("无法读取幻灯片 {name}"))?;
-            let notes_name = format!("ppt/notesSlides/notesSlide{number}.xml");
-            let notes = read_zip_text(&mut archive, &notes_name).map(|xml| extract_pptx_text(&xml));
+        let slide_parts = ordered_slide_parts(&mut archive)?;
+        for (position, slide_part) in slide_parts.iter().enumerate() {
+            let xml = read_zip_text(&mut archive, slide_part)
+                .ok_or_else(|| format!("无法读取幻灯片 {slide_part}"))?;
+            let notes = slide_notes(&mut archive, slide_part)?;
             slides.push(json!({
-                "index": number,
+                "index": position + 1,
                 "text": extract_pptx_text(&xml),
-                "notes": notes.filter(|text| !text.is_empty()),
+                "notes": notes,
             }));
         }
         Ok(())
@@ -388,9 +482,78 @@ mod tests {
         assert_eq!(edited["removed_slides"], json!(1));
         assert_eq!(edited["slides"], json!(2));
         let read = run(Action::Read, &path, json!({}));
+        let pages = read["slides"].as_array().unwrap();
+        assert_eq!(pages[0]["index"], json!(1), "{read}");
+        assert_eq!(pages[1]["index"], json!(2), "{read}");
         let texts = read["slides"].to_string();
         assert!(texts.contains('A') && texts.contains("C"), "{read}");
         assert!(!texts.contains("B"), "{read}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn reads_slide_order_and_notes_from_relationships_not_file_numbers() {
+        let path = temp_path("rels-order");
+        let presentation = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst><p:sldId id="256" r:id="rId3"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst>
+</p:presentation>"#;
+        let presentation_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="/ppt/slides/slide2.xml"/>
+</Relationships>"#;
+        let slide = |text: &str| {
+            format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#)
+        };
+        let notes = |text: &str| {
+            format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#)
+        };
+        let rels = |target: &str| {
+            format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="{target}"/></Relationships>"#)
+        };
+        let slide_one = slide("FileOne");
+        let slide_two = slide("FileTwo");
+        let notes_one = notes("Note for slide file two");
+        let notes_two = notes("Note for slide file one");
+        let slide_one_rels = rels("../notesSlides/notesSlide2.xml");
+        let slide_two_rels = rels("../notesSlides/notesSlide1.xml");
+        let entries = [
+            ("ppt/presentation.xml", presentation),
+            ("ppt/_rels/presentation.xml.rels", presentation_rels),
+            ("ppt/slides/slide1.xml", slide_one.as_str()),
+            ("ppt/slides/slide2.xml", slide_two.as_str()),
+            ("ppt/slides/_rels/slide1.xml.rels", slide_one_rels.as_str()),
+            ("ppt/slides/_rels/slide2.xml.rels", slide_two_rels.as_str()),
+            ("ppt/notesSlides/notesSlide1.xml", notes_one.as_str()),
+            ("ppt/notesSlides/notesSlide2.xml", notes_two.as_str()),
+        ];
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        for (name, content) in entries {
+            writer
+                .start_file(
+                    name,
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored),
+                )
+                .unwrap();
+            std::io::Write::write_all(&mut writer, content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let read: Value = serde_json::from_str(&read_presentation(&path)).unwrap();
+        let slides = read["slides"].as_array().unwrap();
+        assert_eq!(slides.len(), 2, "{read}");
+        assert_eq!(slides[0]["index"], json!(1), "{read}");
+        assert!(slides[0]["text"].as_str().unwrap().contains("FileTwo"), "{read}");
+        assert!(slides[0]["notes"].as_str().unwrap().contains("Note for slide file two"), "{read}");
+        assert_eq!(slides[1]["index"], json!(2), "{read}");
+        assert!(slides[1]["text"].as_str().unwrap().contains("FileOne"), "{read}");
+        assert!(slides[1]["notes"].as_str().unwrap().contains("Note for slide file one"), "{read}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

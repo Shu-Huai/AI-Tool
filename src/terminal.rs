@@ -92,22 +92,34 @@ impl TerminalTool {
         let mut timed_out = false;
         let mut exit_code = None;
         let mut error = None;
+        let mut out_task = tokio::spawn(drain_opt(stdout, out_capture.clone()));
+        let mut err_task = tokio::spawn(drain_opt(stderr, err_capture.clone()));
         let waiting = tokio::time::timeout_at(deadline, async {
             let status = child.wait().await;
-            let _ = tokio::join!(
-                drain_opt(stdout, out_capture.clone()),
-                drain_opt(stderr, err_capture.clone())
-            );
+            let _ = tokio::join!(&mut out_task, &mut err_task);
             status
         })
         .await;
         match waiting {
             Ok(Ok(status)) => exit_code = status.code(),
-            Ok(Err(wait_error)) => return error_json(format!("等待命令结束失败：{wait_error}")),
+            Ok(Err(wait_error)) => {
+                out_task.abort();
+                err_task.abort();
+                return error_json(format!("等待命令结束失败：{wait_error}"));
+            }
             Err(_) => {
                 timed_out = true;
                 let kill = Box::into_pin(child.kill());
                 let _ = tokio::time::timeout(Duration::from_secs(2), kill).await;
+                if tokio::time::timeout(Duration::from_secs(2), async {
+                    let _ = tokio::join!(&mut out_task, &mut err_task);
+                })
+                .await
+                .is_err()
+                {
+                    out_task.abort();
+                    err_task.abort();
+                }
                 error = Some(format!("命令超过 {timeout} 秒仍未结束，已终止。"));
             }
         }
@@ -689,5 +701,19 @@ mod tests {
         assert_eq!(stdout.chars().count(), 8000, "len {}", stdout.chars().count());
         assert_eq!(value["truncated"], json!(true));
         assert_eq!(value["timed_out"], json!(false));
+    }
+
+    #[test]
+    fn drains_more_than_a_pipe_buffer_without_timing_out() {
+        #[cfg(windows)]
+        let command = "$s = 'a' * 120000; Write-Output $s; Write-Output 'done-marker'";
+        #[cfg(not(windows))]
+        let command = "yes | head -c 120000; printf '\\ndone-marker\\n'";
+        let value = call(&TerminalTool::new(), args(command, None, Some(3)));
+        assert_eq!(value["exit_code"], json!(0), "{value}");
+        assert_eq!(value["timed_out"], json!(false), "{value}");
+        let stdout = value["stdout"].as_str().unwrap();
+        assert_eq!(stdout.chars().count(), 8000, "len {}", stdout.chars().count());
+        assert_eq!(value["truncated"], json!(true));
     }
 }

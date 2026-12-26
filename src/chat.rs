@@ -14,7 +14,7 @@ use crate::vault::{Reference, ToolPermission};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -763,7 +763,7 @@ impl ApprovalGate {
         }
     }
 
-    fn ask_user(&self, name: &str, args: Option<&str>) -> DispatchAction {
+    async fn ask_user(&self, name: &str, args: Option<&str>) -> DispatchAction {
         let request = ApprovalRequest {
             token: next_approval_token(),
             tool: name.to_owned(),
@@ -772,14 +772,22 @@ impl ApprovalGate {
         if self.sender.send(Event::Approval(self.run, request)).is_err() {
             return DispatchAction::skip("无法请求审批，已跳过这次工具调用。");
         }
-        let decision = match self.decisions.lock() {
-            Ok(receiver) => receiver.recv(),
-            Err(_) => return DispatchAction::skip("审批已结束，已跳过这次工具调用。"),
-        };
-        match decision {
-            Ok(true) => DispatchAction::Proceed,
-            Ok(false) => DispatchAction::skip("用户拒绝了这次工具调用。"),
-            Err(_) => DispatchAction::skip("审批已结束，已跳过这次工具调用。"),
+        // 运行在 current_thread 运行时里：不能阻塞 recv，否则停止信号和心跳都无法被轮询。
+        loop {
+            let decision = match self.decisions.lock() {
+                Ok(receiver) => receiver.try_recv(),
+                Err(_) => return DispatchAction::skip("审批已结束，已跳过这次工具调用。"),
+            };
+            match decision {
+                Ok(true) => return DispatchAction::Proceed,
+                Ok(false) => return DispatchAction::skip("用户拒绝了这次工具调用。"),
+                Err(TryRecvError::Disconnected) => {
+                    return DispatchAction::skip("审批已结束，已跳过这次工具调用。");
+                }
+                Err(TryRecvError::Empty) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
         }
     }
 }
@@ -798,7 +806,7 @@ impl AgentHook for ApprovalGate {
             let args = args.as_deref();
             match gate.mode {
                 ToolPermission::Full => DispatchAction::Proceed,
-                ToolPermission::Ask => gate.ask_user(&name, args),
+                ToolPermission::Ask => gate.ask_user(&name, args).await,
                 ToolPermission::Auto => match auto_approval_verdict(&gate.judge, &name, args).await {
                     Some((true, _)) => DispatchAction::Proceed,
                     Some((false, reason)) if !reason.is_empty() => {
@@ -3247,6 +3255,46 @@ mod tests {
             tavily_api_key: tavily_key.to_owned(),
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn pending_approval_can_be_cancelled_without_an_answer() {
+        let (events, delivered) = mpsc::channel::<Event>();
+        let (_decisions, answers) = mpsc::channel::<bool>();
+        let gate = ApprovalGate::new(
+            events,
+            1,
+            ToolPermission::Ask,
+            answers,
+            Settings::default(),
+            String::new(),
+            vec![],
+        );
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_for_test = stop.clone();
+        let (result_tx, result_rx) = mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let result = runtime.block_on(cancellable(
+                async {
+                    let _ = gate.ask_user("demo", None).await;
+                    Ok::<(), String>(())
+                },
+                &stop,
+            ));
+            result_tx.send(result).unwrap();
+        });
+        match delivered.recv_timeout(Duration::from_secs(2)).expect("应收到审批请求") {
+            Event::Approval(1, request) => assert_eq!(request.tool, "demo"),
+            other => panic!("应收到用户审批请求：{other:?}"),
+        }
+        stop_for_test.store(true, Ordering::Relaxed);
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("等待审批时也必须能立即响应停止，而不是等到下一次审批答案");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("已取消"));
+        runner.join().unwrap();
     }
 
     #[test]

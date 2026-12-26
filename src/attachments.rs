@@ -34,7 +34,11 @@ mod tests {
         assert!(parse_uploads(&too_many).unwrap_err().contains("4"));
         let encoded = "A".repeat(MAX_FILE_BYTES.div_ceil(3) * 4 + 4);
         let too_large = json!([{"name":"test.jpg","data": encoded}]);
-        assert!(parse_uploads(&too_large).unwrap_err().contains("4 MiB"));
+        assert!(parse_uploads(&too_large).unwrap_err().contains("10 MiB"));
+        let mut large_pdf = vec![0u8; MAX_FILE_BYTES];
+        large_pdf[..5].copy_from_slice(b"%PDF-");
+        let upload = Upload::from_bytes("large.pdf", large_pdf).expect("10 MiB 的附件应被接受");
+        assert_eq!(upload.bytes().len(), MAX_FILE_BYTES);
     }
 }
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -120,7 +124,7 @@ impl Upload {
             return Err(format!("附件 {name} 没有内容。"));
         }
         if bytes.len() > MAX_FILE_BYTES {
-            return Err(format!("附件 {name} 超过 4 MiB。"));
+            return Err(format!("附件 {name} 超过 10 MiB。"));
         }
 
         let extension = Path::new(&name)
@@ -230,7 +234,7 @@ pub fn parse_uploads(value: &Value) -> Result<Vec<Upload>, String> {
             .as_str()
             .ok_or_else(|| format!("附件 {name} 缺少数据。"))?;
         if data.len() > MAX_FILE_BYTES.div_ceil(3) * 4 {
-            return Err(format!("附件 {name} 超过 4 MiB。"));
+            return Err(format!("附件 {name} 超过 10 MiB。"));
         }
         let bytes = STANDARD
             .decode(data)
@@ -238,7 +242,7 @@ pub fn parse_uploads(value: &Value) -> Result<Vec<Upload>, String> {
         let upload = Upload::from_bytes(&name, bytes)?;
         total += upload.bytes().len();
         if total > MAX_TOTAL_BYTES {
-            return Err("每条消息的附件总大小最多为 8 MiB。".to_owned());
+            return Err("每条消息的附件总大小最多为 20 MiB。".to_owned());
         }
         uploads.push(upload);
     }
@@ -255,7 +259,7 @@ pub(crate) fn validate_batch(uploads: &[Upload]) -> Result<(), String> {
         .sum::<usize>()
         > MAX_TOTAL_BYTES
     {
-        return Err("每条消息的附件总大小最多为 8 MiB。".to_owned());
+        return Err("每条消息的附件总大小最多为 20 MiB。".to_owned());
     }
     Ok(())
 }
@@ -276,7 +280,7 @@ pub(crate) fn read_limited(path: &Path, name: &str) -> Result<Vec<u8>, String> {
         return Err(format!("附件 {name} 需要是普通文件。"));
     }
     if info.len() > MAX_FILE_BYTES as u64 {
-        return Err(format!("附件 {name} 超过 4 MiB。"));
+        return Err(format!("附件 {name} 超过 10 MiB。"));
     }
     let file = fs::File::open(path).map_err(|_| format!("无法打开附件 {name}。"))?;
     let mut bytes = Vec::new();
@@ -284,7 +288,7 @@ pub(crate) fn read_limited(path: &Path, name: &str) -> Result<Vec<u8>, String> {
         .read_to_end(&mut bytes)
         .map_err(|_| format!("无法读取附件 {name}。"))?;
     if bytes.len() > MAX_FILE_BYTES {
-        return Err(format!("附件 {name} 超过 4 MiB。"));
+        return Err(format!("附件 {name} 超过 10 MiB。"));
     }
     Ok(bytes)
 }

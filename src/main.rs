@@ -115,6 +115,7 @@ struct AttachmentReply {
 /// 一句普通输入正在等意图分类：回来后还要按这个快照决定要不要发出。
 struct IntentJob {
     token: u64,
+    navigation: u64,
     text: String,
     uploads: Vec<attachments::Upload>,
     entry: vault::Entry,
@@ -125,6 +126,45 @@ struct IntentReply {
     view: &'static str,
     token: u64,
     plan: intent::Plan,
+}
+
+/// 每个视图的页面导航代次（新建/切换会话时递增）。
+#[derive(Default)]
+struct IntentNavigation {
+    generations: RefCell<std::collections::BTreeMap<&'static str, u64>>,
+}
+
+impl IntentNavigation {
+    fn current(&self, view: &'static str) -> u64 {
+        self.generations.borrow().get(view).copied().unwrap_or(0)
+    }
+
+    fn advance(&self, view: &'static str) {
+        let mut generations = self.generations.borrow_mut();
+        let next = generations.get(view).copied().unwrap_or(0).wrapping_add(1);
+        generations.insert(view, next);
+    }
+
+    fn accepts(&self, view: &'static str, navigation: u64) -> bool {
+        self.current(view) == navigation
+    }
+}
+
+#[cfg(test)]
+mod intent_navigation_tests {
+    use super::IntentNavigation;
+
+    #[test]
+    fn navigation_only_invalidates_the_view_that_moved() {
+        let navigation = IntentNavigation::default();
+        let pending = navigation.current("result");
+        assert!(navigation.accepts("result", pending));
+
+        navigation.advance("result");
+        assert!(!navigation.accepts("result", pending));
+        assert!(navigation.accepts("quick", navigation.current("quick")));
+        assert!(navigation.accepts("result", navigation.current("result")));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -438,6 +478,8 @@ struct App {
     approval_answered: Cell<Option<u64>>,
     /// 等分类结果的发送请求；每个视图最多一条。
     intent_jobs: RefCell<std::collections::BTreeMap<&'static str, IntentJob>>,
+    /// 每个视图的导航代次；切换或新建会话后，旧代次的分类结果必须丢弃。
+    intent_navigation: IntentNavigation,
     intent_sender: mpsc::Sender<IntentReply>,
     intent_replies: Receiver<IntentReply>,
     intent_sequence: Cell<u64>,
@@ -772,6 +814,7 @@ unsafe fn start_engine(
                 approval_answer: RefCell::new(None),
                 approval_answered: Cell::new(None),
                 intent_jobs: RefCell::new(std::collections::BTreeMap::new()),
+                intent_navigation: IntentNavigation::default(),
                 intent_sender,
                 intent_replies,
                 intent_sequence: Cell::new(0),
@@ -1157,7 +1200,7 @@ impl App {
         if self.sync.poll(|| self.settings(), |next| self.apply_synced_settings(next)) {
             self.preferences.webdav_state(&self.sync.view(false));
             self.reconcile_deleted_conversations();
-            full::render_history(self);
+            full::refresh_history(self);
         }
         while let Ok(report) = self.reports.try_recv() {
             let Some(active) = self.active.take() else {
@@ -2013,7 +2056,7 @@ impl App {
                     let size = file.bytes().len();
                     total += size;
                     if total > byte_budget {
-                        return Err("待发送附件合计不能超过 8 MiB。".to_owned());
+                        return Err("待发送附件合计不能超过 20 MiB。".to_owned());
                     }
                     files.push(serde_json::json!({"name":file.name(),"size":size,"data":file.base64_data()}));
                 }
@@ -2064,7 +2107,8 @@ impl App {
             } else {
                 IsWindowVisible(self.view_panel(reply.view).window) != 0
             };
-            let still_here = if reply.view == "full" {
+            let same_navigation = self.intent_navigation.accepts(reply.view, job.navigation);
+            let still_here = same_navigation && if reply.view == "full" {
                 full::current_id(self) == job.existing
             } else {
                 self.view_panel(reply.view).session_id.borrow().as_deref() == job.existing.as_deref()
@@ -2086,6 +2130,11 @@ impl App {
             );
             self.finish_send(reply.view, accepted, &job.text);
         }
+    }
+
+    /// 页面开始新对话或切换到另一会话：让此前还在等分类的发送全部过期。
+    fn invalidate_intents(&self, view: &'static str) {
+        self.intent_navigation.advance(view);
     }
 
     /// 告诉页面这一轮的发送已经处理完：成功才清掉输入框，失败保留草稿。
@@ -2127,8 +2176,10 @@ impl App {
             let search_configured = settings.search_configured();
             let message = text.to_owned();
             let planned_text = message.clone();
+            let navigation = self.intent_navigation.current(view);
             self.intent_jobs.borrow_mut().insert(view, IntentJob {
                 token,
+                navigation,
                 text: message,
                 uploads,
                 entry,
@@ -2585,9 +2636,9 @@ impl App {
             let outcome = match &replacing {
                 // 换目标语言重译：上一版译文直接改写，历史里不会留下同一段的两种译文。
                 Some(round) => session::replace_translation(
-                    store, &binding.id, round, answer, &reasoning, &work, direction, thinking, &anchor, at,
+                    store, &binding.id, round, answer, &reasoning, &work, direction, thinking, &anchor, note, at,
                 )
-                    .and_then(|()| store.finish_run(&binding.id, vault::RunPhase::Completed, note, at).map(|_| ())),
+                    .and_then(|()| store.finish_run(&binding.id, vault::RunPhase::Completed, None, at).map(|_| ())),
                 None => {
                     let kind = direction.map_or(vault::ReplyKind::FollowUp, vault::ReplyKind::Translation);
                     session::complete_with_note(store, &binding.id, answer, &reasoning, &work, note, Some(kind), at)
@@ -2595,6 +2646,8 @@ impl App {
             };
             if let Err(error) = outcome {
                 selection::diagnostic(&format!("写入答复失败（{}）：{error}", binding.id));
+                let reason = format!("写入答复失败：{error}");
+                let _ = store.finish_run(&binding.id, vault::RunPhase::Failed, Some(&reason), at);
             }
         }
         if let (Some(round), Some(new_id)) = (&replacing, live_id) {
@@ -2711,6 +2764,7 @@ impl App {
     /// 把窗口重画成空白。旧会话文件保留，其他窗口若还在看同一条流则不能打断。
     unsafe fn new_conversation(&self, view: &'static str) {
         let panel = self.view_panel(view);
+        self.invalidate_intents(view);
         let kind = panel.kind.get();
         self.clear_pending_thinking(view);
         self.clear_pending_permission(view);

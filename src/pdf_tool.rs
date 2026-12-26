@@ -124,35 +124,25 @@ impl PdfTool {
         if markdown.trim().is_empty() {
             return error_json("create 需要非空的 markdown 内容");
         }
-        let source = match temp_path(path, "md") {
-            Ok(source) => source,
-            Err(error) => return error_json(error),
-        };
-        if let Err(error) = std::fs::write(&source, markdown) {
-            return error_json(format!("无法写入临时 Markdown：{error}"));
-        }
         let size = args.font_size.unwrap_or(11.0);
         let size = if size.is_finite() && (4.0..=72.0).contains(&size) { size } else { 11.0 };
-        let result = pdfrs_call(|| {
-            pdfrs::markdown::markdown_to_pdf_with_options(
-                &source.to_string_lossy(),
-                &path.to_string_lossy(),
-                "Helvetica",
-                size,
-            )
-        });
-        let _ = std::fs::remove_file(&source);
-        match result {
+        match write_pdf_document(path, markdown, |source, target| {
+            pdfrs_call(|| {
+                pdfrs::markdown::markdown_to_pdf_with_options(
+                    &source.to_string_lossy(),
+                    &target.to_string_lossy(),
+                    "Helvetica",
+                    size,
+                )
+            })
+        }) {
             Ok(()) => json!({
                 "ok": true,
                 "path": path.display().to_string(),
                 "font_size": size,
             })
             .to_string(),
-            Err(error) => {
-                let _ = std::fs::remove_file(path);
-                error_json(format!("无法创建 PDF：{error}"))
-            }
+            Err(error) => error_json(error),
         }
     }
 
@@ -188,14 +178,28 @@ impl PdfTool {
             }
             let refs: Vec<&str> = paths.iter().map(|value| value.as_str()).collect();
             let output = path.to_string_lossy().into_owned();
-            return match pdfrs_call(|| pdfrs::pdf_ops::merge_pdfs(&refs, &output)) {
-                Ok(()) => json!({
-                    "ok": true,
-                    "path": output,
-                    "merge": sources.len(),
-                })
-                .to_string(),
-                Err(error) => error_json(format!("无法合并 PDF：{error}")),
+            let temp = match temp_path(path, "pdf") {
+                Ok(temp) => temp,
+                Err(error) => return error_json(error),
+            };
+            let temp_string = temp.to_string_lossy().into_owned();
+            return match pdfrs_call(|| pdfrs::pdf_ops::merge_pdfs(&refs, &temp_string)) {
+                Ok(()) => match std::fs::rename(&temp, path) {
+                    Ok(()) => json!({
+                        "ok": true,
+                        "path": output,
+                        "merge": sources.len(),
+                    })
+                    .to_string(),
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&temp);
+                        error_json(format!("无法写回 PDF：{error}"))
+                    }
+                },
+                Err(error) => {
+                    let _ = std::fs::remove_file(&temp);
+                    error_json(format!("无法合并 PDF：{error}"))
+                }
             };
         }
 
@@ -250,6 +254,33 @@ impl PdfTool {
                 let _ = std::fs::remove_file(&temp);
                 error_json(error)
             }
+        }
+    }
+}
+
+fn write_pdf_document<F>(path: &Path, markdown: &str, write: F) -> Result<(), String>
+where
+    F: FnOnce(&Path, &Path) -> Result<(), String>,
+{
+    let source = temp_path(path, "md")?;
+    if let Err(error) = std::fs::write(&source, markdown) {
+        let _ = std::fs::remove_file(&source);
+        return Err(format!("无法写入临时 Markdown：{error}"));
+    }
+    let target = temp_path(path, "pdf")?;
+    let result = write(&source, &target);
+    let _ = std::fs::remove_file(&source);
+    match result {
+        Ok(()) => match std::fs::rename(&target, path) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = std::fs::remove_file(&target);
+                Err(format!("无法写回 PDF：{error}"))
+            }
+        },
+        Err(error) => {
+            let _ = std::fs::remove_file(&target);
+            Err(format!("无法创建 PDF：{error}"))
         }
     }
 }
@@ -599,6 +630,26 @@ mod tests {
         let content = read.get("content").and_then(Value::as_str).unwrap_or_default();
         assert!(content.contains("Hello PDF"), "{read}");
         assert_eq!(read["pages"], json!(1), "{read}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn failed_create_preserves_an_existing_pdf_and_removes_its_temp_file() {
+        let path = temp_path_for("kept");
+        let original = b"%PDF-1.4\noriginal-bytes\n";
+        std::fs::write(&path, original).unwrap();
+        let error = write_pdf_document(&path, "# replacement", |_source, target| {
+            std::fs::write(target, b"partial output").unwrap();
+            Err("simulated writer failure".to_owned())
+        })
+        .unwrap_err();
+        assert!(error.contains("simulated writer failure"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![path.file_name().unwrap().to_string_lossy().into_owned()]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

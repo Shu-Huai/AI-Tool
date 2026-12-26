@@ -128,6 +128,14 @@ pub fn render_history(app: &App) {
     app.full.run_script(&history_script(&html, page.has_more));
 }
 
+/// 同步轮询只刷新首屏已有行，不打断已经翻页加载的旧会话。
+pub fn refresh_history(app: &App) {
+    let current = app.full.current.borrow().clone();
+    let page = sessions_page(app, 0, HISTORY_BATCH);
+    let html = history_html(&page.sessions, current.as_deref(), vault::now_millis());
+    app.full.run_script(&refresh_history_script(&html, page.has_more));
+}
+
 /// 打开一个历史会话：渲染全部消息；还在生成就只订阅，不重新发起。
 pub fn render_session(app: &App, id: &str) {
     draw_session(app, id, true);
@@ -142,6 +150,9 @@ pub fn settle(app: &App, id: &str) {
 }
 
 fn draw_session(app: &App, id: &str, navigate: bool) {
+    if navigate {
+        app.invalidate_intents("full");
+    }
     app.clear_pending_permission("full");
     // 生成中的会话必须整段读：流式重画按轮取下标，缺了前面的消息会错位。
     // 已经结束的会话只读会话头和最后几段，往前的留给上滚。
@@ -322,6 +333,7 @@ pub fn update_references(app: &App, run: u64, references: &[vault::Reference]) {
 
 /// 清空右栏，回到「新建会话」。
 pub fn new_session(app: &App) {
+    app.invalidate_intents("full");
     app.clear_pending_thinking("full");
     app.clear_pending_permission("full");
     app.clear_pending_model("full");
@@ -388,6 +400,7 @@ pub fn handle(app: &App, message: &serde_json::Value) {
         }
         Some("history-more") => {
             let offset = message["offset"].as_u64().unwrap_or(0) as usize;
+            let epoch = message["epoch"].as_u64().unwrap_or(0);
             let limit = message["limit"]
                 .as_u64()
                 .map_or(HISTORY_BATCH, |value| value.clamp(1, 100) as usize);
@@ -400,8 +413,8 @@ pub fn handle(app: &App, message: &serde_json::Value) {
             };
             let literal = serde_json::to_string(&html).unwrap_or_else(|_| "\"\"".to_owned());
             app.full.run_script(&format!(
-                "window.appendHistory({literal},{});",
-                page.has_more
+                "window.appendHistory({literal},{},{},{});",
+                page.has_more, offset, epoch
             ));
         }
         Some("older") => load_older(app, message),
@@ -1129,6 +1142,11 @@ fn history_script(html: &str, has_more: bool) -> String {
     format!("window.setHistory({literal},{has_more});")
 }
 
+fn refresh_history_script(html: &str, has_more: bool) -> String {
+    let literal = serde_json::to_string(html).unwrap_or_else(|_| "\"\"".to_owned());
+    format!("window.refreshHistory({literal},{has_more});")
+}
+
 fn transcript_script(html: &str) -> String {
     let literal = serde_json::to_string(html).unwrap_or_else(|_| "\"\"".to_owned());
     format!("window.setTranscript({literal});")
@@ -1192,6 +1210,12 @@ mod tests {
     fn history_script_tells_the_page_whether_more_exist() {
         assert!(history_script("", true).contains("window.setHistory(\"\",true)"));
         assert!(history_script("", false).contains("window.setHistory(\"\",false)"));
+    }
+
+    #[test]
+    fn refresh_history_script_keeps_loaded_pages() {
+        assert!(refresh_history_script("", true).contains("window.refreshHistory(\"\",true)"));
+        assert!(refresh_history_script("row", false).contains("window.refreshHistory(\"row\",false)"));
     }
 
     #[test]

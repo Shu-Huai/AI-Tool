@@ -743,7 +743,7 @@ function bindComposer(){
     picking={token:++pickToken,key:draftKey};
     update();
     post({kind:'pick-attachments',token:picking.token,remaining:4-files.length,
-      byteBudget:8388608-files.reduce(function(sum,file){return sum+file.size;},0)});
+      byteBudget:20971520-files.reduce(function(sum,file){return sum+file.size;},0)});
   });
   window.addAttachments=function(token,error,batch){
     if(!picking||picking.token!==token){ return; }
@@ -1607,13 +1607,15 @@ const CHAT_SCRIPT: &str = r#"(function(){
   var moreNote=document.getElementById('history-more');
   var sentinel=document.getElementById('history-sentinel');
   var scroller=history.parentElement;
-  var pendingMore=false, hasMore=true;
+  var pendingMore=false, hasMore=true, loaded=history.querySelectorAll('[data-history]').length;
+  var pendingOffset=null, historyEpoch=0;
   function loadMore(){
     if(pendingMore||!hasMore){return;}
-    var offset=history.querySelectorAll('[data-history]').length;
+    var offset=loaded;
     if(!offset){return;}
     pendingMore=true;
-    post({kind:'history-more',offset:offset,limit:20});
+    pendingOffset=offset;
+    post({kind:'history-more',offset:offset,limit:20,epoch:historyEpoch});
   }
   function observeMore(){
     if(!('IntersectionObserver' in window)||!sentinel){return;}
@@ -1625,11 +1627,24 @@ const CHAT_SCRIPT: &str = r#"(function(){
     window.historyObserver.disconnect();
     window.historyObserver.observe(sentinel);
   }
-  function settleMore(more){
-    hasMore=more!==false;
-    pendingMore=false;
+  function updateHistoryChrome(){
     moreNote.hidden=hasMore||!history.querySelector('[data-history]');
     sentinel.hidden=!hasMore;
+  }
+  function settleMore(more,resetLoaded){
+    hasMore=more!==false;
+    pendingMore=false;
+    pendingOffset=null;
+    if(resetLoaded){ loaded=history.querySelectorAll('[data-history]').length; }
+    updateHistoryChrome();
+  }
+  function updateHistoryRow(row,next,group){
+    ['title','aria-current','data-group'].forEach(function(name){
+      var value=name==='data-group'?group:next.getAttribute(name);
+      if(row.getAttribute(name)!==value){ row.setAttribute(name,value); }
+    });
+    var label=row.querySelector('span'), nextLabel=next.querySelector('span');
+    if(label&&nextLabel&&label.textContent!==nextLabel.textContent){ label.textContent=nextLabel.textContent; }
   }
   function sectionFor(group){
     var section=history.querySelector('.history-section[data-group="'+group+'"]');
@@ -1646,6 +1661,7 @@ const CHAT_SCRIPT: &str = r#"(function(){
     return section;
   }
   window.setHistory=function(html,more){
+    historyEpoch+=1;
     var top=scroller.scrollTop;
     var template=document.createElement('template');
     template.innerHTML=html;
@@ -1654,7 +1670,7 @@ const CHAT_SCRIPT: &str = r#"(function(){
     if(!nextRows.length){
       if(history.innerHTML!==html){ history.innerHTML=html; }
       filterHistory();
-      settleMore(more);
+      settleMore(more,true);
       observeMore();
       return;
     }
@@ -1679,12 +1695,7 @@ const CHAT_SCRIPT: &str = r#"(function(){
           existing.set(id,row);
           added.push(row);
         } else {
-          ['title','aria-current','data-group'].forEach(function(name){
-            var value=name==='data-group'?group:next.getAttribute(name);
-            if(row.getAttribute(name)!==value){ row.setAttribute(name,value); }
-          });
-          var label=row.querySelector('span'), nextLabel=next.querySelector('span');
-          if(label&&nextLabel&&label.textContent!==nextLabel.textContent){ label.textContent=nextLabel.textContent; }
+          updateHistoryRow(row,next,group);
         }
         rows.push(row);
       });
@@ -1701,18 +1712,31 @@ const CHAT_SCRIPT: &str = r#"(function(){
     });
     filterHistory();
     scroller.scrollTop=top;
-    settleMore(more);
+    settleMore(more,true);
     observeMore();
     added.filter(function(row){ return !row.hidden; }).slice(0,5).forEach(function(row,index){
       window.replayMotion(row,'is-arriving',index);
     });
   };
-  window.appendHistory=function(html,more){
+  window.appendHistory=function(html,more,offset,epoch){
+    if(epoch!==historyEpoch){ return; }
+    if(!pendingMore||offset!==pendingOffset){ return; }
+    if(offset!==loaded){
+      pendingMore=false;
+      pendingOffset=null;
+      if(hasMore){ observeMore(); }
+      return;
+    }
+    var added=[];
     if(html){
       var template=document.createElement('template');
       template.innerHTML=html;
-      var added=[];
+      var existing=new Set();
+      history.querySelectorAll('[data-history]').forEach(function(row){ existing.add(row.getAttribute('data-history')); });
       template.content.querySelectorAll('[data-history]').forEach(function(row){
+        var id=row.getAttribute('data-history');
+        if(existing.has(id)){ row.remove(); return; }
+        existing.add(id);
         var group=row.getAttribute('data-group')==='today'?'today':'earlier';
         sectionFor(group).appendChild(row);
         added.push(row);
@@ -1722,8 +1746,71 @@ const CHAT_SCRIPT: &str = r#"(function(){
         window.replayMotion(row,'is-arriving',index);
       });
     }
-    settleMore(more);
+    loaded=history.querySelectorAll('[data-history]').length;
+    if(!added.length){ more=false; }
+    settleMore(more,false);
     if(hasMore){ observeMore(); }
+  };
+  window.refreshHistory=function(html,more){
+    var template=document.createElement('template');
+    template.innerHTML=html||'';
+    var nextRows=template.content.querySelectorAll('[data-history]');
+    if(!nextRows.length){
+      if(!history.querySelectorAll('[data-history]').length){
+        history.innerHTML=html||'';
+        filterHistory();
+        settleMore(false,true);
+      }
+      return;
+    }
+    history.querySelectorAll(':scope > .side-empty').forEach(function(node){ node.remove(); });
+    var existing=new Map();
+    history.querySelectorAll('[data-history]').forEach(function(row){ existing.set(row.getAttribute('data-history'),row); });
+    var nextIds=new Set();
+    var nextByGroup={today:[],earlier:[]};
+    var added=[];
+    nextRows.forEach(function(next){
+      var id=next.getAttribute('data-history');
+      var group=next.getAttribute('data-group')==='today'?'today':'earlier';
+      var row=existing.get(id);
+      if(!row){
+        row=next.cloneNode(true);
+        existing.set(id,row);
+        added.push(row);
+      } else {
+        updateHistoryRow(row,next,group);
+      }
+      nextIds.add(id);
+      nextByGroup[group].push(row);
+    });
+    ['today','earlier'].forEach(function(group){
+      var firstRows=nextByGroup[group];
+      var existingSection=history.querySelector('.history-section[data-group="'+group+'"]');
+      if(!firstRows.length&&!existingSection){ return; }
+      var target=sectionFor(group);
+      var extras=[];
+      target.querySelectorAll(':scope > [data-history]').forEach(function(row){
+        if(!nextIds.has(row.getAttribute('data-history'))){ extras.push(row); }
+      });
+      var ordered=firstRows.concat(extras);
+      var anchor=null;
+      for(var index=ordered.length-1; index>=0; index--){
+        var row=ordered[index];
+        if(row.parentNode!==target||row.nextElementSibling!==anchor){ target.insertBefore(row,anchor); }
+        anchor=row;
+      }
+    });
+    history.querySelectorAll('.history-section').forEach(function(section){
+      if(!section.querySelector('[data-history]')){ section.remove(); }
+    });
+    filterHistory();
+    loaded=history.querySelectorAll('[data-history]').length;
+    if(more!==false){ hasMore=true; }
+    updateHistoryChrome();
+    added.filter(function(row){ return !row.hidden; }).slice(0,5).forEach(function(row,index){
+      window.replayMotion(row,'is-arriving',index);
+    });
+    if(!pendingMore&&hasMore){ observeMore(); }
   };
   window.setConversation=function(title,html,id){
     var switched=id!==currentConversation;
@@ -2519,6 +2606,14 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
   function updateResolution(){
     resolve.disabled=webdavRunning||!syncRows.querySelector('input:checked');
   }
+  function selectedChoices(){
+    var choices=Object.create(null);
+    syncRows.querySelectorAll('fieldset').forEach(function(row){
+      var checked=row.querySelector('input:checked');
+      if(checked){ choices[row.dataset.path]=checked.value; }
+    });
+    return choices;
+  }
   syncRows.addEventListener('change',updateResolution);
   window.setWebDavState=function(state){
     webdavRunning=!!state.running;
@@ -2533,6 +2628,7 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
     dav('status').textContent=state.status||'';
     document.querySelector('[data-action=webdav-save]').disabled=webdavRunning;
     document.querySelector('[data-action=webdav-now]').disabled=webdavRunning||!state.url;
+    var previousChoices=selectedChoices();
     syncRows.textContent='';
     var conflicts=state.conflicts||[];
     dav('conflict-section').hidden=!conflicts.length;
@@ -2548,6 +2644,7 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
         radio.name='sync-choice-'+index;
         radio.value=choice[0];
         radio.disabled=webdavRunning;
+        if(previousChoices[conflict.path]===choice[0]){ radio.checked=true; }
         text.textContent=choice[1]+' · '+choice[2];
         option.append(radio,text);
         row.append(option);
@@ -2677,12 +2774,11 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
       return;
     }
     if(name==='webdav-resolve'){
-      var choices=Object.create(null);
-      syncRows.querySelectorAll('fieldset').forEach(function(row){
-        var checked=row.querySelector('input:checked');
-        if(checked){ choices[row.dataset.path]=checked.value; }
-      });
-      post({kind:name,choices:choices});
+      post({kind:name,choices:selectedChoices()});
+      return;
+    }
+    if(name==='webdav-now'){
+      post({kind:name,choices:selectedChoices()});
       return;
     }
     if(name==='save'||name==='probe'){
@@ -3276,7 +3372,14 @@ mod tests {
         assert!(page.contains("window.setConversation"));
         assert!(page.contains("id=\"history-sentinel\""), "历史列表要有滚动哨兵");
         assert!(page.contains("window.appendHistory"), "要能增量追加历史");
-        assert!(page.contains("kind:'history-more'"), "滚到底要能再要一批");
+        assert!(page.contains("window.refreshHistory"), "同步轮询只能刷新首屏，不能重绘已翻页列表");
+        assert!(page.contains("window.appendHistory=function(html,more,offset,epoch)"));
+        assert!(
+            page.contains("kind:'history-more',offset:offset,limit:20,epoch:historyEpoch"),
+            "滚到底要能再要一批"
+        );
+        assert!(page.contains("if(epoch!==historyEpoch){ return; }"), "旧代次响应必须丢弃");
+        assert!(page.contains("if(offset!==loaded)"), "只接受与已加载条数匹配的追加响应");
         assert!(page.contains("rootMargin:'200px'"), "提前 200 像素开始加载");
         assert!(page.contains("group==='today'?'今天':'更早'"), "追加的组要自带标题");
         assert!(page.contains("window.prependTranscript"), "正文要能往前追加");
@@ -3701,6 +3804,10 @@ mod tests {
         assert!(page.contains("data-field=\"tavily_api_key\""));
         assert!(page.contains("id=\"dav-url\""));
         assert!(page.contains("data-action=\"webdav-save\""));
+        assert!(page.contains("var previousChoices=selectedChoices();"), "同步状态刷新前要先保留冲突选择");
+        assert!(page.contains("if(previousChoices[conflict.path]===choice[0]){ radio.checked=true; }"));
+        assert!(page.contains("if(name==='webdav-now'){"), "立即同步也要提交当前已选的冲突处理");
+        assert!(page.contains("post({kind:name,choices:selectedChoices()});"));
         assert!(page.contains("data-action=\"probe\" data-probe=\"dav\""));
         assert!(page.contains("data-probe-status=\"dav\""));
         assert!(page.contains("kind:'probe',probe:'dav'"));
@@ -4039,6 +4146,12 @@ mod tests {
         assert!(!page.contains("window.setModel("), "{page}");
         assert!(page.contains(r#"<script type="application/json" id="model-initial">"#), "{page}");
         assert!(page.contains("window.setModelState=function"), "{page}");
+    }
+
+    #[test]
+    fn attachment_picker_allows_the_documented_total_size() {
+        assert!(COMMON_SCRIPT.contains("byteBudget:20971520-files.reduce"), "附件总预算应与 20 MiB 的产品口径一致");
+        assert!(!COMMON_SCRIPT.contains("byteBudget:8388608-files.reduce"), "选择器不应再按旧的 8 MiB 拦截");
     }
 
     #[test]

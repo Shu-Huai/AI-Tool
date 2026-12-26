@@ -1578,14 +1578,28 @@ impl Vault {
             return Ok(None);
         };
         let new_id = self.free_id(at)?;
-        copy_tree(&self.session_dir(id)?, &self.session_dir(&new_id)?).map_err(Error::Io)?;
+        let destination = self.session_dir(&new_id)?;
+        if let Err(error) = copy_tree_strict(&self.session_dir(id)?, &destination) {
+            let _ = fs::remove_dir_all(&destination);
+            return Err(Error::Io(error));
+        }
         let mut copy = source;
         copy.id = new_id.clone();
         copy.revision = 1;
         copy.created_at = at;
         copy.updated_at = at;
         copy.title = format!("{}（冲突副本）", copy.title);
-        write_atomic(&self.meta_path(&new_id)?, &serde_json::to_vec_pretty(&copy)?).map_err(Error::Io)?;
+        let meta = match serde_json::to_vec_pretty(&copy) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&destination);
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = write_atomic(&self.meta_path(&new_id)?, &meta) {
+            let _ = fs::remove_dir_all(&destination);
+            return Err(Error::Io(error));
+        }
         Ok(Some(new_id))
     }
 
@@ -1997,6 +2011,22 @@ fn read_device(root: &Path) -> io::Result<String> {
     let bytes = serde_json::to_vec_pretty(&Device { id: id.clone() }).map_err(io::Error::other)?;
     write_atomic(&path, &bytes)?;
     Ok(id)
+}
+
+/// 递归复制目录。冲突副本必须完整，任何一个文件复制失败都返回错误。
+fn copy_tree_strict(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree_strict(&source, &target)?;
+        } else {
+            fs::copy(&source, &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// 递归复制目录。备份用，遇到个别读不了的文件就跳过，不让整个备份失败。

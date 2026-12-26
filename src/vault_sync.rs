@@ -275,11 +275,16 @@ pub fn sync(
     let mut transfer_errors = BTreeMap::new();
 
     // 分叉：本地这次保存另存为副本，原标识跟随远端，才不会再撞第二次。
+    // 副本必须完整落盘后才能丢弃本地原标识；否则返回错误，保留现场等下次重试。
     for id in &plan.conflicts {
-        if let Ok(Some(copy)) = vault.copy_session(id, at) {
-            report.conflicts.push(copy);
-        }
-        vault.drop_session(id).map_err(|error| error.to_string())?;
+        let copy = vault
+            .copy_session(id, at)
+            .map_err(|error| format!("无法为冲突会话保留本地副本：{error}"))?
+            .ok_or_else(|| "无法为冲突会话保留本地副本：本地会话不存在。".to_owned())?;
+        vault
+            .drop_session(id)
+            .map_err(|error| format!("冲突副本已保留，但清理本地旧标识失败：{error}"))?;
+        report.conflicts.push(copy);
     }
     for id in &plan.pull {
         let Some(entry) = remote_index.sessions.get(id) else { continue };
@@ -734,6 +739,39 @@ mod tests {
         assert!(kept.messages.iter().any(|message| message.text == "乙补充"));
         let original = b.load(&id).unwrap().expect("原标识跟随远端");
         assert!(original.messages.iter().any(|message| message.text == "甲补充"));
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn conflict_copy_failure_keeps_the_local_branch_and_leaves_remote_untouched() {
+        let mut remote = Fake::default();
+        let (dir_a, mut a) = vault_at("conflict-copy-fail-a");
+        let (dir_b, mut b) = vault_at("conflict-copy-fail-b");
+        let id = ask(&mut a, "原始", 1_000);
+        let device_a = a.device().to_owned();
+        let device_b = b.device().to_owned();
+        sync(&mut a, &mut remote, &device_a, 2_000).unwrap();
+        sync(&mut b, &mut remote, &device_b, 2_100).unwrap();
+
+        a.append(&id, Role::User, "甲补充", 3_000).unwrap();
+        b.append(&id, Role::User, "乙补充", 3_500).unwrap();
+        sync(&mut a, &mut remote, &device_a, 4_000).unwrap();
+
+        // 占满这一毫秒的全部候选 id，让冲突副本的分配在复制前就失败。
+        let at = 4_100;
+        let sessions = b.root().join("sessions");
+        for attempt in 0..=u8::MAX {
+            std::fs::write(sessions.join(format!("{at:012x}-{attempt:02x}")), b"occupied").unwrap();
+        }
+        let remote_before = remote.files.clone();
+        let error = sync(&mut b, &mut remote, &device_b, at).expect_err("无法保留冲突副本时必须中止同步");
+
+        assert!(error.contains("冲突"), "{error}");
+        let local = b.load(&id).unwrap().expect("本地分支不能因副本失败被删除");
+        assert!(local.messages.iter().any(|message| message.text == "乙补充"));
+        assert!(!local.messages.iter().any(|message| message.text == "甲补充"));
+        assert_eq!(remote.files, remote_before, "副本失败后不应继续拉取或发布索引");
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
     }
