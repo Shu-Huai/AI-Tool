@@ -52,8 +52,8 @@ cargo build --release --locked
 
 ### 安装包发布
 
-在 Windows 上构建后，可运行 `.\installer\Build-Installer.ps1 -AppExecutable .\target\release\selection-spike.exe -Version 0.5.2`，版本号使用 `Cargo.toml` 中的当前版本，产物在 `target\distribution`。
+在 Windows 上构建后，可运行 `.\installer\Build-Installer.ps1 -AppExecutable .\target\release\selection-spike.exe -Version 0.5.3`，版本号使用 `Cargo.toml` 中的当前版本，产物在 `target\distribution`。
 
-向 GitHub 推送与 Cargo 版本一致的稳定标签（例如 `v0.5.2`）时，发布工作流会运行测试，构建并验证安装包，然后上传到 GitHub Releases。应用内检测使用公开发布的 `AI-Tool-Setup-x64.exe`。
+向 GitHub 推送与 Cargo 版本一致的稳定标签（例如 `v0.5.3`）时，发布工作流会运行测试，构建并验证安装包，然后上传到 GitHub Releases。应用内检测使用公开发布的 `AI-Tool-Setup-x64.exe`。
 
 应用内图标统一使用本地 SVG。按钮、折叠箭头、状态勾选和品牌标记禁止用字符或 Emoji 充当图标。WebView 按钮复用 `design::icon` 并提供可访问名称，[共享 SVG](assets/tray-icons.svg) 里的符号仍供界面图标复用；托盘菜单由自绘的 Win32 弹出菜单承载，以便跟随主题。Windows 标题栏的系统按钮由操作系统绘制。
