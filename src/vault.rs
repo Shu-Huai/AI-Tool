@@ -923,6 +923,27 @@ impl Vault {
         Ok(out)
     }
 
+    /// 用远端清单修复本地现场：把不在清单里的消息段改名成 `.orphan` 留档。
+    /// 这些文件会让会话头与磁盘内容不一致；改名后不再参与校验和读取。
+    pub fn retire_unlisted_chunks(&self, id: &str, keep: &[String]) -> Result<usize> {
+        let _write = lock_writes();
+        let directory = self.chunks_dir(id)?;
+        let mut retired = 0;
+        for name in self.chunk_names(id)? {
+            if keep.iter().any(|expected| expected == &name) {
+                continue;
+            }
+            let source = directory.join(&name);
+            let mut target = directory.join(format!("{name}.orphan"));
+            if target.exists() {
+                target = directory.join(format!("{name}.orphan-{}", now_millis()));
+            }
+            fs::rename(&source, &target)?;
+            retired += 1;
+        }
+        Ok(retired)
+    }
+
     /// 按相对路径读取数据目录里的一个文件；路径越界返回 `InvalidId`。
     pub fn read_relative(&self, relative: &str) -> Result<Option<Vec<u8>>> {
         let path = self.resolve_relative(relative)?;

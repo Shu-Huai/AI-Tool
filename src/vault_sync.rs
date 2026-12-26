@@ -150,6 +150,11 @@ fn decide(id: &str, local: Option<&Entry>, remote: Option<&Entry>, plan: &mut Pl
                 return;
             }
             if local.revision == remote.revision && local.updated_at == remote.updated_at {
+                // 旧版远端索引可能只记了版本却漏了段文件清单；完整设备重传一次，
+                // 让索引和消息段一起恢复，而不是把缺段的索引继续留给别人。
+                if local.chunks != remote.chunks || local.attachments != remote.attachments {
+                    plan.push.push(id);
+                }
                 return;
             }
             if remote.revision > local.revision {
@@ -231,6 +236,9 @@ pub trait RemoteFiles {
     fn get(&mut self, path: &str) -> Result<Option<Vec<u8>>, String>;
     fn put(&mut self, path: &str, bytes: &[u8]) -> Result<(), String>;
     fn delete(&mut self, path: &str) -> Result<(), String>;
+    fn rename(&mut self, _from: &str, _to: &str) -> Result<(), String> {
+        Err("远端存储不支持重命名。".to_owned())
+    }
 }
 
 impl RemoteFiles for crate::dav::Dav {
@@ -244,6 +252,10 @@ impl RemoteFiles for crate::dav::Dav {
 
     fn delete(&mut self, path: &str) -> Result<(), String> {
         self.delete(path)
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        self.rename(from, to)
     }
 }
 
@@ -299,7 +311,10 @@ pub fn sync(
     for id in &plan.pull {
         let Some(entry) = remote_index.sessions.get(id) else { continue };
         match pull_files(vault, remote, id, entry) {
-            Ok(()) => report.pulled += 1,
+            Ok(entry) => {
+                report.pulled += 1;
+                remote_index.sessions.insert(id.clone(), entry);
+            }
             Err(error) => { transfer_errors.insert(id, error); }
         }
     }
@@ -417,6 +432,86 @@ fn remote_path(relative: &str) -> String {
     format!("vault/{relative}")
 }
 
+/// 远端消息段统一用 `.json` 后缀：有些 IIS WebDAV 没给 `.jsonl` 配 MIME 映射，
+/// GET 会返回 404.3，但 WebDAV 的 PUT/MOVE/PROPFIND 仍然正常。索引和本地
+/// meta 仍保存原本的 `.jsonl` 名字，只在拼接远端路径时换后缀。
+fn remote_file_name(relative: &str) -> String {
+    if relative.starts_with("sessions/") && relative.contains("/chunks/") {
+        if let Some(stem) = relative.strip_suffix(".jsonl") {
+            return format!("{stem}.json");
+        }
+    }
+    relative.to_owned()
+}
+
+fn download_file(remote: &mut dyn RemoteFiles, file: &str) -> Result<Option<Vec<u8>>, String> {
+    let name = remote_file_name(file);
+    let current = remote_path(&name);
+    if let Some(bytes) = remote.get(&current)? {
+        return Ok(Some(bytes));
+    }
+    if name == file {
+        return Ok(None);
+    }
+    let legacy = remote_path(file);
+    if let Some(bytes) = remote.get(&legacy)? {
+        return Ok(Some(bytes));
+    }
+    // 旧文件是 `.jsonl`，服务器又不让 GET：用 WebDAV MOVE 原地迁移一次。
+    let _ = remote.rename(&legacy, &current);
+    remote.get(&current)
+}
+
+#[derive(Deserialize)]
+struct RemoteMeta {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    chunks: Vec<String>,
+    #[serde(default)]
+    attachments: Vec<RemoteAttachment>,
+}
+
+#[derive(Deserialize)]
+struct RemoteAttachment {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    state: String,
+}
+
+fn valid_chunk_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name != "."
+        && name != ".."
+        && name.ends_with(".jsonl")
+}
+
+fn relative_attachment_paths(files: &[RemoteAttachment], id: &str) -> Vec<String> {
+    let prefix = format!("sessions/{id}/attachments/");
+    let mut paths = Vec::new();
+    for file in files {
+        if !(file.state.is_empty() || file.state == "ready") {
+            continue;
+        }
+        let Some(rest) = file.path.strip_prefix(&prefix) else { continue };
+        if rest.is_empty()
+            || rest
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == ".." || part.contains('\\'))
+        {
+            continue;
+        }
+        let path = format!("sessions/{id}/attachments/{rest}");
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
 /// 一个会话由哪些文件组成（相对数据目录的路径）。
 fn session_files(id: &str, entry: &Entry) -> Vec<String> {
     let base = local_dir(id);
@@ -447,7 +542,8 @@ fn push_files(vault: &Vault, remote: &mut dyn RemoteFiles, id: &str) -> Result<(
         let Some(bytes) = vault.read_relative(&file).map_err(|error| error.to_string())? else {
             return Err(format!("本地会话文件在传输中消失：{file}"));
         };
-        remote.put(&remote_path(&file), &bytes)?;
+        let target = remote_path(&remote_file_name(&file));
+        remote.put(&target, &bytes)?;
     }
     Ok(())
 }
@@ -457,19 +553,42 @@ fn pull_files(
     remote: &mut dyn RemoteFiles,
     id: &str,
     entry: &Entry,
-) -> Result<(), String> {
-    // 先把还缺的文件全部读齐再落盘：远端少了任何一件，都不能只写一份 meta 留下空壳。
-    let mut staged = Vec::new();
-    for file in session_files(id, entry) {
-        let keep = file.ends_with("meta.json") == false
-            && vault
-                .read_relative(&file)
-                .map_err(|error| error.to_string())?
-                .is_some();
-        if keep {
+) -> Result<Entry, String> {
+    // 先把清单里的文件全部读齐再落盘：消息段可能被远端就地追加过，不能因为
+    // 本地已有同名文件就跳过；远端少了任何一件也都不能只写一份 meta 留下空壳。
+    let base = local_dir(id);
+    let meta_file = format!("{base}/meta.json");
+    let Some(meta_bytes) = remote.get(&remote_path(&meta_file))? else {
+        return Err(format!("远端会话不完整，缺少文件：{meta_file}"));
+    };
+    let remote_meta: RemoteMeta = serde_json::from_slice(&meta_bytes)
+        .map_err(|_| format!("远端会话头损坏：{id}"))?;
+    if !remote_meta.id.is_empty() && remote_meta.id != id {
+        return Err(format!("远端会话头与索引不一致：{id}"));
+    }
+    let mut effective = entry.clone();
+    let chunks = if remote_meta.chunks.is_empty() && !entry.chunks.is_empty() {
+        entry.chunks.clone()
+    } else {
+        remote_meta.chunks
+    };
+    if !chunks.iter().all(|chunk| valid_chunk_name(chunk)) {
+        return Err(format!("远端会话消息段清单不合法：{id}"));
+    }
+    effective.chunks = chunks;
+    for path in relative_attachment_paths(&remote_meta.attachments, id) {
+        if !effective.attachments.contains(&path) {
+            effective.attachments.push(path);
+        }
+    }
+
+    // 旧版远端索引可能漏记段文件；以远端 meta 的清单为准补齐，不能只信索引。
+    let mut staged = vec![(meta_file.clone(), meta_bytes)];
+    for file in session_files(id, &effective) {
+        if file == meta_file {
             continue;
         }
-        let Some(bytes) = remote.get(&remote_path(&file))? else {
+        let Some(bytes) = download_file(remote, &file)? else {
             return Err(format!("远端会话不完整，缺少文件：{file}"));
         };
         staged.push((file, bytes));
@@ -479,16 +598,19 @@ fn pull_files(
             .write_relative(&file, &bytes)
             .map_err(|error| error.to_string())?;
     }
+    vault
+        .retire_unlisted_chunks(id, &effective.chunks)
+        .map_err(|error| error.to_string())?;
     let Some(manifest) = vault.manifest(id).map_err(|error| error.to_string())? else {
         return Err(format!("下载后的会话不存在：{id}"));
     };
-    if manifest.chunks != entry.chunks {
+    if manifest.chunks != effective.chunks {
         return Err(format!("远端会话索引与消息段不一致：{id}"));
     }
     if !manifest.complete {
         return Err(format!("远端会话不完整，下载后仍未通过校验：{id}"));
     }
-    Ok(())
+    Ok(effective)
 }
 
 #[cfg(test)]
@@ -611,10 +733,14 @@ mod tests {
         files: BTreeMap<String, Vec<u8>>,
         delete_during_put: Option<String>,
         fail_delete_once: bool,
+        blocked_suffix: Option<String>,
     }
 
     impl RemoteFiles for Fake {
         fn get(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
+            if self.blocked_suffix.as_deref().is_some_and(|suffix| path.ends_with(suffix)) {
+                return Ok(None);
+            }
             Ok(self.files.get(path).cloned())
         }
 
@@ -637,6 +763,14 @@ mod tests {
             }
             let collection = format!("{path}/");
             self.files.retain(|file, _| file != path && !file.starts_with(&collection));
+            Ok(())
+        }
+
+        fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+            let Some(bytes) = self.files.remove(from) else {
+                return Err("模拟远端的源文件不存在".to_owned());
+            };
+            self.files.insert(to.to_owned(), bytes);
             Ok(())
         }
     }
@@ -820,7 +954,7 @@ mod tests {
         let chunk = remote
             .files
             .keys()
-            .find(|path| path.starts_with(&format!("vault/sessions/{id}/chunks/")) && path.ends_with(".jsonl"))
+            .find(|path| path.starts_with(&format!("vault/sessions/{id}/chunks/")) && path.ends_with(".json"))
             .cloned()
             .expect("上传后应有消息段");
         let chunk_bytes = remote.files[&chunk].clone();
@@ -876,6 +1010,136 @@ mod tests {
         let loaded = b.load(&id).unwrap().expect("修复后本地应重新出现该会话");
         assert_eq!(loaded.messages.len(), 1);
         assert_eq!(loaded.messages[0].text, "不要发布空壳");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn pushed_chunks_use_a_mime_safe_remote_extension() {
+        let mut remote = Fake::default();
+        let (dir, mut store) = vault_at("mime-safe-upload");
+        let id = ask(&mut store, "上传消息段", 1_000);
+        sync(&mut store, &mut remote, "device-a", 2_000).unwrap();
+
+        let chunks: Vec<&String> = remote
+            .files
+            .keys()
+            .filter(|path| path.starts_with(&format!("vault/sessions/{id}/chunks/")))
+            .collect();
+        assert!(!chunks.is_empty());
+        assert!(chunks.iter().all(|path| path.ends_with(".json")), "{chunks:?}");
+
+        let published = Index::decode(&remote.files[REMOTE_INDEX]).unwrap();
+        assert!(
+            published.sessions[&id].chunks.iter().all(|chunk| chunk.ends_with(".jsonl")),
+            "远端索引仍应按本地逻辑文件名列出消息段"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_jsonl_chunks_and_a_stale_index_are_repaired_when_downloading() {
+        let mut remote = Fake::default();
+        let (dir_a, mut a) = vault_at("legacy-webdav-a");
+        let (dir_b, mut b) = vault_at("legacy-webdav-b");
+        let id = ask(&mut a, "旧版上传的消息", 1_000);
+        let device_a = a.device().to_owned();
+        let device_b = b.device().to_owned();
+        sync(&mut a, &mut remote, &device_a, 2_000).unwrap();
+
+        // 模拟旧版上传：消息段只有 .jsonl，远端索引也没登记段文件。
+        let chunks: Vec<String> = remote
+            .files
+            .keys()
+            .filter(|path| path.starts_with(&format!("vault/sessions/{id}/chunks/")))
+            .cloned()
+            .collect();
+        for path in chunks {
+            let legacy = format!("{path}l");
+            let bytes = remote.files.remove(&path).unwrap();
+            remote.files.insert(legacy, bytes);
+        }
+        let mut stale = Index::decode(&remote.files[REMOTE_INDEX]).unwrap();
+        stale.sessions.get_mut(&id).unwrap().chunks.clear();
+        stale.sessions.get_mut(&id).unwrap().attachments.clear();
+        remote.files.insert(REMOTE_INDEX.to_owned(), stale.encode());
+        remote.blocked_suffix = Some(".jsonl".to_owned());
+
+        let report = sync(&mut b, &mut remote, &device_b, 2_100).unwrap();
+        assert_eq!(report.pulled, 1);
+        let loaded = b.load(&id).unwrap().expect("旧版消息段应被恢复");
+        assert_eq!(loaded.messages.len(), 1);
+        assert_eq!(loaded.messages[0].text, "旧版上传的消息");
+        let published = Index::decode(&remote.files[REMOTE_INDEX]).unwrap();
+        assert!(!published.sessions[&id].chunks.is_empty(), "同步后应修复远端索引");
+        assert!(
+            !remote.files.keys().any(|path| {
+                path.starts_with(&format!("vault/sessions/{id}/chunks/")) && path.ends_with(".jsonl")
+            }),
+            "旧版消息段应迁移为可下载的扩展名"
+        );
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn a_same_revision_local_copy_repairs_a_stale_remote_index_by_uploading() {
+        let mut remote = Fake::default();
+        let (dir, mut store) = vault_at("stale-remote-index");
+        let id = ask(&mut store, "由完整设备修复", 1_000);
+        let device = store.device().to_owned();
+        sync(&mut store, &mut remote, &device, 2_000).unwrap();
+
+        let chunks: Vec<String> = remote
+            .files
+            .keys()
+            .filter(|path| path.starts_with(&format!("vault/sessions/{id}/chunks/")))
+            .cloned()
+            .collect();
+        for path in chunks {
+            let legacy = format!("{path}l");
+            let bytes = remote.files.remove(&path).unwrap();
+            remote.files.insert(legacy, bytes);
+        }
+        let mut stale = Index::decode(&remote.files[REMOTE_INDEX]).unwrap();
+        stale.sessions.get_mut(&id).unwrap().chunks.clear();
+        remote.files.insert(REMOTE_INDEX.to_owned(), stale.encode());
+
+        let report = sync(&mut store, &mut remote, &device, 2_100).unwrap();
+        assert_eq!(report.pushed, 1, "版本号相同但远端索引缺段时应重传修复");
+        assert!(remote.files.keys().any(|path| {
+            path.starts_with(&format!("vault/sessions/{id}/chunks/")) && path.ends_with(".json")
+        }));
+        let published = Index::decode(&remote.files[REMOTE_INDEX]).unwrap();
+        assert!(!published.sessions[&id].chunks.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pulling_retires_local_chunks_that_the_remote_manifest_does_not_live_with() {
+        let mut remote = Fake::default();
+        let (dir_a, mut a) = vault_at("orphan-chunk-a");
+        let (dir_b, mut b) = vault_at("orphan-chunk-b");
+        let id = ask(&mut a, "第一条", 1_000);
+        let device_a = a.device().to_owned();
+        let device_b = b.device().to_owned();
+        sync(&mut a, &mut remote, &device_a, 2_000).unwrap();
+        sync(&mut b, &mut remote, &device_b, 2_100).unwrap();
+
+        let orphan = b.root().join("sessions").join(&id).join("chunks").join("orphan.jsonl");
+        std::fs::write(&orphan, b"{}\n").unwrap();
+        a.append(&id, Role::User, "第二条", 3_000).unwrap();
+        sync(&mut a, &mut remote, &device_a, 3_100).unwrap();
+
+        let report = sync(&mut b, &mut remote, &device_b, 3_200).unwrap();
+        assert_eq!(report.pulled, 1);
+        let loaded = b.load(&id).unwrap().expect("应补齐远端新增的消息段");
+        assert_eq!(loaded.messages.len(), 2);
+        assert!(!orphan.exists(), "未登记的消息段不能留在 chunks 目录里");
+        assert!(
+            b.root().join("sessions").join(&id).join("chunks").join("orphan.jsonl.orphan").exists(),
+            "未登记的消息段应改名留档，不能直接删除"
+        );
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
     }

@@ -169,6 +169,44 @@ impl Dav {
             status => Err(format!("删除远端文件失败（HTTP {}）。", status.as_u16())),
         }
     }
+
+    /// 把远端的旧消息段改名到 MIME 安全的扩展名。部分 IIS WebDAV 拒绝 GET
+    /// `.jsonl`（404.3），但同目录的 `.json` 可以正常下载。
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let from_url = self.url(from)?;
+        let to_url = self.url(to)?;
+        // RFC 4918 要求绝对 URI，但 IIS 在反向代理后可能拒绝异主机绝对地址
+        // （400.1）；先试标准形式，再退回同源路径形式。
+        let destinations = [to_url.as_str().to_owned(), to_url.path().to_owned()];
+        let mut last = StatusCode::BAD_REQUEST;
+        for destination in destinations {
+            let response = self
+                .runtime
+                .block_on(async {
+                    self.request(Method::from_bytes(b"MOVE").unwrap(), from_url.clone())
+                        .header("Destination", destination)
+                        .header("Overwrite", "F")
+                        .send()
+                        .await
+                })
+                .map_err(network_error)?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(());
+            }
+            last = status;
+            if status != StatusCode::BAD_REQUEST {
+                break;
+            }
+        }
+        match last {
+            StatusCode::UNAUTHORIZED => Err("账号或密码不对（HTTP 401）。".to_owned()),
+            StatusCode::FORBIDDEN => Err("没有重命名远端文件的权限（HTTP 403）。".to_owned()),
+            StatusCode::NOT_FOUND => Err("旧消息段不存在（HTTP 404）。".to_owned()),
+            StatusCode::PRECONDITION_FAILED => Err("目标消息段已存在（HTTP 412）。".to_owned()),
+            status => Err(format!("重命名远端文件失败（HTTP {}）。", status.as_u16())),
+        }
+    }
 }
 
 fn network_error(error: reqwest::Error) -> String {
