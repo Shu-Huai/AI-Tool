@@ -156,27 +156,31 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
     app.clear_pending_permission("full");
     // 生成中的会话必须整段读：流式重画按轮取下标，缺了前面的消息会错位。
     // 已经结束的会话只读会话头和最后几段，往前的留给上滚。
-    let (loaded, before) = {
+    let (loaded, before, incomplete) = {
         let store = app.vault.borrow();
-        match store.as_ref() {
-            Some(store)
-                if store
-                    .meta(id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|meta| meta.phase == RunPhase::Streaming) =>
-            {
-                (store.load(id).ok().flatten(), None)
-            }
-            Some(store) => match store.tail(id, TRANSCRIPT_TAIL) {
-                Ok(Some(transcript)) => {
-                    let mut session = transcript.session;
-                    session.messages = transcript.messages;
-                    (Some(session), transcript.before)
+        let meta = store.as_ref().and_then(|store| store.meta(id).ok().flatten());
+        let incomplete = meta.as_ref().is_some_and(|meta| meta.phase != RunPhase::Streaming)
+            && store
+                .as_ref()
+                .and_then(|store| store.manifest(id).ok().flatten())
+                .is_some_and(|manifest| !manifest.complete);
+        if incomplete {
+            (None, None, true)
+        } else {
+            match store.as_ref() {
+                Some(store) if meta.as_ref().is_some_and(|meta| meta.phase == RunPhase::Streaming) => {
+                    (store.load(id).ok().flatten(), None, false)
                 }
-                _ => (None, None),
-            },
-            None => (None, None),
+                Some(store) => match store.tail(id, TRANSCRIPT_TAIL) {
+                    Ok(Some(transcript)) => {
+                        let mut session = transcript.session;
+                        session.messages = transcript.messages;
+                        (Some(session), transcript.before, false)
+                    }
+                    _ => (None, None, false),
+                },
+                None => (None, None, false),
+            }
         }
     };
     app.audience.borrow_mut().release("full");
@@ -186,7 +190,15 @@ fn draw_session(app: &App, id: &str, navigate: bool) {
         app.full.before.replace(None);
         set_running(app, false);
         app.apply_permission_script("full", vault::ToolPermission::Auto);
-        show(app, "会话不见了", r#"<p class="notice">本地已找不到该会话。</p>"#);
+        if incomplete {
+            show(
+                app,
+                "会话文件不完整",
+                r#"<p class="notice">这台设备还没有下载完整的会话内容，已暂时隐藏。请在另一台设备上打开应用完成同步后再回来。</p>"#,
+            );
+        } else {
+            show(app, "会话不见了", r#"<p class="notice">本地已找不到该会话。</p>"#);
+        }
         render_history(app);
         return;
     };

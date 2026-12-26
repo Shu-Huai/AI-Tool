@@ -551,6 +551,8 @@ pub struct SessionManifest {
     pub updated_at: u64,
     pub chunks: Vec<String>,
     pub attachments: Vec<String>,
+    /// `meta.json` 登记的消息段与字节总量是否都在本地。同步不能把空壳当成完整会话。
+    pub complete: bool,
 }
 
 #[cfg(test)]
@@ -852,13 +854,36 @@ impl Vault {
         let Some(meta) = self.read_meta(id)? else {
             return Ok(None);
         };
+        let chunks = self.chunk_names(id)?;
+        let complete = self.chunks_match_meta(id, &meta, &chunks);
         Ok(Some(SessionManifest {
             id: id.to_owned(),
             revision: meta.revision,
             updated_at: meta.updated_at,
-            chunks: self.chunk_names(id)?,
+            chunks,
             attachments: self.attachment_files(id)?,
+            complete,
         }))
+    }
+
+    fn chunks_match_meta(&self, id: &str, meta: &Meta, chunks: &[String]) -> bool {
+        if chunks != meta.chunks {
+            return false;
+        }
+        let Ok(directory) = self.chunks_dir(id) else {
+            return false;
+        };
+        let mut bytes = 0u64;
+        for name in chunks {
+            let Ok(info) = fs::metadata(directory.join(name)) else {
+                return false;
+            };
+            let Some(total) = bytes.checked_add(info.len()) else {
+                return false;
+            };
+            bytes = total;
+        }
+        bytes == meta.bytes
     }
 
     /// 本机所有会话的清单，按 id 升序。
@@ -1232,7 +1257,18 @@ impl Vault {
                 // 的验收会被这条兜底路径悄悄绕过。
                 let read = fs::read(path.join("meta.json")).inspect(|bytes| self.note_read(bytes.len()));
                 match read.and_then(|bytes| serde_json::from_slice::<Meta>(&bytes).map_err(io::Error::other)) {
-                    Ok(meta) => listing.sessions.push(meta.summary()),
+                    Ok(meta) => {
+                        // 只剩 meta 或消息段缺失的会话读出来必然是空白，不能混进历史列表。
+                        let complete = self
+                            .chunk_names(&meta.id)
+                            .ok()
+                            .is_some_and(|chunks| self.chunks_match_meta(&meta.id, &meta, &chunks));
+                        if complete {
+                            listing.sessions.push(meta.summary());
+                        } else {
+                            listing.skipped += 1;
+                        }
+                    }
                     Err(_) => listing.skipped += 1,
                 }
                 continue;

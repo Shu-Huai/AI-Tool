@@ -169,8 +169,18 @@ fn decide(id: &str, local: Option<&Entry>, remote: Option<&Entry>, plan: &mut Pl
 
 /// 把本地会话头 + 墓碑整理成索引；`device` 记下这些会话最后是这台机器写的。
 pub fn local_index(vault: &Vault, device: &str) -> vault::Result<Index> {
+    local_snapshot(vault, device).map(|(index, _)| index)
+}
+
+fn local_snapshot(vault: &Vault, device: &str) -> vault::Result<(Index, usize)> {
     let mut index = Index::default();
+    let mut incomplete = 0usize;
     for manifest in vault.manifests()? {
+        // 不能把旧版本留下的空壳会话当成可发布的完整副本；完整设备之后会把它补回来。
+        if !manifest.complete {
+            incomplete += 1;
+            continue;
+        }
         index.sessions.insert(
             manifest.id.clone(),
             Entry {
@@ -187,7 +197,7 @@ pub fn local_index(vault: &Vault, device: &str) -> vault::Result<Index> {
     for (id, deleted_at) in vault.tombstone_times()? {
         index.sessions.insert(id, deleted_entry(deleted_at, false));
     }
-    Ok(index)
+    Ok((index, incomplete))
 }
 
 /// 合并两份索引：同一条线取版本大的，分叉时两边都留着（本地为准）。
@@ -256,7 +266,7 @@ pub fn sync(
 ) -> Result<Report, String> {
     let original = read_index(remote)?;
     let mut remote_index = original.clone();
-    let local = local_index(vault, device).map_err(|error| error.to_string())?;
+    let (local, _) = local_snapshot(vault, device).map_err(|error| error.to_string())?;
     let mut report = Report::default();
     let candidates = local.sessions.keys().chain(original.sessions.keys()).collect::<BTreeSet<_>>();
 
@@ -302,7 +312,7 @@ pub fn sync(
 
     // A peer can delete while this device is transferring a session. Recheck
     // before publishing, and remove anything uploaded after the peer's DELETE.
-    let updated = local_index(vault, device).map_err(|error| error.to_string())?;
+    let (updated, incomplete) = local_snapshot(vault, device).map_err(|error| error.to_string())?;
     let after_transfer = plan.pull.iter().chain(&plan.push)
         .chain(updated.sessions.iter().filter_map(|(id, entry)| {
             (entry.deleted && !remote_index.sessions.get(id).is_some_and(|remote| remote.deleted))
@@ -323,11 +333,15 @@ pub fn sync(
             remote_index.sessions.insert(id.clone(), deleted);
         }
     }
+    let rebuild = report.pulled > 0 || !report.conflicts.is_empty() || incomplete > 0;
     if let Some(error) = transfer_errors.into_values().next() {
+        if rebuild {
+            vault.rebuild_index().map_err(|error| error.to_string())?;
+        }
         return Err(error);
     }
 
-    if report.pulled > 0 || !report.conflicts.is_empty() {
+    if rebuild {
         vault.rebuild_index().map_err(|error| error.to_string())?;
     }
     let latest = read_index(remote)?;
@@ -419,6 +433,9 @@ fn push_files(vault: &Vault, remote: &mut dyn RemoteFiles, id: &str) -> Result<(
     let Some(manifest) = vault.manifest(id).map_err(|error| error.to_string())? else {
         return Ok(());
     };
+    if !manifest.complete {
+        return Err(format!("本地会话不完整，暂不上传：{id}"));
+    }
     let entry = Entry {
         revision: manifest.revision,
         updated_at: manifest.updated_at,
@@ -428,7 +445,7 @@ fn push_files(vault: &Vault, remote: &mut dyn RemoteFiles, id: &str) -> Result<(
     };
     for file in session_files(id, &entry) {
         let Some(bytes) = vault.read_relative(&file).map_err(|error| error.to_string())? else {
-            continue;
+            return Err(format!("本地会话文件在传输中消失：{file}"));
         };
         remote.put(&remote_path(&file), &bytes)?;
     }
@@ -441,7 +458,8 @@ fn pull_files(
     id: &str,
     entry: &Entry,
 ) -> Result<(), String> {
-    // 段文件是不可变的：本地已经有了就不必再下载。
+    // 先把还缺的文件全部读齐再落盘：远端少了任何一件，都不能只写一份 meta 留下空壳。
+    let mut staged = Vec::new();
     for file in session_files(id, entry) {
         let keep = file.ends_with("meta.json") == false
             && vault
@@ -451,11 +469,24 @@ fn pull_files(
         if keep {
             continue;
         }
-        if let Some(bytes) = remote.get(&remote_path(&file))? {
-            vault
-                .write_relative(&file, &bytes)
-                .map_err(|error| error.to_string())?;
-        }
+        let Some(bytes) = remote.get(&remote_path(&file))? else {
+            return Err(format!("远端会话不完整，缺少文件：{file}"));
+        };
+        staged.push((file, bytes));
+    }
+    for (file, bytes) in staged {
+        vault
+            .write_relative(&file, &bytes)
+            .map_err(|error| error.to_string())?;
+    }
+    let Some(manifest) = vault.manifest(id).map_err(|error| error.to_string())? else {
+        return Err(format!("下载后的会话不存在：{id}"));
+    };
+    if manifest.chunks != entry.chunks {
+        return Err(format!("远端会话索引与消息段不一致：{id}"));
+    }
+    if !manifest.complete {
+        return Err(format!("远端会话不完整，下载后仍未通过校验：{id}"));
     }
     Ok(())
 }
@@ -772,6 +803,79 @@ mod tests {
         assert!(local.messages.iter().any(|message| message.text == "乙补充"));
         assert!(!local.messages.iter().any(|message| message.text == "甲补充"));
         assert_eq!(remote.files, remote_before, "副本失败后不应继续拉取或发布索引");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn a_remote_session_missing_a_chunk_is_not_materialized_as_blank() {
+        let mut remote = Fake::default();
+        let (dir_a, mut a) = vault_at("missing-chunk-a");
+        let (dir_b, mut b) = vault_at("missing-chunk-b");
+        let id = ask(&mut a, "远端缺了一段", 1_000);
+        let device_a = a.device().to_owned();
+        let device_b = b.device().to_owned();
+        sync(&mut a, &mut remote, &device_a, 2_000).unwrap();
+
+        let chunk = remote
+            .files
+            .keys()
+            .find(|path| path.starts_with(&format!("vault/sessions/{id}/chunks/")) && path.ends_with(".jsonl"))
+            .cloned()
+            .expect("上传后应有消息段");
+        let chunk_bytes = remote.files[&chunk].clone();
+        remote.files.remove(&chunk);
+        let index_before = remote.files[REMOTE_INDEX].clone();
+
+        let error = sync(&mut b, &mut remote, &device_b, 2_100).expect_err("缺少消息段时不能报下载成功");
+        assert!(error.contains("不完整"), "{error}");
+        assert!(b.load(&id).unwrap().is_none(), "不能只写 meta 把空壳会话落进本地库");
+        assert!(b.page(0, 10).unwrap().sessions.is_empty(), "不完整的会话不能出现在历史列表");
+        assert_eq!(remote.files[REMOTE_INDEX], index_before, "缺少文件时不应改写远端索引");
+
+        assert!(!chunk_bytes.is_empty());
+        remote.files.insert(chunk, chunk_bytes);
+        sync(&mut b, &mut remote, &device_b, 2_200).unwrap();
+        let loaded = b.load(&id).unwrap().expect("远端修复后应能打开");
+        assert_eq!(loaded.messages.len(), 1);
+        assert_eq!(loaded.messages[0].text, "远端缺了一段");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn a_partial_local_session_is_hidden_and_the_complete_peer_repairs_it() {
+        let mut remote = Fake::default();
+        let (dir_a, mut a) = vault_at("partial-local-a");
+        let (dir_b, mut b) = vault_at("partial-local-b");
+        let id = ask(&mut a, "不要发布空壳", 1_000);
+        let device_a = a.device().to_owned();
+        let device_b = b.device().to_owned();
+        sync(&mut a, &mut remote, &device_a, 2_000).unwrap();
+        sync(&mut b, &mut remote, &device_b, 2_100).unwrap();
+
+        // 模拟旧版本只拉下 meta、没有消息段的本地现场，再叠加远端索引丢失。
+        std::fs::remove_dir_all(b.root().join("sessions").join(&id).join("chunks")).unwrap();
+        remote.files.remove(REMOTE_INDEX);
+        remote.files.retain(|path, _| !path.starts_with(&format!("vault/sessions/{id}/chunks/")));
+
+        sync(&mut b, &mut remote, &device_b, 3_000).unwrap();
+        assert!(b.page(0, 10).unwrap().sessions.is_empty(), "本地残缺会话应从历史列表隐藏");
+        if let Some(bytes) = remote.files.get(REMOTE_INDEX) {
+            let published = Index::decode(bytes).unwrap();
+            assert!(!published.sessions.contains_key(&id), "残缺设备不能把空壳会话写进远端索引");
+        }
+
+        sync(&mut a, &mut remote, &device_a, 3_100).unwrap();
+        assert!(
+            remote.files.keys().any(|path| path.starts_with(&format!("vault/sessions/{id}/chunks/"))),
+            "完整的设备应把缺失消息段重新上传"
+        );
+        let report = sync(&mut b, &mut remote, &device_b, 3_200).unwrap();
+        assert_eq!(report.pulled, 1);
+        let loaded = b.load(&id).unwrap().expect("修复后本地应重新出现该会话");
+        assert_eq!(loaded.messages.len(), 1);
+        assert_eq!(loaded.messages[0].text, "不要发布空壳");
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
     }
