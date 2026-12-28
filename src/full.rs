@@ -471,6 +471,7 @@ pub fn handle(app: &App, message: &serde_json::Value) {
             }
         }
         Some("pick-attachments") => app.pick_attachments("full", message),
+        Some("paste-clipboard") => app.paste_clipboard("full", message),
         Some("stop") => unsafe { app.cancel_from("full"); },
         Some("settings") => open_settings(app),
         Some("diagnostic") => {

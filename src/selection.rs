@@ -29,6 +29,9 @@ pub struct Request {
     pub gesture: Gesture,
     /// 按下时鼠标是 I 型光标：点位下面是可选中文本。
     pub text_cursor: bool,
+    /// 手势完成那一刻的 tick（input_watch::now_tick）；此后的用户复制类输入
+    /// 都会让剪贴板兜底放弃还原与历史清理。
+    pub input_tick: u64,
 }
 
 impl Request {
@@ -157,6 +160,9 @@ mod diagnostics_tests {
 }
 
 pub fn run(requests: Receiver<Request>, reports: Sender<Report>, clipboard_owner: usize) {
+    if !crate::input_watch::start() {
+        diagnostic("输入监视不可用，剪贴板兜底已禁用");
+    }
     // UI Automation needs a COM-enabled worker that does not own UI windows.
     unsafe {
         let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -363,6 +369,7 @@ mod selection_text_tests {
             target: 0,
             gesture: Gesture::Drag,
             text_cursor: true,
+            input_tick: 1,
         };
         let mut best = None;
         unsafe { collect_anchor(array, request, &mut best) };
@@ -380,6 +387,7 @@ mod selection_text_tests {
             target: 2,
             gesture,
             text_cursor,
+            input_tick: 1,
         };
         assert!(copy_fallback_allowed(&request(Gesture::Drag, false), "Code.exe"));
         assert!(copy_fallback_allowed(&request(Gesture::DoubleClick, true), "Code.exe"));

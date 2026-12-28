@@ -4592,6 +4592,7 @@ dependencies = [
  "base64 0.23.1",
  "futures",
  "html5ever",
+ "image",
  "pdf-extract",
  "pdfrs",
  "pptx-rs2",

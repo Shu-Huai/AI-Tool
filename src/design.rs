@@ -700,9 +700,10 @@ function bindComposer(){
   var permission=document.getElementById('tool-permission');
   var permissionBusy=false;
   var draftKey='', drafts=new Map();
-  var pending=null, composing=false, running=false, picking=null, pickToken=0;
+  var pending=null, composing=false, running=false, picking=null, pickToken=0, pasteToken=0;
   var files=[];
   var seenFiles=new WeakSet();
+  var pastes={};
   function notice(text){
     var show=window.setPanelNotice||window.setNotice;
     if(show){ show(text); }
@@ -752,6 +753,36 @@ function bindComposer(){
     if(error){ notice(error); }
     if(key===draftKey&&!error&&batch.length){ files=files.concat(batch); }
     renderFiles();
+  };
+  draft.addEventListener('paste',function(event){
+    if(!event.clipboardData){ return; }
+    event.preventDefault();
+    var token=++pasteToken;
+    pastes[token]=draftKey;
+    post({kind:'paste-clipboard',token:token,remaining:4-files.length,
+      byteBudget:20971520-files.reduce(function(sum,file){return sum+file.size;},0)});
+  });
+  function insertPasted(text){
+    var start=draft.selectionStart, end=draft.selectionEnd;
+    if(start==null||end==null){ start=end=draft.value.length; }
+    draft.setRangeText(text,start,end,'end');
+    update();
+  }
+  window.applyPaste=function(token,error,text,batch){
+    if(!Object.prototype.hasOwnProperty.call(pastes,token)){ return; }
+    var key=pastes[token];
+    delete pastes[token];
+    if(key!==draftKey){ return; }
+    if(error){ notice(error); return; }
+    if(typeof text==='string'&&text.length){ insertPasted(text); }
+    if(batch&&batch.length){
+      if(pending){ notice('正在发送，暂时不能添加附件。'); return; }
+      var room=4-files.length;
+      if(room<=0){ notice('最多添加 4 个附件，请先发送或移除已有附件。'); return; }
+      if(batch.length>room){ notice('最多添加 4 个附件，超出部分没有加入。'); batch=batch.slice(0,room); }
+      files=files.concat(batch);
+      renderFiles();
+    }
   };
   window.setRunning=function(value){
     running=!!value;
@@ -821,6 +852,9 @@ function bindComposer(){
   };
   window.forgetDraft=function(key){
     drafts.delete(key);
+    Object.keys(pastes).forEach(function(token){
+      if(pastes[token]===key){ delete pastes[token]; }
+    });
     if(key===draftKey){
       draft.value='';
       files=[];

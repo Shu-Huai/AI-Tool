@@ -37,6 +37,8 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
 ] }
 pulldown-cmark = "0.13"
+# 剪贴板图片（CF_DIB）转 PNG 用；png/bmp 是纯 Rust 编解码器，与 tauri 的 image-png 共用同一版本。
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 # 仅剩 `#[ignore]` 的旧 WebView 测试路径（main.rs 的 build_view）还直接使用 wry；
 # 生产窗口已全部由 Tauri 承载。
 wry = "0.58"

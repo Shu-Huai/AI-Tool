@@ -12,13 +12,16 @@ mod documents;
 mod docx_tool;
 mod full;
 mod hotkey;
+mod html_markdown;
 mod ia2;
+mod input_watch;
 mod intent;
 mod java_bridge;
 mod java_worker;
 mod live;
 mod models;
 mod native_edit;
+mod paste;
 mod pdf_tool;
 mod picker;
 mod pptx_tool;
@@ -110,6 +113,13 @@ struct AttachmentReply {
     token: u64,
     sequence: u64,
     files: Result<Vec<serde_json::Value>, String>,
+}
+
+/// 一次输入框粘贴的结果：附件（剪贴板图片或复制的文件）或一段文本（Markdown/纯文本）。
+struct PasteReply {
+    view: &'static str,
+    token: u64,
+    result: Result<paste::Pasted, String>,
 }
 
 /// 一句普通输入正在等意图分类：回来后还要按这个快照决定要不要发出。
@@ -438,6 +448,8 @@ struct App {
     attachment_replies: Receiver<AttachmentReply>,
     attachment_jobs: RefCell<std::collections::BTreeMap<&'static str, u64>>,
     attachment_sequence: Cell<u64>,
+    paste_sender: mpsc::Sender<PasteReply>,
+    paste_replies: Receiver<PasteReply>,
     picker_open: Cell<bool>,
     sequence: Cell<u64>,
     press: Cell<Option<(MousePress, HWND)>>,
@@ -772,6 +784,7 @@ unsafe fn start_engine(
         let preferences = preferences::Preferences::new(settings_window);
 
         let (attachment_sender, attachment_replies) = mpsc::channel();
+        let (paste_sender, paste_replies) = mpsc::channel();
         let (intent_sender, intent_replies) = mpsc::channel();
         APP.with(|slot| {
             let _ = slot.set(App {
@@ -790,6 +803,8 @@ unsafe fn start_engine(
                 attachment_replies,
                 attachment_jobs: RefCell::new(std::collections::BTreeMap::new()),
                 attachment_sequence: Cell::new(0),
+                paste_sender,
+                paste_replies,
                 picker_open: Cell::new(false),
                 sequence: Cell::new(0),
                 press: Cell::new(None),
@@ -1172,6 +1187,7 @@ impl App {
                 target: end_target as usize,
                 gesture,
                 text_cursor: press.text_cursor,
+                input_tick: input_watch::now_tick(),
             },
             source,
             ready: Instant::now() + Duration::from_millis(70),
@@ -1196,6 +1212,7 @@ impl App {
             return;
         }
         self.receive_attachments();
+        self.receive_pastes();
         self.receive_intents();
         if self.sync.poll(|| self.settings(), |next| self.apply_synced_settings(next)) {
             self.preferences.webdav_state(&self.sync.view(false));
@@ -2028,6 +2045,25 @@ impl App {
         unsafe { self.defer(Deferred::Attachments { view, token, remaining, byte_budget }); }
     }
 
+    /// 输入框粘贴：读剪贴板的活放到工作线程，结果经 `paste_replies` 回到 UI 线程再注入页面。
+    fn paste_clipboard(&self, view: &'static str, message: &serde_json::Value) {
+        let Some(token) = message["token"].as_u64() else { return; };
+        let remaining = message["remaining"].as_u64().unwrap_or_default()
+            .min(attachments::MAX_COUNT as u64) as usize;
+        let byte_budget = message["byteBudget"].as_u64().unwrap_or_default()
+            .min(attachments::MAX_TOTAL_BYTES as u64) as usize;
+        let sender = self.paste_sender.clone();
+        let fallback = self.paste_sender.clone();
+        let spawned = std::thread::Builder::new().name("clipboard-paste".to_owned()).spawn(move || {
+            let result = paste::read_clipboard()
+                .and_then(|snapshot| paste::resolve(snapshot, remaining, byte_budget));
+            let _ = sender.send(PasteReply { view, token, result });
+        });
+        if spawned.is_err() {
+            let _ = fallback.send(PasteReply { view, token, result: Err("无法启动粘贴处理。".to_owned()) });
+        }
+    }
+
     unsafe fn open_attachment_picker(&self, view: &'static str, token: u64, remaining: usize, byte_budget: usize) {
         let window = if view == "full" { self.full.window() } else { self.view_panel(view).window };
         if IsWindowVisible(window) == 0 {
@@ -2080,6 +2116,33 @@ impl App {
             };
             let files = serde_json::Value::Array(files);
             let script = format!("window.addAttachments?.({},{message},{files});", reply.token);
+            if reply.view == "full" {
+                full::run_view_script(self, &script);
+            } else {
+                self.view_panel(reply.view).run_script(&script);
+            }
+        }
+    }
+
+    fn receive_pastes(&self) {
+        while let Ok(reply) = self.paste_replies.try_recv() {
+            let (error, text, files) = match reply.result {
+                Ok(paste::Pasted::Text(text)) => {
+                    (serde_json::Value::Null, serde_json::Value::String(text), Vec::new())
+                }
+                Ok(paste::Pasted::Attachments(uploads)) => (
+                    serde_json::Value::Null,
+                    serde_json::Value::Null,
+                    uploads.iter().map(|file| serde_json::json!({
+                        "name": file.name(),
+                        "size": file.bytes().len(),
+                        "data": file.base64_data(),
+                    })).collect(),
+                ),
+                Err(error) => (serde_json::Value::String(error), serde_json::Value::Null, Vec::new()),
+            };
+            let files = serde_json::Value::Array(files);
+            let script = format!("window.applyPaste?.({},{error},{text},{files});", reply.token);
             if reply.view == "full" {
                 full::run_view_script(self, &script);
             } else {
@@ -2494,6 +2557,7 @@ impl App {
                 self.submit(view, text, uploads);
             }
             Some("pick-attachments") => self.pick_attachments(view, message),
+            Some("paste-clipboard") => self.paste_clipboard(view, message),
             Some("pin") => panel.toggle_pin(),
             Some("thinking") => {
                 self.set_thinking(view, message["on"].as_bool().unwrap_or(false));
@@ -4258,6 +4322,98 @@ mod webview_tests {
           return 'unknown select menu phase';
         })()"#;
         assert_page_ready("settings", &page, ready, (760, 560));
+    }
+
+    /// 输入框粘贴：页面发出的 paste-clipboard 请求、回填 Markdown/附件、去重、发送与草稿隔离。
+    #[test]
+    #[ignore = "需要本机 WebView2 和 Windows 消息循环"]
+    fn webview2_composer_paste_accepts_text_and_attachments() {
+        let conversation = design::welcome();
+        let html = design::chat_page(&design::ChatPage {
+            model_state: "{}",
+            history: "",
+            title: "粘贴测试",
+            conversation: &conversation,
+            hint: "",
+        });
+        let ready = r#"(() => {
+          const draft=document.getElementById('draft');
+          const composer=document.getElementById('composer');
+          if(!draft||!composer||typeof window.applyPaste!=='function'||typeof window.addAttachments!=='function') return 'paste bridge missing';
+          const sent=[];
+          const original=window.post;
+          window.post=message=>sent.push(message);
+          try{
+            const paste=()=>{
+              const event=new Event('paste',{bubbles:true,cancelable:true});
+              Object.defineProperty(event,'clipboardData',{value:{}});
+              draft.dispatchEvent(event);
+              return event.defaultPrevented;
+            };
+            draft.focus();
+            const firstPrevented=paste();
+            const first=sent.pop();
+            if(!firstPrevented||sent.length!==0||first?.kind!=='paste-clipboard'||!(first.token>0)||first.remaining!==4||first.byteBudget!==20971520)
+              return JSON.stringify({stage:'request',firstPrevented,pending:sent.length,first});
+            window.applyPaste(first.token,null,null,[{name:'粘贴图片.png',size:8,data:'iVBORw0K'}]);
+            const chips=document.getElementById('attachment-chips');
+            const chip=chips.querySelector('.attachment-chip');
+            const attached={hidden:chips.hidden,count:chips.querySelectorAll('.attachment-chip').length,
+              name:chip&&chip.querySelector('span')?.textContent,label:chip&&chip.querySelector('button')?.getAttribute('aria-label'),
+              sendEnabled:!composer.querySelector('.send').disabled};
+            if(attached.hidden||attached.count!==1||attached.name!=='粘贴图片.png'||attached.label!=='移除 粘贴图片.png'||!attached.sendEnabled)
+              return JSON.stringify({stage:'attachment',attached});
+            if(!paste()) return 'second paste not prevented';
+            const textPost=sent.pop();
+            if(sent.length!==0) return 'duplicate paste requests: '+sent.length;
+            draft.setRangeText('',0,draft.value.length,'end');
+            const markdown='**加粗** 与 `代码`\n\n- 一\n- 二';
+            draft.setSelectionRange(0,0);
+            window.applyPaste(textPost.token,null,markdown,null);
+            const afterText={value:draft.value,caret:draft.selectionStart};
+            if(afterText.value!==markdown||afterText.caret!==markdown.length)
+              return JSON.stringify({stage:'text',afterText});
+            window.applyPaste(textPost.token,null,'重复',null);
+            if(draft.value!==markdown) return 'paste reply applied twice';
+            if(!paste()) return 'third paste not prevented';
+            const middlePost=sent.pop();
+            draft.setSelectionRange(2,2);
+            window.applyPaste(middlePost.token,null,'【插入】',null);
+            const inserted='**【插入】加粗** 与 `代码`\n\n- 一\n- 二';
+            if(draft.value!==inserted||draft.selectionStart!==6)
+              return JSON.stringify({stage:'caret',value:draft.value,caret:draft.selectionStart});
+            const submitted=[];
+            window.post=message=>submitted.push(message);
+            composer.requestSubmit();
+            const send=submitted.pop();
+            const sendOk=send?.kind==='send'&&send.text===inserted&&send.attachments?.length===1&&
+              send.attachments[0].name==='粘贴图片.png'&&send.attachments[0].data==='iVBORw0K';
+            if(!sendOk) return JSON.stringify({stage:'send',send});
+            finishSend(true,send.text);
+            const afterSend={value:draft.value,hidden:chips.hidden};
+            if(afterSend.value!==''||!afterSend.hidden) return JSON.stringify({stage:'sent',afterSend});
+            window.post=message=>sent.push(message);
+            if(!paste()) return 'fourth paste not prevented';
+            const oldPost=sent.pop();
+            switchDraft('另一个会话');
+            window.applyPaste(oldPost.token,null,'迟到',null);
+            const otherEmpty=draft.value==='';
+            switchDraft('');
+            if(draft.value!=='') return JSON.stringify({stage:'drafts',otherEmpty,value:draft.value});
+            if(!paste()) return 'fifth paste not prevented';
+            const badPost=sent.pop();
+            window.applyPaste(badPost.token,'剪贴板里没有可以粘贴的内容。',null,null);
+            if(draft.value!==''||!chips.hidden) return 'failed paste changed the composer';
+            if(!paste()) return 'sixth paste not prevented';
+            const stale=sent.pop();
+            forgetDraft('');
+            window.applyPaste(stale.token,null,'应该丢弃',[{name:'丢弃.png',size:1,data:'eA=='}]);
+            if(draft.value!==''||!chips.hidden) return 'forgotten draft accepted a stale paste';
+            return otherEmpty ? true : 'switched draft was not empty';
+          }catch(error){ return 'paste error: '+error+' at '+(error&&error.stack); }
+          finally{ window.post=original; }
+        })()"#;
+        assert_page_ready("chat", &html, ready, (760, 560));
     }
 
     fn assert_page_ready(name: &'static str, html: &str, ready: &str, (width, height): (i32, i32)) {

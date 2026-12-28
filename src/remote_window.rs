@@ -231,6 +231,7 @@ mod tests {
                     y: 0,
                     gesture: crate::selection::Gesture::Drag,
                     text_cursor: false,
+                    input_tick: 1,
                 })
                 .unwrap();
             drop(requests);

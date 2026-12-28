@@ -30,17 +30,16 @@ const KEY_C: u16 = 0x43;
 
 pub(crate) struct CapturedSelection {
     pub selection: Selection,
-    cleanup: HistoryCleanup,
+    cleanup: Option<HistoryCleanup>,
 }
 
 impl CapturedSelection {
     pub fn into_report(self, cleanup: &Sender<HistoryCleanup>, process: &str) -> Selection {
-        let task = HistoryCleanup {
-            process: process.into(),
-            ..self.cleanup
-        };
-        if cleanup.send(task).is_err() {
-            crate::selection::diagnostic(&format!("{process} | 剪贴板历史清理线程已退出"));
+        if let Some(mut task) = self.cleanup {
+            task.process = process.into();
+            if cleanup.send(task).is_err() {
+                crate::selection::diagnostic(&format!("{process} | 剪贴板历史清理线程已退出"));
+            }
         }
         self.selection
     }
@@ -50,6 +49,9 @@ pub(crate) struct HistoryCleanup {
     history: History,
     copied: String,
     started: i64,
+    /// 把原剪贴板写回去的时刻；此后的用户复制类输入都说明新增条目属于用户。
+    restored_tick: u64,
+    target_pid: u32,
     process: String,
 }
 
@@ -61,7 +63,12 @@ pub(crate) fn start_history_cleanup() -> std::io::Result<Sender<HistoryCleanup>>
             let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok();
             while let Ok(task) = receiver.recv() {
                 let result = if com.is_ok() {
-                    task.history.remove_copy(&task.copied, task.started)
+                    task.history.remove_copy(
+                        &task.copied,
+                        task.started,
+                        task.restored_tick,
+                        task.target_pid,
+                    )
                 } else {
                     Err("无法启动剪贴板历史清理")
                 };
@@ -184,6 +191,12 @@ unsafe fn capture_on_sta(
         return Ok(None);
     }
     trace(&format!("目标进程={target_pid}"));
+    // 手势完成之后用户已经自己动手（按过修饰键 / 菜单键，或在目标窗口上点了鼠标）：
+    // 这次兜底整体让位，不发送合成按键、不还原剪贴板、不清理历史。
+    if crate::input_watch::contended_since(request.input_tick, target_pid) {
+        trace("放弃：手势后出现用户复制类输入");
+        return Ok(None);
+    }
     let copy_started = history_time();
     // Try the classic Copy shortcut first. Ctrl+C can interrupt a terminal
     // process, so reserve it for gestures ending over the standard text cursor.
@@ -201,21 +214,15 @@ unsafe fn capture_on_sta(
                 target_pid,
                 &profile,
                 Duration::from_millis(220),
+                request.input_tick,
             )?
         } else {
             CopyResult::Unchanged
         }
     };
-    trace(&format!(
-        "首次结果={}",
-        match &copied {
-            CopyResult::Unchanged => "无变化".to_owned(),
-            CopyResult::ReplacedByAnotherApp => "被其他进程写入".to_owned(),
-            CopyResult::Restored(Some(text)) => format!("已恢复，得 {} 字符", text.chars().count()),
-            CopyResult::Restored(None) => "已恢复，但无文本".to_owned(),
-        }
-    ));
+    trace(&format!("首次结果={}", copied.label()));
     if matches!(copied, CopyResult::Unchanged)
+        && !crate::input_watch::contended_since(request.input_tick, target_pid)
         && copy_target_is_idle(request)
         && (profile.direct_copy || text_cursor())
         && GetClipboardSequenceNumber() == original.sequence
@@ -232,16 +239,9 @@ unsafe fn capture_on_sta(
             } else {
                 Duration::from_millis(350)
             },
+            request.input_tick,
         )?;
-        trace(&format!(
-            "二次结果={}",
-            match &copied {
-                CopyResult::Unchanged => "无变化".to_owned(),
-                CopyResult::ReplacedByAnotherApp => "被其他进程写入".to_owned(),
-                CopyResult::Restored(Some(text)) => format!("已恢复，得 {} 字符", text.chars().count()),
-                CopyResult::Restored(None) => "已恢复，但无文本".to_owned(),
-            }
-        ));
+        trace(&format!("二次结果={}", copied.label()));
     } else {
         trace(&format!(
             "未试 Ctrl+C | 空闲={} 文本光标={} 序号={} 期望={}",
@@ -251,32 +251,64 @@ unsafe fn capture_on_sta(
             original.sequence
         ));
     }
-    let CopyResult::Restored(Some(copied)) = copied else {
-        trace("放弃：目标未写入可读文本");
-        return Ok(None);
+    let (copied, restored_tick) = match copied {
+        CopyResult::Restored { text: Some(text), restored_tick } => (text, Some(restored_tick)),
+        // 用户在窗口里自己复制/操作过：剪贴板归用户，不还原也不删历史。
+        // 期间确实读到了文本（多半就是用户复制的内容）时仍作为取词结果返回。
+        CopyResult::UserContended(Some(text)) => {
+            trace("放弃还原：窗口内出现用户复制类输入");
+            (text, None)
+        }
+        _ => {
+            trace("放弃：目标未写入可读文本");
+            return Ok(None);
+        }
     };
     let text: String = copied.chars().take(MAX_SELECTION_UNITS).collect();
     // The current clipboard has already been restored while holding its lock.
     // Hand text to the UI before polling the asynchronous Win+V service.
+    let cleanup = restored_tick.map(|restored_tick| HistoryCleanup {
+        history,
+        copied,
+        started: copy_started,
+        restored_tick,
+        target_pid,
+        process: String::new(),
+    });
     Ok(Some(CapturedSelection {
         selection: Selection {
             text,
             anchor: None,
             method: "剪贴板取词",
         },
-        cleanup: HistoryCleanup {
-            history,
-            copied,
-            started: copy_started,
-            process: String::new(),
-        },
+        cleanup,
     }))
 }
 
 enum CopyResult {
     Unchanged,
     ReplacedByAnotherApp,
-    Restored(Option<String>),
+    /// 我们自己合成的复制：剪贴板已恢复成快照，`restored_tick` 是恢复时刻。
+    Restored { text: Option<String>, restored_tick: u64 },
+    /// 窗口内出现了用户自己的复制类输入：剪贴板不还原、历史不清理。
+    UserContended(Option<String>),
+}
+
+impl CopyResult {
+    fn label(&self) -> String {
+        match self {
+            CopyResult::Unchanged => "无变化".to_owned(),
+            CopyResult::ReplacedByAnotherApp => "被其他进程写入".to_owned(),
+            CopyResult::Restored { text: Some(text), .. } => {
+                format!("已恢复，得 {} 字符", text.chars().count())
+            }
+            CopyResult::Restored { text: None, .. } => "已恢复，但无文本".to_owned(),
+            CopyResult::UserContended(Some(text)) => {
+                format!("用户输入竞争，未还原，得 {} 字符", text.chars().count())
+            }
+            CopyResult::UserContended(None) => "用户输入竞争，未还原".to_owned(),
+        }
+    }
 }
 
 unsafe fn wait_for_copy(
@@ -285,10 +317,12 @@ unsafe fn wait_for_copy(
     target_pid: u32,
     profile: &CopyProfile,
     timeout: Duration,
+    gesture_tick: u64,
 ) -> Result<CopyResult, &'static str> {
     let deadline = Instant::now() + timeout;
     let mut changed = false;
     loop {
+        let contended = changed && crate::input_watch::contended_since(gesture_tick, target_pid);
         if let Some(lock) = Lock::open(owner) {
             let sequence = GetClipboardSequenceNumber();
             if sequence != original.sequence {
@@ -316,29 +350,58 @@ unsafe fn wait_for_copy(
                     crate::selection::trace("复制等待 | 序号已变，正文尚未渲染，继续等待");
                 }
                 let Some(text) = text else {
+                    if crate::input_watch::contended_since(gesture_tick, target_pid) {
+                        // 目标占过剪贴板但没给出正文，而窗口内已经出现用户自己的
+                        // 复制类输入：不还原，剪贴板保持目标刚写下的内容。
+                        return Ok(CopyResult::UserContended(None));
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                     if Instant::now() >= deadline {
+                        if crate::input_watch::contended_since(gesture_tick, target_pid) {
+                            return Ok(CopyResult::UserContended(None));
+                        }
+                        let restored_tick = crate::input_watch::now_tick();
                         let _ = original.restore(&lock);
-                        return Ok(CopyResult::Restored(None));
+                        return Ok(CopyResult::Restored { text: None, restored_tick });
                     }
                     continue;
                 };
+                // 读到文本之后、还原之前再确认一次：这期间用户自己按了复制、
+                // 或剪贴板又被写过，就不能把用户的内容回滚成旧快照。
+                let sequence_after_read = GetClipboardSequenceNumber();
+                let contended_after_read =
+                    crate::input_watch::contended_since(gesture_tick, target_pid);
+                if contended_after_read || sequence_after_read != sequence {
+                    crate::selection::trace(&format!(
+                        "复制等待 | 读后不再还原 | 序号 {sequence}→{sequence_after_read} 用户输入={contended_after_read}"
+                    ));
+                    return Ok(CopyResult::UserContended(Some(text)));
+                }
+                let restored_tick = crate::input_watch::now_tick();
                 original.restore(&lock)?;
                 crate::selection::trace(&format!(
                     "复制等待 | 已恢复原剪贴板，文本长度={}",
                     text.chars().count()
                 ));
-                return Ok(CopyResult::Restored(Some(text)));
+                return Ok(CopyResult::Restored { text: Some(text), restored_tick });
             }
+        }
+        if contended {
+            crate::selection::trace("复制等待 | 窗口内出现用户复制类输入，停止等待且不还原");
+            return Ok(CopyResult::UserContended(None));
         }
         if Instant::now() >= deadline {
             if changed {
                 // 目标占过剪贴板但最终没给出正文：把备份放回去，别把一次
                 // 没结果的复制留在用户的剪贴板里。
-                if let Some(lock) = Lock::open(owner) {
-                    let _ = original.restore(&lock);
+                if crate::input_watch::contended_since(gesture_tick, target_pid) {
+                    return Ok(CopyResult::UserContended(None));
                 }
-                return Ok(CopyResult::Restored(None));
+                if let Some(lock) = Lock::open(owner) {
+                    let restored_tick = crate::input_watch::now_tick();
+                    let _ = original.restore(&lock);
+                    return Ok(CopyResult::Restored { text: None, restored_tick });
+                }
             }
             return Ok(CopyResult::Unchanged);
         }
@@ -358,6 +421,35 @@ fn target_copy_is_current(
     before != current
         && target != 0
         && (clipboard_owner == target || (profile.anonymous_owner && clipboard_owner == 0))
+}
+
+/// 历史里一条新增文本是否就是这次兜底复制留下的临时条目。
+///
+/// - `before`：复制前的历史条目 id；
+/// - `recorded_at` / `restored_tick`：条目录入历史与我们把剪贴板写回去的时刻；
+///   录入晚于写回且之后用户没有动过输入时，说明是历史服务延后收录的同一份临时内容；
+/// - `contended`：写回之后用户在目标应用里出现过复制类输入，此后新增的任何条目都归用户。
+fn entry_is_temporary_copy(
+    before: &HashSet<HSTRING>,
+    id: &HSTRING,
+    content_matches: bool,
+    recorded_at: i64,
+    started: i64,
+    restored_tick: u64,
+    recorded_tick: Option<u64>,
+    contended: bool,
+) -> bool {
+    if content_matches && !before.contains(id) && recorded_at >= started.saturating_sub(200_000) {
+        let recorded_after_restore =
+            recorded_tick.is_some_and(|tick| tick >= restored_tick);
+        if recorded_after_restore {
+            !contended
+        } else {
+            true
+        }
+    } else {
+        false
+    }
 }
 
 unsafe fn copy_target_is_idle(request: Request) -> bool {
@@ -407,6 +499,8 @@ unsafe fn copy_shortcut(key: u16, flags: u32) -> bool {
             ki: KEYBDINPUT {
                 wVk: key,
                 dwFlags: flags,
+                // 低级钩子按这个标记认出我们合成的按键；用户自己的输入没有它。
+                dwExtraInfo: crate::input_watch::SYNTHETIC_TAG as usize,
                 ..Default::default()
             },
         },
@@ -619,7 +713,7 @@ impl History {
         Ok(Self(Some(ids)))
     }
 
-    fn remove_copy(self, text: &str, started: i64) -> Result<(), &'static str> {
+    fn remove_copy(self, text: &str, started: i64, restored_tick: u64, target_pid: u32) -> Result<(), &'static str> {
         let Some(before) = self.0 else {
             return Ok(());
         };
@@ -631,6 +725,8 @@ impl History {
             if delay != 0 {
                 std::thread::sleep(Duration::from_millis(delay));
             }
+            let contended = crate::input_watch::contended_since(restored_tick, target_pid);
+            let scan_tick = crate::input_watch::now_tick();
             for item in history_items()? {
                 let id = item.Id().map_err(|_| "无法核对剪贴板历史条目")?;
                 let time = item
@@ -652,13 +748,32 @@ impl History {
                 } else {
                     false
                 };
-                if matches {
+                let temporary = entry_is_temporary_copy(
+                    &before,
+                    &id,
+                    matches,
+                    time,
+                    started,
+                    restored_tick,
+                    Some(scan_tick),
+                    contended,
+                );
+                if temporary {
+                    // 删除前再确认一次用户没有新的复制类输入，防止扫描期间用户刚复制的
+                    // 同文本条目被当成临时条目删掉。
+                    if crate::input_watch::contended_since(restored_tick, target_pid) {
+                        return Ok(());
+                    }
                     return if Clipboard::DeleteItemFromHistory(&item).unwrap_or(false) {
                         Ok(())
                     } else {
                         Err("无法删除临时剪贴板历史条目")
                     };
                 }
+            }
+            if crate::input_watch::contended_since(restored_tick, target_pid) {
+                // 写回之后用户已经复制过：此后新增的条目都是用户的，不再扫描。
+                return Ok(());
             }
         }
         Ok(())
@@ -735,12 +850,14 @@ mod tests {
                 anchor: None,
                 method: "剪贴板取词",
             },
-            cleanup: HistoryCleanup {
+            cleanup: Some(HistoryCleanup {
                 history: History(None),
                 copied: "选区".into(),
                 started: 42,
+                restored_tick: 50,
+                target_pid: 7,
                 process: String::new(),
-            },
+            }),
         };
         let result = captured.into_report(&queue, "test.exe");
         assert_eq!(result.text, "选区");
@@ -749,6 +866,54 @@ mod tests {
             .expect("History cleanup should stay on its own queue");
         assert_eq!(waiting.copied, result.text);
         assert_eq!(waiting.process, "test.exe");
+        assert_eq!(waiting.restored_tick, 50);
+        assert_eq!(waiting.target_pid, 7);
+    }
+
+    #[test]
+    fn a_copy_taken_over_by_user_input_does_not_queue_history_cleanup() {
+        let (queue, work) = mpsc::channel();
+        let captured = CapturedSelection {
+            selection: Selection {
+                text: "用户自己的选区".into(),
+                anchor: None,
+                method: "剪贴板取词",
+            },
+            cleanup: None,
+        };
+        let result = captured.into_report(&queue, "test.exe");
+        assert_eq!(result.text, "用户自己的选区");
+        assert!(work.try_recv().is_err(), "contended copy must not touch history");
+    }
+
+    #[test]
+    fn only_new_matching_entries_before_user_input_look_temporary() {
+        let before: HashSet<HSTRING> = ["old".into()].into_iter().collect();
+        let fresh: HSTRING = "tmp".into();
+        let known: HSTRING = "old".into();
+        let started = 10_000_000;
+        // 新条目、内容一致：是我方临时复制，可以删。
+        assert!(entry_is_temporary_copy(
+            &before, &fresh, true, started, started, 50, Some(60), false
+        ));
+        // 复制前就有的条目、内容不同、时间戳早于本次复制：都不能动。
+        assert!(!entry_is_temporary_copy(
+            &before, &known, true, started, started, 50, Some(60), false
+        ));
+        assert!(!entry_is_temporary_copy(
+            &before, &fresh, false, started, started, 50, Some(60), false
+        ));
+        assert!(!entry_is_temporary_copy(
+            &before, &fresh, true, started - 1_000_000, started, 50, Some(60), false
+        ));
+        // 写回之后用户已有复制类输入：任何新增同文本条目都归用户，不能删。
+        assert!(!entry_is_temporary_copy(
+            &before, &fresh, true, started, started, 50, Some(60), true
+        ));
+        // 录入早于写回（不可能是用户写回之后的复制）：仍是临时条目。
+        assert!(entry_is_temporary_copy(
+            &before, &fresh, true, started, started, 50, Some(40), true
+        ));
     }
 
     #[test]
