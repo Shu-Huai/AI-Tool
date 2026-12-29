@@ -8,6 +8,7 @@
 //! 但等于把 rig 已经做对的合并顺序和事件建模重写一遍，维护成本全落在
 //! 自己身上，所以换掉了。
 
+use crate::memory;
 use crate::settings::Settings;
 use crate::tavily::{Image, Source};
 use crate::vault::{Reference, ToolPermission};
@@ -47,6 +48,41 @@ pub(crate) const TERMINAL_TOOL: &str = "terminal";
 pub(crate) const FILE_TOOLS: [&str; 6] = ["read", "write", "edit", "search", "list", "delete"];
 /// Office / PDF 文档工具名。
 pub(crate) const OFFICE_TOOLS: [&str; 4] = ["docx", "xlsx", "pptx", "pdf"];
+
+pub(crate) const MEMORY_SEARCH_TOOL: &str = "memory_search";
+pub(crate) const MEMORY_WRITE_TOOL: &str = "memory_write";
+pub(crate) const MEMORY_DELETE_TOOL: &str = "memory_delete";
+
+fn is_memory_tool(name: &str) -> bool {
+    matches!(name, MEMORY_SEARCH_TOOL | MEMORY_WRITE_TOOL | MEMORY_DELETE_TOOL)
+}
+
+/// 长期记忆的工具使用说明；只在持久会话的聊天轮追加。
+const MEMORY_GUIDANCE: &str = "【长期记忆】\n你可以用长期记忆工具保存值得跨对话保留的信息：memory_write（新增或按 id 改写一条记忆）、memory_delete（按 id 删除一条已失效的记忆）、memory_search（按关键词或语义检索全部记忆）。当用户明确说「记住」或透露以后仍有用的偏好、事实、决定时，用 memory_write 记下简洁的条目（kind 取 preference/fact/decision/note 之一）；不要保存密码、密钥、验证码、银行卡号等敏感信息；不要保存一次性的任务细节或能从当前对话直接得到的内容。已注入的记忆与当前消息冲突时以当前消息为准，并可用 memory_write 更新旧条目。";
+
+/// 本轮对话可用的长期记忆作用域（持久化会话 + 本机记忆存储）。
+pub use crate::memory::MemoryScope;
+
+fn memory_offered(ask: Ask, memory: Option<&MemoryScope>) -> bool {
+    ask == Ask::Chat && memory.is_some()
+}
+
+/// 聊天轮自动召回：返回（要注入的召回块，召回失败提示）。失败不阻断对话，由调用方并入提示行。
+fn recall_for_turn(ask: Ask, memory: Option<&MemoryScope>, text: &str) -> (Option<String>, Option<String>) {
+    if ask != Ask::Chat {
+        return (None, None);
+    }
+    let Some(scope) = memory else { return (None, None); };
+    match crate::memory_semantic::recall(&scope.store, text) {
+        Ok(found) => (crate::memory::recall_block(&found), None),
+        Err(error) => (None, Some(format!("长期记忆读取失败：{error}"))),
+    }
+}
+
+fn parse_memory_kind(text: &str) -> Option<memory::Kind> {
+    memory::Kind::from_name(text)
+}
+
 const SEARCH_QUERY_MAX_CHARS: usize = 400;
 const MAX_SEARCH_CALLS: usize = 8;
 const MAX_IMAGE_SEARCH_CALLS: usize = 2;
@@ -254,6 +290,187 @@ impl rig_core::tool::Tool for ImageSearchTool {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct MemorySearchArgs {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(serde::Deserialize)]
+struct MemoryWriteArgs {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    text: String,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize)]
+struct MemoryDeleteArgs {
+    id: String,
+}
+
+struct MemorySearchTool {
+    store: memory::Store,
+}
+
+impl MemorySearchTool {
+    fn new(store: memory::Store) -> Self {
+        Self { store }
+    }
+}
+
+impl rig_core::tool::Tool for MemorySearchTool {
+    const NAME: &'static str = MEMORY_SEARCH_TOOL;
+    type Args = MemorySearchArgs;
+    type Output = String;
+    type Error = std::convert::Infallible;
+
+    fn description(&self) -> String {
+        "检索已保存的长期记忆（用户让你记住的偏好、事实、决定等，可能来自其它对话）。按关键词与语义相关性匹配正文与标签（语义检索在本机离线运行）；query 省略或留空时按最近更新列出。每轮对话开头已自动注入与当前话题最相关的若干条；需要更多或想核对旧记忆时再调用。".to_owned()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "要检索的关键词或问题；省略或留空表示按最近更新列出。"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": memory::SEARCH_MAX_LIMIT, "description": "最多返回几条，默认 8。"}
+            },
+            "additionalProperties": false
+        })
+    }
+
+    async fn call(&self, _context: &mut ToolContext, args: Self::Args) -> Result<Self::Output, Self::Error> {
+        let query = args.query.unwrap_or_default();
+        let limit = args.limit.unwrap_or(memory::SEARCH_DEFAULT_LIMIT).clamp(1, memory::SEARCH_MAX_LIMIT);
+        let items = match crate::memory_semantic::search(&self.store, &query, limit) {
+            Ok(items) => items,
+            Err(error) => return Ok(json!({"error": error.to_string()}).to_string()),
+        };
+        let rows: Vec<serde_json::Value> = items
+            .iter()
+            .map(|memory| json!({
+                "id": memory.id,
+                "kind": memory.kind,
+                "text": memory.text,
+                "tags": memory.tags,
+                "updated_at": memory.updated_at
+            }))
+            .collect();
+        Ok(json!({"count": rows.len(), "memories": rows}).to_string())
+    }
+}
+
+struct MemoryWriteTool {
+    store: memory::Store,
+    source: Option<memory::Source>,
+}
+
+impl MemoryWriteTool {
+    fn new(store: memory::Store, source: Option<memory::Source>) -> Self {
+        Self { store, source }
+    }
+}
+
+impl rig_core::tool::Tool for MemoryWriteTool {
+    const NAME: &'static str = MEMORY_WRITE_TOOL;
+    type Args = MemoryWriteArgs;
+    type Output = String;
+    type Error = std::convert::Infallible;
+
+    fn description(&self) -> String {
+        "保存一条新的长期记忆，或按 id 改写一条已有记忆（用户偏好、事实、决定等跨对话仍然有用的信息）。不要保存密码、密钥、验证码、银行卡号等敏感信息。正文要简洁、自包含，不写「上面说的」「这个项目」之类指代。更新时只需给出要改的字段，但 text 必须写完整的期望正文。".to_owned()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "要修改的既有记忆 id，形如 m-3f9a1c0b7d2e；省略表示新增一条。"},
+                "kind": {"type": "string", "enum": ["preference", "fact", "decision", "note"], "description": "记忆类型；新增时必填，更新时省略表示保留原类型。"},
+                "text": {"type": "string", "minLength": 1, "maxLength": memory::MAX_TEXT_CHARS, "description": "记忆正文（完整的新正文，最长 2000 字符）。"},
+                "tags": {"type": "array", "items": {"type": "string"}, "maxItems": memory::MAX_TAGS, "description": "标签，最多 8 个、每个最长 24 字符；更新时省略表示保留原标签，[] 表示清空。"}
+            },
+            "required": ["text"],
+            "additionalProperties": false
+        })
+    }
+
+    async fn call(&self, _context: &mut ToolContext, args: Self::Args) -> Result<Self::Output, Self::Error> {
+        let text = args.text.trim();
+        let at = crate::vault::now_millis();
+        let id = args.id.as_deref().map(str::trim).filter(|value| !value.is_empty());
+        let written = match id {
+            None => {
+                let Some(kind) = args.kind.as_deref().map(str::trim).and_then(parse_memory_kind) else {
+                    let error = match args.kind.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+                        Some(raw) => format!("不认识的记忆类型：{raw}（可选 preference、fact、decision 或 note）"),
+                        None => "新增记忆时必须指定 kind（preference、fact、decision 或 note）".to_owned(),
+                    };
+                    return Ok(json!({"error": error}).to_string());
+                };
+                self.store.create(kind, text, args.tags.as_deref().unwrap_or(&[]), self.source.clone(), at)
+            }
+            Some(id) => match args.kind.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+                None => self.store.update(id, None, text, args.tags.as_deref(), at),
+                Some(raw) => match parse_memory_kind(raw) {
+                    Some(kind) => self.store.update(id, Some(kind), text, args.tags.as_deref(), at),
+                    None => return Ok(json!({"error": format!("不认识的记忆类型：{raw}（可选 preference、fact、decision 或 note）")}).to_string()),
+                },
+            },
+        };
+        match written {
+            Ok(memory) => {
+                let status = if id.is_some() { "updated" } else { "created" };
+                Ok(json!({"status": status, "id": memory.id}).to_string())
+            }
+            Err(error) => Ok(json!({"error": error.to_string()}).to_string()),
+        }
+    }
+}
+
+struct MemoryDeleteTool {
+    store: memory::Store,
+}
+
+impl MemoryDeleteTool {
+    fn new(store: memory::Store) -> Self {
+        Self { store }
+    }
+}
+
+impl rig_core::tool::Tool for MemoryDeleteTool {
+    const NAME: &'static str = MEMORY_DELETE_TOOL;
+    type Args = MemoryDeleteArgs;
+    type Output = String;
+    type Error = std::convert::Infallible;
+
+    fn description(&self) -> String {
+        "按 id 删除一条错误、过时或已失效的长期记忆。删除会同步到所有设备且无法恢复；不确定 id 时先用 memory_search 查找。".to_owned()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {"id": {"type": "string", "description": "要删除的记忆 id，形如 m-3f9a1c0b7d2e。"}},
+            "required": ["id"],
+            "additionalProperties": false
+        })
+    }
+
+    async fn call(&self, _context: &mut ToolContext, args: Self::Args) -> Result<Self::Output, Self::Error> {
+        match self.store.delete(args.id.trim(), crate::vault::now_millis()) {
+            Ok(memory) => Ok(json!({"status": "deleted", "id": memory.id}).to_string()),
+            Err(error) => Ok(json!({"error": error.to_string()}).to_string()),
+        }
+    }
+}
+
 /// 一次生成的任务类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {
@@ -440,8 +657,13 @@ fn turn_input(
     history: &[(bool, String)],
     attachments: &[ChatAttachment],
     direct_sources: Option<&[Source]>,
+    recalled: Option<&str>,
 ) -> Result<TurnInput, String> {
     let (mut preamble, mut user) = messages(ask, text, settings);
+    if let Some(block) = recalled.filter(|block| !block.is_empty()) {
+        preamble.push('\n');
+        preamble.push_str(block);
+    }
     if let Some(sources) = direct_sources {
         user = json!({"selection": user, "results": sources}).to_string();
     }
@@ -495,7 +717,7 @@ fn once(
 ) -> Result<Report, String> {
     execute(
         settings, false, ask, text, history, &[], on_delta, &mut |_| {}, &mut |_| {},
-        &mut |_| {}, &mut |_| {}, stop, None,
+        &mut |_| {}, &mut |_| {}, stop, None, None,
     )
 }
 
@@ -512,6 +734,7 @@ fn execute(
     on_stage: &mut dyn FnMut(Stage),
     on_work: &mut dyn FnMut(WorkEvent),
     stop: &AtomicBool,
+    memory: Option<MemoryScope>,
     approval: Option<ApprovalGate>,
 ) -> Result<Report, String> {
     if !settings.is_configured() {
@@ -542,7 +765,7 @@ fn execute(
     });
     runtime.block_on(cancellable(walk(
         settings, thinking, ask, text, history, attachments, on_delta, on_reasoning, on_sources,
-        on_stage, on_work, stop, Some(search), Some(images), fetch_offered(ask), approval,
+        on_stage, on_work, stop, Some(search), Some(images), fetch_offered(ask), memory, approval,
     ), stop))
 }
 
@@ -682,13 +905,35 @@ fn clip_chars(text: &str, max: usize) -> String {
     }
 }
 
+#[cfg(test)]
 fn approval_detail(name: &str, args: Option<&str>) -> String {
+    approval_detail_with(name, args, None)
+}
+
+fn approval_detail_with(name: &str, args: Option<&str>, memory: Option<&memory::Store>) -> String {
     let args = args.unwrap_or_default();
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(args) {
+    let parsed = serde_json::from_str::<serde_json::Value>(args).ok();
+    if name == MEMORY_SEARCH_TOOL {
+        let query = parsed.as_ref().and_then(|value| value.get("query")).and_then(|query| query.as_str()).map(|query| {
+            query.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect::<String>()
+        }).map(|query| query.trim().to_owned()).filter(|query| !query.is_empty());
+        return match query {
+            Some(query) => format!("检索记忆：{}", clip_chars(&query, 80)),
+            None => "列出全部记忆".to_owned(),
+        };
+    }
+    if let Some(value) = parsed {
         let text = |key: &str| -> Option<String> {
             value.get(key).and_then(|value| value.as_str()).map(|value| {
                 value.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect::<String>()
             }).map(|value| value.trim().to_owned()).filter(|value| !value.is_empty())
+        };
+        let tags = |key: &str| -> Option<String> {
+            let list = value.get(key).and_then(|tags| tags.as_array())?;
+            let cleaned: Vec<String> = list.iter().filter_map(|tag| tag.as_str()).map(|tag| {
+                tag.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect::<String>()
+            }).map(|tag| tag.trim().to_owned()).filter(|tag| !tag.is_empty()).collect();
+            Some(cleaned.join("、"))
         };
         let detail = match name {
             WEB_FETCH_TOOL => text("url"),
@@ -717,6 +962,51 @@ fn approval_detail(name: &str, args: Option<&str>) -> String {
                 };
                 format!("{verb}：{path}")
             }),
+            MEMORY_WRITE_TOOL => {
+                let body = text("text").unwrap_or_else(|| "（无参数）".to_owned());
+                Some(match text("id") {
+                    None => {
+                        let mut detail = match text("kind").and_then(|kind| parse_memory_kind(&kind)) {
+                            Some(kind) => format!("写入记忆（{}）：\n{body}", kind.label()),
+                            None => format!("写入记忆：\n{body}"),
+                        };
+                        if let Some(tags) = tags("tags").filter(|tags| !tags.is_empty()) {
+                            detail.push_str(&format!("\n标签：{tags}"));
+                        }
+                        detail
+                    }
+                    Some(id) => {
+                        let existing = memory
+                            .and_then(|store| store.get(&id).ok().flatten())
+                            .filter(|record| !record.deleted && record.validate().is_ok());
+                        match existing {
+                            None => format!("更新记忆 {id}：\n原记录不存在（将按失败处理）\n新内容：\n{body}"),
+                            Some(old) => {
+                                let old_tags = if old.tags.is_empty() { "无".to_owned() } else { old.tags.join("、") };
+                                let new_kind = text("kind").and_then(|kind| parse_memory_kind(&kind))
+                                    .map(|kind| kind.label().to_owned())
+                                    .unwrap_or_else(|| format!("{}（未改动）", old.kind.label()));
+                                let new_tags = match tags("tags") {
+                                    Some(tags) if tags.is_empty() => "（清空）".to_owned(),
+                                    Some(tags) => tags,
+                                    None => format!("{old_tags}（未改动）"),
+                                };
+                                format!(
+                                    "更新记忆 {id}：\n原类型：{} 原标签：{old_tags}\n原内容：\n{}\n新类型：{new_kind} 新标签：{new_tags}\n新内容：\n{body}",
+                                    old.kind.label(), old.text
+                                )
+                            }
+                        }
+                    }
+                })
+            }
+            MEMORY_DELETE_TOOL => {
+                let id = text("id").unwrap_or_else(|| "（无参数）".to_owned());
+                Some(match memory.and_then(|store| store.get(&id).ok().flatten()).filter(|record| record.validate().is_ok()) {
+                    Some(record) if !record.deleted => format!("删除记忆 {id}：\n{}｜{}", record.kind.label(), record.text),
+                    _ => format!("删除记忆 {id}：\n（这条记忆不存在或已删除）"),
+                })
+            }
             _ => None,
         };
         if let Some(detail) = detail {
@@ -742,6 +1032,7 @@ pub struct ApprovalGate {
     mode: ToolPermission,
     decisions: Arc<Mutex<Receiver<bool>>>,
     judge: Arc<AutoJudge>,
+    memory: Option<memory::Store>,
 }
 
 impl ApprovalGate {
@@ -760,14 +1051,20 @@ impl ApprovalGate {
             mode,
             decisions: Arc::new(Mutex::new(decisions)),
             judge: Arc::new(AutoJudge { settings, question, history }),
+            memory: None,
         }
+    }
+
+    pub fn with_memory(mut self, memory: Option<memory::Store>) -> Self {
+        self.memory = memory;
+        self
     }
 
     async fn ask_user(&self, name: &str, args: Option<&str>) -> DispatchAction {
         let request = ApprovalRequest {
             token: next_approval_token(),
             tool: name.to_owned(),
-            detail: approval_detail(name, args),
+            detail: approval_detail_with(name, args, self.memory.as_ref()),
         };
         if self.sender.send(Event::Approval(self.run, request)).is_err() {
             return DispatchAction::skip("无法请求审批，已跳过这次工具调用。");
@@ -837,7 +1134,7 @@ fn auto_approval_request(
         "user_message": clip_chars(question, AUTO_APPROVAL_QUESTION_CHARS),
         "recent_history": recent,
         "tool": tool,
-        "arguments": if tool == TERMINAL_TOOL {
+        "arguments": if tool == TERMINAL_TOOL || is_memory_tool(tool) {
             args.unwrap_or_default().to_owned()
         } else {
             clip_chars(args.unwrap_or_default(), AUTO_APPROVAL_ARGS_CHARS)
@@ -883,9 +1180,11 @@ fn build_runner(
     tools_offered: bool,
     images_offered: bool,
     fetch_offered: bool,
+    memory: Option<&MemoryScope>,
     approval: Option<ApprovalGate>,
 ) -> AgentRunner {
-    let preamble = request_preamble(input, ask, thinking, tools_offered, images_offered, fetch_offered);
+    let memory_on = memory_offered(ask, memory);
+    let preamble = request_preamble(input, ask, thinking, tools_offered, images_offered, fetch_offered, memory);
     let mut builder = AgentBuilder::new(chat_model(settings)).preamble(preamble);
     if let Some(params) = thinking_body(thinking) {
         builder = builder.additional_params(params);
@@ -922,7 +1221,15 @@ fn build_runner(
             .tool(crate::pptx_tool::PptxTool::new())
             .tool(crate::pdf_tool::PdfTool::new());
     }
-    if tools_offered || images_offered || fetch_offered {
+    if memory_on {
+        if let Some(scope) = memory {
+            builder = builder
+                .tool(MemorySearchTool::new(scope.store.clone()))
+                .tool(MemoryWriteTool::new(scope.store.clone(), Some(scope.source.clone())))
+                .tool(MemoryDeleteTool::new(scope.store.clone()));
+        }
+    }
+    if tools_offered || images_offered || fetch_offered || memory_on {
         builder = builder.tool_choice(ToolChoice::Auto);
     }
     if let Some(gate) = approval {
@@ -941,6 +1248,7 @@ fn request_preamble(
     tools_offered: bool,
     images_offered: bool,
     fetch_offered: bool,
+    memory: Option<&MemoryScope>,
 ) -> String {
     let mut preamble = input.preamble.clone();
     if tools_offered {
@@ -964,6 +1272,10 @@ fn request_preamble(
         preamble.push_str(TERMINAL_TOOL_GUIDANCE);
         preamble.push('\n');
         preamble.push_str(OFFICE_TOOLS_GUIDANCE);
+    }
+    if memory_offered(ask, memory) {
+        preamble.push('\n');
+        preamble.push_str(MEMORY_GUIDANCE);
     }
     if thinking {
         preamble
@@ -1181,6 +1493,23 @@ async fn stream_agent_with_idle_timeout(
                 reasoning_in_round = false;
                 on_stage(Stage::Thinking);
             }
+            MultiTurnStreamItem::ToolResult { tool_result } if is_memory_tool(tool_result.name.as_str()) => {
+                tool_running = false;
+                let payload = tool_result.content.iter().find_map(|part| {
+                    serde_json::from_str::<serde_json::Value>(&part.to_text("")).ok()
+                });
+                let ok = !tool_result.is_error
+                    && payload.as_ref().is_some_and(|value| value.get("error").is_none());
+                let name = tool_event_name(tool_result.name.as_str()).unwrap_or(MEMORY_SEARCH_TOOL);
+                on_work(WorkEvent::Finished(name, ok));
+                if needs_separator {
+                    report.answer.push_str("\r\n\r\n");
+                    on_delta("\r\n\r\n");
+                    needs_separator = false;
+                }
+                reasoning_in_round = false;
+                on_stage(Stage::Thinking);
+            }
             MultiTurnStreamItem::CompletionCall(call) => {
                 report.truncated = call.finish_reason.is_some_and(|reason| reason.truncated_output());
             }
@@ -1236,6 +1565,9 @@ fn tool_event_name(name: &str) -> Option<&'static str> {
         IMAGE_SEARCH_TOOL => Some(IMAGE_SEARCH_TOOL),
         WEB_FETCH_TOOL => Some(WEB_FETCH_TOOL),
         TERMINAL_TOOL => Some(TERMINAL_TOOL),
+        MEMORY_SEARCH_TOOL => Some(MEMORY_SEARCH_TOOL),
+        MEMORY_WRITE_TOOL => Some(MEMORY_WRITE_TOOL),
+        MEMORY_DELETE_TOOL => Some(MEMORY_DELETE_TOOL),
         _ if OFFICE_TOOLS.contains(&name) => OFFICE_TOOLS.iter().copied().find(|known| *known == name),
         _ => FILE_TOOLS.iter().copied().find(|known| *known == name),
     }
@@ -1266,6 +1598,7 @@ async fn walk(
     search: Option<SearchFn>,
     images: Option<ImagesFn>,
     fetch_offered: bool,
+    memory: Option<MemoryScope>,
     approval: Option<ApprovalGate>,
 ) -> Result<Report, String> {
     let prepared = session_settings(settings);
@@ -1286,13 +1619,15 @@ async fn walk(
     } else {
         None
     };
-    let input = turn_input(settings, ask, text, history, attachments, direct_sources.as_deref())?;
+    let memory_on = memory_offered(ask, memory.as_ref());
+    let (recalled, recall_error) = recall_for_turn(ask, memory.as_ref(), text);
+    let input = turn_input(settings, ask, text, history, attachments, direct_sources.as_deref(), recalled.as_deref())?;
     let tools_offered = search_offered(ask, settings, &search);
     let images_offered = images_offered(ask, settings, &images);
-    let any_tools = tools_offered || images_offered || fetch_offered;
+    let any_tools = tools_offered || images_offered || fetch_offered || memory_on;
     let mut report = Report::default();
     let runner = build_runner(
-        settings, thinking, ask, &input, &search, &images, tools_offered, images_offered, fetch_offered, approval,
+        settings, thinking, ask, &input, &search, &images, tools_offered, images_offered, fetch_offered, memory.as_ref(), approval,
     );
     if staged {
         on_stage(Stage::Thinking);
@@ -1302,7 +1637,8 @@ async fn walk(
             && rejects_tools_error(&error)
         {
             report.notice = Some("当前模型接口不支持工具调用，已直接回答。".to_owned());
-            let plain = build_runner(settings, thinking, ask, &input, &search, &images, false, false, false, None);
+            let plain_input = turn_input(settings, ask, text, history, attachments, direct_sources.as_deref(), None)?;
+            let plain = build_runner(settings, thinking, ask, &plain_input, &search, &images, false, false, false, None, None);
             stream_agent(plain, &mut report, on_delta, on_reasoning, on_sources, on_stage, on_work, stop)
                 .await
                 .map_err(|error| prompt_error_message(settings, &error, attachments))?;
@@ -1315,6 +1651,12 @@ async fn walk(
             "只收到了推理内容，没有正文。可在 settings.json 中提高 max_tokens，或关掉本会话的思考开关后重试。".to_owned()
         } else {
             "网关没有返回任何内容。".to_owned()
+        });
+    }
+    if let Some(recall_error) = recall_error {
+        report.notice = Some(match report.notice.take() {
+            Some(other) => format!("{other}\n{recall_error}"),
+            None => recall_error,
         });
     }
     Ok(report)
@@ -1688,6 +2030,7 @@ pub fn run(
     id: u64,
     sender: &Sender<Event>,
     stop: &AtomicBool,
+    memory: Option<MemoryScope>,
     approval: Option<ApprovalGate>,
 ) -> Result<(String, Option<String>), String> {
     let mut send = |delta: &str| {
@@ -1714,7 +2057,7 @@ pub fn run(
     };
     match execute(
         settings, thinking, ask, text, history, attachments, &mut send, &mut reasoning, &mut sources,
-        &mut stage, &mut work, stop, approval,
+        &mut stage, &mut work, stop, memory, approval,
     ) {
         Ok(report) => {
             let note = if report.truncated {
@@ -1747,7 +2090,7 @@ pub async fn probe_model(settings: &Settings, image: bool) -> Result<String, Str
     };
     let stop = AtomicBool::new(false);
     let reply = walk(settings, true, Ask::Chat, prompt, &[], &attachments, &mut |_| {}, &mut |_| {}, &mut |_| {},
-        &mut |_| {}, &mut |_| {}, &stop, None, None, false, None).await?;
+        &mut |_| {}, &mut |_| {}, &stop, None, None, false, None, None).await?;
     if !image {
         return Ok("连通性检测通过，模型已返回文本。".to_owned());
     }
@@ -1768,6 +2111,69 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn only_chat_with_a_scope_recalls_and_a_read_failure_becomes_a_notice() {
+        let scratch = memory_scratch("chat-recall");
+        let store = crate::memory::Store::open(&scratch).unwrap();
+        let scope = MemoryScope {
+            store: store.clone(),
+            source: crate::memory::Source { session_id: "s".to_owned(), title: String::new() },
+        };
+        store.create(crate::memory::Kind::Preference, "回答默认用中文", &[], None, 1_000).unwrap();
+        for ask in [Ask::Translate, Ask::Search, Ask::Explain] {
+            assert_eq!(recall_for_turn(ask, Some(&scope), "回答"), (None, None), "{ask:?} 不应召回");
+        }
+        assert_eq!(recall_for_turn(Ask::Chat, None, "回答"), (None, None));
+        let (block, error) = recall_for_turn(Ask::Chat, Some(&scope), "回答");
+        assert!(block.unwrap().contains("回答默认用中文"));
+        assert!(error.is_none());
+        std::fs::write(scratch.join("memory").join("m-000000000001.json"), "{坏").unwrap();
+        let (block, error) = recall_for_turn(Ask::Chat, Some(&scope), "回答");
+        assert!(block.is_none());
+        assert!(error.unwrap().starts_with("长期记忆读取失败："));
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_recall_block_sits_after_the_base_preamble_and_before_attachment_guidance() {
+        let settings = Settings::default();
+        let recalled = "【长期记忆】\n- m-3f9a1c0b7d2e [偏好] 回答默认用中文";
+        let (base, _) = messages(Ask::Chat, "问题", &settings);
+        let files = [ChatAttachment { user_turn: 0, content: UserContent::text("附件正文") }];
+        let input = turn_input(&settings, Ask::Chat, "问题", &[], &files, None, Some(recalled)).unwrap();
+        assert!(input.preamble.starts_with(&format!("{base}\n{recalled}\n")), "召回块应在基础前言之后：{}", input.preamble);
+        assert!(input.preamble.contains(ATTACHMENT_GUIDANCE));
+        assert!(input.preamble.find(recalled).unwrap() < input.preamble.find(ATTACHMENT_GUIDANCE).unwrap());
+        assert!(input.history.is_empty());
+        let plain = turn_input(&settings, Ask::Chat, "问题", &[], &files, None, None).unwrap();
+        assert!(!plain.preamble.contains("【长期记忆】"));
+        let bare = turn_input(&settings, Ask::Chat, "问题", &[], &[], None, Some(recalled)).unwrap();
+        assert_eq!(bare.preamble, format!("{base}\n{recalled}"));
+        let empty = turn_input(&settings, Ask::Chat, "问题", &[], &[], None, Some("")).unwrap();
+        assert_eq!(empty.preamble, base, "空召回块不应改变前言");
+    }
+
+    #[test]
+    fn memory_guidance_is_offered_only_to_chat_turns_with_a_memory_scope() {
+        let scratch = memory_scratch("chat-guidance");
+        let store = crate::memory::Store::open(&scratch).unwrap();
+        let scope = MemoryScope {
+            store,
+            source: crate::memory::Source { session_id: "s".to_owned(), title: String::new() },
+        };
+        let input = turn_input(&Settings::default(), Ask::Chat, "问题", &[], &[], None, None).unwrap();
+        let with = request_preamble(&input, Ask::Chat, true, false, false, false, Some(&scope));
+        assert!(with.ends_with(MEMORY_GUIDANCE), "记忆工具说明应在 preamble 末尾：{with}");
+        let without = request_preamble(&input, Ask::Chat, true, false, false, false, None);
+        assert!(!without.contains("长期记忆"));
+        let translate = request_preamble(&input, Ask::Translate, true, false, false, false, Some(&scope));
+        assert!(!translate.contains(MEMORY_GUIDANCE));
+        assert!(memory_offered(Ask::Chat, Some(&scope)));
+        assert!(!memory_offered(Ask::Chat, None));
+        assert!(!memory_offered(Ask::Explain, Some(&scope)));
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
     fn thinking_off_sends_all_three_disable_fields_and_on_sends_none() {
         assert_eq!(thinking_body(false), Some(json!({
             "enable_thinking": false, "thinking": {"type": "disabled"}, "reasoning_effort": "off"
@@ -1779,11 +2185,11 @@ mod tests {
     fn closed_thinking_main_prompts_require_only_the_final_answer() {
         let expected = "只输出最终答案，不输出思考过程、计划、分析或 <think> 标签。";
         for ask in [Ask::Translate, Ask::Search, Ask::Explain, Ask::Chat] {
-            let input = turn_input(&Settings::default(), ask, "材料", &[], &[], None).unwrap();
-            let off = request_preamble(&input, ask, false, true, true, true);
+            let input = turn_input(&Settings::default(), ask, "材料", &[], &[], None, None).unwrap();
+            let off = request_preamble(&input, ask, false, true, true, true, None);
             assert_eq!(off.matches(expected).count(), 1, "{ask:?} 关闭思考时应恰好追加一次只输出最终答案的约束：{off}");
             assert!(off.ends_with(expected), "{ask:?} 约束应位于系统提示词末尾：{off}");
-            let on = request_preamble(&input, ask, true, true, true, true);
+            let on = request_preamble(&input, ask, true, true, true, true, None);
             assert!(!on.contains(expected), "{ask:?} 开启思考时不应追加只输出最终答案的约束：{on}");
         }
     }
@@ -1832,7 +2238,7 @@ mod tests {
                 &settings, thinking, Ask::Explain, "需要说明的词", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {},
                 &mut |_| {}, &mut |_| {}, &stop,
-                None, None, false, None,
+                None, None, false, None, None,
             )).unwrap();
         }
         worker.join().unwrap();
@@ -2202,7 +2608,7 @@ mod tests {
             &settings, false, Ask::Chat, "给我找一张 Rust 吉祥物的图片", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |references| sources.extend_from_slice(references),
             &mut |stage| stages.push(stage), &mut |_| {}, &stop,
-            Some(search_fn(|query| panic!("不应调用文本检索：{query}"))), Some(images), false, None,
+            Some(search_fn(|query| panic!("不应调用文本检索：{query}"))), Some(images), false, None, None,
         )).unwrap();
         worker.join().unwrap();
         let requests: Vec<serde_json::Value> = received.try_iter().collect();
@@ -2489,7 +2895,7 @@ mod tests {
                 &settings, false, Ask::Explain, "需要说明的词", &[], &[], &mut |chunk| chunks.push(chunk.to_owned()),
                 &mut |_| {},
                 &mut |references| sources.extend_from_slice(references),
-                &mut |stage| stages.push(stage), &mut |_| {}, &stop, Some(search), None, false, None,
+                &mut |stage| stages.push(stage), &mut |_| {}, &stop, Some(search), None, false, None, None,
             )).unwrap();
             let queries = queries.lock().unwrap().clone();
             assert_eq!(queries.len(), expected_calls);
@@ -2522,7 +2928,7 @@ mod tests {
         let (events, delivered) = mpsc::channel();
         let (answer, _) = run(
             &settings, true, Ask::Chat, "第二次发送", &history, &files,
-            42, &events, &stop, None,
+            42, &events, &stop, None, None,
         ).unwrap();
         assert_eq!(answer, "第一段第二段");
         let reasoning: String = delivered.try_iter().filter_map(|event| match event {
@@ -2538,7 +2944,7 @@ mod tests {
             &mut |_| {}, &mut |_| {}, &mut |_| {},
             &mut |stage| chat_stages.push(stage), &mut |_| {}, &stop,
             Some(search_fn(|query| Err(format!("日常对话不应发送到 Tavily：{query}")))),
-            None, false, None,
+            None, false, None, None,
         )).unwrap();
         assert_eq!(report.answer, "第一段第二段");
         assert_eq!(chat_stages, [Stage::Thinking]);
@@ -2559,7 +2965,7 @@ mod tests {
         let report = runtime.block_on(walk(
             &settings, true, Ask::Chat, "什么时候发布的？", &history, &[],
             &mut |_| {}, &mut |_| {}, &mut |references| sources.extend_from_slice(references),
-            &mut |stage| search_stages.push(stage), &mut |_| {}, &stop, Some(search.clone()), None, false, None,
+            &mut |stage| search_stages.push(stage), &mut |_| {}, &stop, Some(search.clone()), None, false, None, None,
         )).unwrap();
         assert_eq!(report.answer, "第一段第二段");
         assert_eq!(sources[0].url, "https://example.invalid/rust");
@@ -2568,7 +2974,7 @@ mod tests {
         runtime.block_on(walk(
             &settings, false, Ask::Search, "Rust 版本公告", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {},
-            &mut |stage| direct_stages.push(stage), &mut |_| {}, &stop, Some(search), None, false, None,
+            &mut |stage| direct_stages.push(stage), &mut |_| {}, &stop, Some(search), None, false, None, None,
         )).unwrap();
         assert_eq!(*queries.lock().unwrap(), ["Rust 1.80 发布日期", "Rust 版本公告"]);
         assert_eq!(direct_stages, [Stage::Searching, Stage::Thinking]);
@@ -2678,7 +3084,7 @@ mod tests {
         let report = runtime.block_on(walk(
             &settings, false, Ask::Explain, "需要说明的词", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |references| snapshots.push(references.to_vec()),
-            &mut |stage| stages.push(stage), &mut |_| {}, &stop, Some(search), None, false, None,
+            &mut |stage| stages.push(stage), &mut |_| {}, &stop, Some(search), None, false, None, None,
         )).unwrap();
         worker.join().unwrap();
         let requests: Vec<serde_json::Value> = received.try_iter().collect();
@@ -2727,7 +3133,7 @@ mod tests {
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let stop = AtomicBool::new(false);
-        let input = turn_input(&settings, Ask::Explain, "需要说明的词", &[], &[], None).unwrap();
+        let input = turn_input(&settings, Ask::Explain, "需要说明的词", &[], &[], None, None).unwrap();
         // 检索比测试用模型空闲预算慢，但会成功返回；空闲计时不应覆盖工具执行。
         let search: SearchFn = Arc::new(|_query| {
             Box::pin(async {
@@ -2736,7 +3142,7 @@ mod tests {
             })
         });
         let search = Some(search);
-        let runner = build_runner(&settings, false, Ask::Explain, &input, &search, &None, true, false, false, None);
+        let runner = build_runner(&settings, false, Ask::Explain, &input, &search, &None, true, false, false, None, None);
         let mut report = Report::default();
         let mut snapshots = Vec::new();
         let result = runtime.block_on(stream_agent_with_idle_timeout(
@@ -2801,7 +3207,7 @@ mod tests {
         let report = runtime.block_on(walk(
             &settings, false, Ask::Explain, "需要说明的词", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |references| snapshots.push(references.to_vec()),
-            &mut |_| {}, &mut |_| {}, &stop, Some(search), None, false, None,
+            &mut |_| {}, &mut |_| {}, &stop, Some(search), None, false, None, None,
         )).unwrap();
         worker.join().unwrap();
         let requests: Vec<serde_json::Value> = received.try_iter().collect();
@@ -2848,7 +3254,7 @@ mod tests {
         let error = runtime.block_on(walk(
             &settings, false, Ask::Explain, "需要说明的词", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {},
-            &mut |_| {}, &mut |_| {}, &stop, Some(search), None, false, None,
+            &mut |_| {}, &mut |_| {}, &stop, Some(search), None, false, None, None,
         )).unwrap_err();
         worker.join().unwrap();
         let requests: Vec<serde_json::Value> = received.try_iter().collect();
@@ -2896,7 +3302,7 @@ mod tests {
             &mut |_| {}, &mut |_| {}, &mut |_| {},
             &mut |stage| stages.push(stage), &mut |_| {}, &stop,
             Some(search_fn(|query| panic!("网关拒绝工具后不应真的检索：{query}"))),
-            None, false, None,
+            None, false, None, None,
         )).unwrap();
         worker.join().unwrap();
         let requests: Vec<serde_json::Value> = received.try_iter().collect();
@@ -2948,7 +3354,7 @@ mod tests {
             let report = runtime.block_on(walk(
                 &settings, false, Ask::Chat, "直接回答我", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {},
-                &mut |stage| stages.push(stage), &mut |_| {}, &stop, search, None, false, None,
+                &mut |stage| stages.push(stage), &mut |_| {}, &stop, search, None, false, None, None,
             )).unwrap();
             assert_eq!(report.answer, "直接回答");
             assert!(stages.is_empty(), "没有搜索密钥时不应发阶段：{stages:?}");
@@ -2973,7 +3379,7 @@ mod tests {
             ChatAttachment { user_turn: 2, content: UserContent::text("本轮附件") },
         ];
         let settings = Settings::default();
-        let input = turn_input(&settings, Ask::Chat, "本轮消息", &history, &files, None).unwrap();
+        let input = turn_input(&settings, Ask::Chat, "本轮消息", &history, &files, None, None).unwrap();
         let user_contents = |messages: &[Message]| -> Vec<Vec<UserContent>> {
             messages.iter().filter_map(|message| match message {
                 Message::User { content } => Some(content.iter().cloned().collect()),
@@ -2989,9 +3395,9 @@ mod tests {
             vec![vec![UserContent::text("本轮消息"), UserContent::text("本轮附件")]]
         );
         assert!(input.preamble.contains(ATTACHMENT_GUIDANCE));
-        let missing = turn_input(&settings, Ask::Chat, "本轮消息", &history[..1], &files, None);
+        let missing = turn_input(&settings, Ask::Chat, "本轮消息", &history[..1], &files, None, None);
         assert!(missing.unwrap_err().contains("附件所属的会话消息找不到"));
-        let plain = turn_input(&settings, Ask::Chat, "本轮消息", &history, &[], None).unwrap();
+        let plain = turn_input(&settings, Ask::Chat, "本轮消息", &history, &[], None, None).unwrap();
         assert!(plain.history.is_empty());
         let prompt = user_contents(std::slice::from_ref(&plain.prompt));
         assert_eq!(prompt.len(), 1);
@@ -3325,7 +3731,7 @@ mod tests {
             let report = runtime.block_on(walk(
                 &settings, false, Ask::Chat, "查一下", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &stop,
-                Some(search), None, false, Some(gate),
+                Some(search), None, false, None, Some(gate),
             )).unwrap();
             result_tx.send(report).unwrap();
         });
@@ -3376,7 +3782,7 @@ mod tests {
             let report = runtime.block_on(walk(
                 &settings, false, Ask::Chat, "查一下", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &stop,
-                Some(search), None, false, Some(gate),
+                Some(search), None, false, None, Some(gate),
             )).unwrap();
             result_tx.send(report).unwrap();
         });
@@ -3419,7 +3825,7 @@ mod tests {
             let report = runtime.block_on(walk(
                 &settings, false, Ask::Chat, "帮我查一下", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &stop,
-                Some(search), None, false, Some(gate),
+                Some(search), None, false, None, Some(gate),
             )).unwrap();
             result_tx.send(report).unwrap();
         });
@@ -3473,7 +3879,7 @@ mod tests {
             let report = runtime.block_on(walk(
                 &settings, false, Ask::Chat, "帮我查", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &stop,
-                Some(search), None, false, Some(gate),
+                Some(search), None, false, None, Some(gate),
             )).unwrap();
             result_tx.send(report).unwrap();
         });
@@ -3517,7 +3923,7 @@ mod tests {
             let report = runtime.block_on(walk(
                 &settings, false, Ask::Chat, "帮我查", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &stop,
-                Some(search), None, false, Some(gate),
+                Some(search), None, false, None, Some(gate),
             )).unwrap();
             result_tx.send(report).unwrap();
         });
@@ -3554,7 +3960,7 @@ mod tests {
             let report = runtime.block_on(walk(
                 &settings, false, Ask::Chat, "读这个网址", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &stop,
-                None, None, true, Some(gate),
+                None, None, true, None, Some(gate),
             )).unwrap();
             result_tx.send(report).unwrap();
         });
@@ -3601,7 +4007,7 @@ mod tests {
             let report = runtime.block_on(walk(
                 &settings, false, Ask::Chat, "查", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &stop,
-                Some(search), None, false, Some(gate),
+                Some(search), None, false, None, Some(gate),
             )).unwrap();
             result_tx.send(report).unwrap();
         });
@@ -3678,7 +4084,7 @@ mod tests {
             let stop = AtomicBool::new(false);
             let report = execute(
                 &settings, false, ask, "你好", &[], &[],
-                &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &stop, None,
+                &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &stop, None, None,
             ).unwrap();
             server.join().unwrap();
             let requests: Vec<_> = received.try_iter().collect();
@@ -3732,7 +4138,7 @@ mod tests {
                 &settings, false, Ask::Chat, "读一下", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {},
                 &mut |event| { work_tx.send(event).unwrap(); }, &stop,
-                Some(search), None, true, Some(gate),
+                Some(search), None, true, None, Some(gate),
             )).unwrap();
             result_tx.send(report).unwrap();
         });
@@ -3780,7 +4186,7 @@ mod tests {
             let report = runtime.block_on(walk(
                 &settings, false, Ask::Chat, "读一下", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &stop,
-                Some(search), None, true, Some(gate),
+                Some(search), None, true, None, Some(gate),
             )).unwrap();
             result_tx.send(report).unwrap();
         });
@@ -3854,7 +4260,7 @@ mod tests {
                 &settings, false, Ask::Chat, "跑一下", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {},
                 &mut |event| { work_tx.send(event).unwrap(); }, &stop,
-                Some(search), None, true, Some(gate),
+                Some(search), None, true, None, Some(gate),
             )).unwrap();
             result_tx.send(report).unwrap();
         });
@@ -3903,7 +4309,7 @@ mod tests {
             let report = runtime.block_on(walk(
                 &settings, false, Ask::Chat, "跑一下", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &stop,
-                Some(search), None, true, Some(gate),
+                Some(search), None, true, None, Some(gate),
             )).unwrap();
             result_tx.send(report).unwrap();
         });
@@ -3951,7 +4357,7 @@ mod tests {
                 &settings, false, Ask::Chat, "跑一下", &[], &[],
                 &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {},
                 &mut |event| { work_tx.send(event).unwrap(); }, &stop,
-                Some(search), None, true, Some(gate),
+                Some(search), None, true, None, Some(gate),
             )).unwrap();
             result_tx.send(report).unwrap();
         });
@@ -3985,10 +4391,461 @@ mod tests {
         let err = execute(
             &settings, false, Ask::Translate, "hi", &[], &[],
             &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {},
-            &stop, None,
+            &stop, None, None,
         )
         .unwrap_err();
         assert_eq!(err, expected);
         assert!(!err.contains("settings.json"), "{err}");
     }
+
+    fn memory_scratch(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ai-tool-chat-memory-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("device.json"), "{\"id\":\"aaaa0001\"}").unwrap();
+        root
+    }
+
+    #[test]
+    fn memory_tool_description_and_guidance_mention_semantic_search() {
+        assert!(MEMORY_GUIDANCE.contains("memory_search（按关键词或语义检索全部记忆）"), "引导语应提到语义检索：{MEMORY_GUIDANCE}");
+        let root = memory_scratch("semantic-copy");
+        let store = crate::memory::Store::open(&root).unwrap();
+        let tool = MemorySearchTool::new(store);
+        let description = <MemorySearchTool as rig_core::tool::Tool>::description(&tool);
+        assert!(description.contains("按关键词与语义相关性匹配正文与标签（语义检索在本机离线运行）"), "工具描述：{description}");
+        assert!(description.contains("query 省略或留空时按最近更新列出"));
+        let parameters = <MemorySearchTool as rig_core::tool::Tool>::parameters(&tool);
+        assert_eq!(parameters["properties"]["query"]["description"], "要检索的关键词或问题；省略或留空表示按最近更新列出。");
+        assert!(MEMORY_GUIDANCE.contains("memory_write（新增或按 id 改写一条记忆）"), "其余措辞不变");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_tool_names_schema_fields_and_event_names_are_stable() {
+        let root = memory_scratch("names");
+        let store = crate::memory::Store::open(&root).unwrap();
+        assert_eq!(<MemorySearchTool as rig_core::tool::Tool>::NAME, "memory_search");
+        assert_eq!(<MemoryWriteTool as rig_core::tool::Tool>::NAME, "memory_write");
+        assert_eq!(<MemoryDeleteTool as rig_core::tool::Tool>::NAME, "memory_delete");
+        assert_eq!(MEMORY_SEARCH_TOOL, "memory_search");
+        let search = MemorySearchTool::new(store.clone());
+        assert_eq!(search.parameters()["type"], "object");
+        assert_eq!(search.parameters()["additionalProperties"], false);
+        assert!(search.parameters().get("required").is_none(), "检索的两个参数都可省");
+        let write = MemoryWriteTool::new(store.clone(), None);
+        assert_eq!(write.parameters()["additionalProperties"], false);
+        assert_eq!(write.parameters()["required"], json!(["text"]));
+        assert_eq!(write.parameters()["properties"]["kind"]["enum"], json!(["preference", "fact", "decision", "note"]));
+        let delete = MemoryDeleteTool::new(store);
+        assert_eq!(delete.parameters()["additionalProperties"], false);
+        assert_eq!(delete.parameters()["required"], json!(["id"]));
+        assert!(is_memory_tool("memory_search") && is_memory_tool("memory_write") && is_memory_tool("memory_delete"));
+        assert!(!is_memory_tool(crate::chat::SEARCH_TOOL) && !is_memory_tool("terminal") && !is_memory_tool("memory_other"));
+        for name in ["memory_search", "memory_write", "memory_delete"] {
+            assert_eq!(tool_event_name(name), Some(name));
+        }
+        assert_eq!(tool_event_name(crate::chat::SEARCH_TOOL), Some(crate::chat::SEARCH_TOOL));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_search_tool_lists_recent_and_searches() {
+        let root = memory_scratch("search");
+        let store = crate::memory::Store::open(&root).unwrap();
+        let first = store.create(crate::memory::Kind::Preference, "回答默认用中文", &["语言".to_owned()], None, 100).unwrap();
+        let second = store.create(crate::memory::Kind::Fact, "项目使用 Rust 与 Tauri", &[], None, 200).unwrap();
+        let tool = MemorySearchTool::new(store.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let mut context = rig_core::tool::ToolContext::new();
+            // 省略 query 与 limit → 按最近更新列出全部
+            let value: serde_json::Value = serde_json::from_str(
+                &tool.call(&mut context, MemorySearchArgs { query: None, limit: None }).await.unwrap(),
+            ).unwrap();
+            assert_eq!(value["count"], 2);
+            assert_eq!(value["memories"][0]["id"], second.id.as_str());
+            assert_eq!(value["memories"][0]["kind"], "fact");
+            assert_eq!(value["memories"][1]["id"], first.id.as_str());
+            assert!(value["memories"][0].get("source").is_none(), "工具返回不含 source");
+            // 关键词检索
+            let value: serde_json::Value = serde_json::from_str(
+                &tool.call(&mut context, MemorySearchArgs { query: Some("Rust".to_owned()), limit: None }).await.unwrap(),
+            ).unwrap();
+            assert_eq!(value["count"], 1);
+            assert_eq!(value["memories"][0]["id"], second.id.as_str());
+            // 空 query 视同列出；limit 0 被夹到 1
+            let value: serde_json::Value = serde_json::from_str(
+                &tool.call(&mut context, MemorySearchArgs { query: Some(String::new()), limit: Some(0) }).await.unwrap(),
+            ).unwrap();
+            assert_eq!(value["count"], 1);
+            assert_eq!(value["memories"][0]["id"], second.id.as_str());
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_write_tool_creates_updates_and_returns_errors_without_panicking() {
+        let root = memory_scratch("write");
+        let store = crate::memory::Store::open(&root).unwrap();
+        let source = crate::memory::Source { session_id: "s-42".to_owned(), title: "测试会话".to_owned() };
+        let tool = MemoryWriteTool::new(store.clone(), Some(source.clone()));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let mut context = rig_core::tool::ToolContext::new();
+            // 新增缺少 kind → 特定错误文案，不落盘
+            let text = tool.call(&mut context, MemoryWriteArgs { id: None, kind: None, text: "记住我爱喝乌龙茶".to_owned(), tags: None }).await.unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["error"], "新增记忆时必须指定 kind（preference、fact、decision 或 note）");
+            assert!(store.list().unwrap().is_empty());
+            // 新增成功：去首尾空白、记录 source
+            let text = tool.call(&mut context, MemoryWriteArgs { id: None, kind: Some("preference".to_owned()), text: "  我希望回答简洁  ".to_owned(), tags: Some(vec!["风格".to_owned()]) }).await.unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["status"], "created");
+            let id = value["id"].as_str().unwrap().to_owned();
+            assert!(crate::memory::is_valid_id(&id));
+            let created = store.get(&id).unwrap().unwrap();
+            assert_eq!(created.text, "我希望回答简洁");
+            assert_eq!(created.tags, vec!["风格".to_owned()]);
+            assert_eq!(created.source, Some(source.clone()));
+            assert_eq!(created.kind, crate::memory::Kind::Preference);
+            // 更新：省略 kind/tags 表示保留；source 保持原值
+            let text = tool.call(&mut context, MemoryWriteArgs { id: Some(id.clone()), kind: None, text: "回答要简洁并先给结论".to_owned(), tags: None }).await.unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["status"], "updated");
+            assert_eq!(value["id"], id.as_str());
+            let updated = store.get(&id).unwrap().unwrap();
+            assert_eq!((updated.text.as_str(), updated.kind, updated.tags.clone(), updated.revision, updated.source.clone()),
+                ("回答要简洁并先给结论", crate::memory::Kind::Preference, vec!["风格".to_owned()], 2, Some(source.clone())));
+            // 更新：tags: [] 清空；kind 可改
+            let text = tool.call(&mut context, MemoryWriteArgs { id: Some(id.clone()), kind: Some("decision".to_owned()), text: "回答要简洁并先给结论".to_owned(), tags: Some(Vec::new()) }).await.unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["status"], "updated");
+            let updated = store.get(&id).unwrap().unwrap();
+            assert_eq!((updated.kind, updated.tags.clone(), updated.revision), (crate::memory::Kind::Decision, Vec::new(), 3));
+            // 失败路径都返回 error JSON，不产生新记录、不删除原记录
+            for args in [
+                MemoryWriteArgs { id: None, kind: Some("diary".to_owned()), text: "x".to_owned(), tags: None },
+                MemoryWriteArgs { id: Some("m-000000000000".to_owned()), kind: None, text: "x".to_owned(), tags: None },
+                MemoryWriteArgs { id: None, kind: Some("note".to_owned()), text: "   ".to_owned(), tags: None },
+                MemoryWriteArgs { id: Some(id.clone()), kind: Some("diary".to_owned()), text: "x".to_owned(), tags: None },
+                MemoryWriteArgs { id: Some(id.clone()), kind: None, text: String::new(), tags: None },
+            ] {
+                let text = tool.call(&mut context, args).await.unwrap();
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert!(value.get("error").and_then(|error| error.as_str()).is_some(), "{text}");
+            }
+            assert_eq!(store.all().unwrap().len(), 1);
+            assert_eq!(store.get(&id).unwrap().unwrap().text, "回答要简洁并先给结论");
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_delete_tool_deletes_and_returns_error_for_missing_or_invalid_ids() {
+        let root = memory_scratch("delete");
+        let store = crate::memory::Store::open(&root).unwrap();
+        let memory = store.create(crate::memory::Kind::Fact, "会被删除", &[], None, 100).unwrap();
+        let tool = MemoryDeleteTool::new(store.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let mut context = rig_core::tool::ToolContext::new();
+            let text = tool.call(&mut context, MemoryDeleteArgs { id: memory.id.clone() }).await.unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["status"], "deleted");
+            assert_eq!(value["id"], memory.id.as_str());
+            assert!(store.get(&memory.id).unwrap().unwrap().deleted);
+            assert!(store.list().unwrap().is_empty());
+            // 已删除再删 → error JSON
+            let text = tool.call(&mut context, MemoryDeleteArgs { id: memory.id.clone() }).await.unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(value.get("error").and_then(|error| error.as_str()).is_some_and(|error| !error.is_empty()), "{text}");
+            // 非法 id → error JSON
+            let text = tool.call(&mut context, MemoryDeleteArgs { id: "not-an-id".to_owned() }).await.unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(value.get("error").and_then(|error| error.as_str()).is_some(), "{text}");
+            // 墓碑仍在、有效列表为空
+            assert_eq!(store.all().unwrap().len(), 1);
+            assert!(store.all().unwrap()[0].deleted);
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn approval_detail_with_summarizes_memory_tools_without_truncating() {
+        let root = memory_scratch("detail");
+        let store = memory::Store::open(&root).unwrap();
+        let existing = store.create(memory::Kind::Preference, "回答默认用中文", &["语言".to_owned()], None, 100).unwrap();
+        let long = format!("{}TAIL-MEM-8842", "长".repeat(1900));
+        let args = json!({"kind": "preference", "text": long, "tags": ["语言", "风格"]}).to_string();
+        // 新增：完整正文不截断，标签跟在后面
+        let detail = approval_detail_with(MEMORY_WRITE_TOOL, Some(&args), Some(&store));
+        assert!(detail.starts_with("写入记忆（偏好）：\n"), "{detail}");
+        assert!(detail.contains("TAIL-MEM-8842"));
+        assert_eq!(detail.matches('长').count(), 1900);
+        assert!(detail.ends_with("\n标签：语言、风格"), "{detail}");
+        // 没有 store（自动审批路径）时新增仍显示完整正文与类型
+        let detail = approval_detail_with(MEMORY_WRITE_TOOL, Some(&args), None);
+        assert!(detail.starts_with("写入记忆（偏好）：\n"));
+        assert!(detail.contains("TAIL-MEM-8842"));
+        // 更新：显示原记录与新内容；省略 kind/tags 标记未改动
+        let update = json!({"id": existing.id, "text": "回答默认用中文，先给结论"}).to_string();
+        let detail = approval_detail_with(MEMORY_WRITE_TOOL, Some(&update), Some(&store));
+        assert!(detail.starts_with(&format!("更新记忆 {}：\n", existing.id)), "{detail}");
+        assert!(detail.contains("原类型：偏好 原标签：语言"), "{detail}");
+        assert!(detail.contains("原内容：\n回答默认用中文\n新类型：偏好（未改动） 新标签：语言（未改动）\n新内容：\n回答默认用中文，先给结论"), "{detail}");
+        // 更新：给出新 kind/tags（含清空标签）
+        let update = json!({"id": existing.id, "kind": "fact", "text": "新版正文", "tags": []}).to_string();
+        let detail = approval_detail_with(MEMORY_WRITE_TOOL, Some(&update), Some(&store));
+        assert!(detail.contains("新类型：事实 新标签：（清空）\n新内容：\n新版正文"), "{detail}");
+        let update = json!({"id": existing.id, "text": "新版正文", "tags": ["风格"]}).to_string();
+        let detail = approval_detail_with(MEMORY_WRITE_TOOL, Some(&update), Some(&store));
+        assert!(detail.contains("新类型：偏好（未改动） 新标签：风格"), "{detail}");
+        // 更新不存在的记录：如实说明，不编造旧正文；无 store 同样
+        let missing = json!({"id": "m-0123456789ab", "text": "新正文"}).to_string();
+        for memory in [Some(&store), None] {
+            let detail = approval_detail_with(MEMORY_WRITE_TOOL, Some(&missing), memory);
+            assert!(detail.starts_with("更新记忆 m-0123456789ab：\n"), "{detail}");
+            assert!(detail.contains("原记录不存在（将按失败处理）"), "{detail}");
+            assert!(detail.contains("新内容：\n新正文"), "{detail}");
+            assert!(!detail.contains("原内容"), "{detail}");
+            assert!(!detail.contains("偏好"), "{detail}");
+        }
+        // 非法/缺失 kind 的新增：不带类型括号，仍显示正文
+        let odd = json!({"kind": "diary", "text": "写日记"}).to_string();
+        assert_eq!(approval_detail_with(MEMORY_WRITE_TOOL, Some(&odd), Some(&store)), "写入记忆：\n写日记");
+        // 删除：类型 + 完整正文；不存在/非法 id 给出固定说明
+        let delete = json!({"id": existing.id}).to_string();
+        assert_eq!(
+            approval_detail_with(MEMORY_DELETE_TOOL, Some(&delete), Some(&store)),
+            format!("删除记忆 {}：\n偏好｜回答默认用中文", existing.id)
+        );
+        let delete_missing = json!({"id": "m-0123456789ab"}).to_string();
+        assert_eq!(
+            approval_detail_with(MEMORY_DELETE_TOOL, Some(&delete_missing), Some(&store)),
+            "删除记忆 m-0123456789ab：\n（这条记忆不存在或已删除）"
+        );
+        assert_eq!(
+            approval_detail_with(MEMORY_DELETE_TOOL, Some(&delete_missing), None),
+            "删除记忆 m-0123456789ab：\n（这条记忆不存在或已删除）"
+        );
+        // 检索：query 去空白、超 80 字截断；空/缺省为列出全部
+        let search = json!({"query": "  Rust   Tauri  "}).to_string();
+        assert_eq!(approval_detail_with(MEMORY_SEARCH_TOOL, Some(&search), Some(&store)), "检索记忆：Rust   Tauri");
+        let long_query = json!({"query": "x".repeat(100)}).to_string();
+        let detail = approval_detail_with(MEMORY_SEARCH_TOOL, Some(&long_query), Some(&store));
+        assert!(detail.starts_with("检索记忆："), "{detail}");
+        assert!(detail.ends_with('…'), "{detail}");
+        assert_eq!(detail.trim_start_matches("检索记忆：").trim_end_matches('…').chars().count(), 80);
+        assert_eq!(approval_detail_with(MEMORY_SEARCH_TOOL, Some("{}"), Some(&store)), "列出全部记忆");
+        assert_eq!(approval_detail_with(MEMORY_SEARCH_TOOL, None, Some(&store)), "列出全部记忆");
+        // 非记忆工具不受 memory 影响
+        assert_eq!(approval_detail_with("read", Some(r#"{"path":"notes/todo.txt"}"#), Some(&store)), "notes/todo.txt");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_approval_request_keeps_memory_tool_arguments_in_full() {
+        let long = format!("{}TAIL-MEM-9137", "记".repeat(2500));
+        let args = json!({"kind": "fact", "text": long}).to_string();
+        for tool in [MEMORY_WRITE_TOOL, MEMORY_DELETE_TOOL, MEMORY_SEARCH_TOOL] {
+            let request = auto_approval_request("问题", &[], tool, Some(&args));
+            assert_eq!(request.chat_history.len(), 2);
+            let debug = format!("{:?}", request.chat_history.last().unwrap());
+            assert!(debug.contains("TAIL-MEM-9137"), "{tool}: {debug}");
+        }
+        // 其它非终端工具仍然截断
+        let path = format!("{}TAIL-READ-9137", "a".repeat(2500));
+        let args = json!({"path": path}).to_string();
+        let request = auto_approval_request("问题", &[], "read", Some(&args));
+        let debug = format!("{:?}", request.chat_history.last().unwrap());
+        assert!(!debug.contains("TAIL-READ-9137"), "{debug}");
+    }
+
+    #[test]
+    fn approval_gate_with_memory_shows_the_full_new_text_in_the_request() {
+        let root = memory_scratch("gate");
+        let store = memory::Store::open(&root).unwrap();
+        let (events, delivered) = mpsc::channel::<Event>();
+        let (_notify, decisions) = mpsc::channel::<bool>();
+        let gate = ApprovalGate::new(
+            events, 23, ToolPermission::Ask, decisions,
+            local_settings(String::new(), "not-a-tavily-key"), "问题".to_owned(), vec![],
+        ).with_memory(Some(store));
+        let long = format!("{}TAIL-GATE-8842", "字".repeat(1900));
+        let args = json!({"kind": "preference", "text": long, "tags": ["风格"]}).to_string();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            let decision = runtime.block_on(gate.ask_user(MEMORY_WRITE_TOOL, Some(&args)));
+            matches!(decision, DispatchAction::Proceed)
+        });
+        let request = loop {
+            match delivered.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Event::Approval(23, request)) => break request,
+                Ok(_) => continue,
+                Err(error) => panic!("没有收到审批请求：{error}"),
+            }
+        };
+        assert_eq!(request.tool, MEMORY_WRITE_TOOL);
+        assert!(request.detail.starts_with("写入记忆（偏好）：\n"), "{}", request.detail);
+        assert_eq!(request.detail.matches('字').count(), 1900);
+        assert!(request.detail.ends_with("TAIL-GATE-8842\n标签：风格"), "{}", request.detail);
+        _notify.send(true).unwrap();
+        assert!(worker.join().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    #[test]
+    fn approval_detail_with_treats_deleted_memory_as_missing_on_update() {
+        let root = memory_scratch("detail-deleted");
+        let store = memory::Store::open(&root).unwrap();
+        let existing = store.create(memory::Kind::Preference, "旧正文", &["旧标签".to_owned()], None, 100).unwrap();
+        store.delete(&existing.id, 200).unwrap();
+        let update = json!({"id": existing.id, "text": "新正文"}).to_string();
+        let detail = approval_detail_with(MEMORY_WRITE_TOOL, Some(&update), Some(&store));
+        assert_eq!(
+            detail,
+            format!("更新记忆 {}：\n原记录不存在（将按失败处理）\n新内容：\n新正文", existing.id)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_memory_tools_are_offered_to_chat_and_the_plain_retry_drops_recall_and_memory_guidance() {
+        let scratch = memory_scratch("chat-memory-tools");
+        let store = crate::memory::Store::open(&scratch).unwrap();
+        store.create(crate::memory::Kind::Preference, "回答默认用中文", &[], None, 1_000).unwrap();
+        let _ = crate::memory::take_dirty();
+        let scope = MemoryScope {
+            store,
+            source: crate::memory::Source { session_id: "s".to_owned(), title: "会话".to_owned() },
+        };
+        let (endpoint, received, worker) = scripted_model(vec![
+            Box::new(|stream| {
+                write_http_error(
+                    stream,
+                    "HTTP/1.1 400 Bad Request",
+                    r#"{"error":{"message":"tools are not supported","type":"invalid_request_error"}}"#,
+                )
+            }),
+            Box::new(|stream| sse_answer(stream, "降级后的回答")),
+        ]);
+        let settings = local_settings(endpoint, "");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let stop = AtomicBool::new(false);
+        let report = runtime
+            .block_on(walk(
+                &settings, false, Ask::Chat, "回答默认用什么语言", &[], &[],
+                &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {},
+                &stop, None, None, false, Some(scope), None,
+            ))
+            .unwrap();
+        worker.join().unwrap();
+        let requests: Vec<serde_json::Value> = received.try_iter().collect();
+        assert_eq!(report.answer, "降级后的回答");
+        assert_eq!(report.notice, Some("当前模型接口不支持工具调用，已直接回答。".to_owned()));
+        assert_eq!(requests.len(), 2, "只给记忆工具时网关拒绝工具也应触发降级重试");
+        let first = &requests[0];
+        assert_eq!(first["tool_choice"], "auto", "仅记忆工具可用时也要让模型自行决定是否调用：{first}");
+        let tools: Vec<&str> = first["tools"]
+            .as_array()
+            .expect("首次请求应带工具")
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        for name in [MEMORY_SEARCH_TOOL, MEMORY_WRITE_TOOL, MEMORY_DELETE_TOOL] {
+            assert!(tools.contains(&name), "首次请求应注册记忆工具 {name}：{tools:?}");
+        }
+        assert_eq!(tools.len(), 3, "未提供搜索/图片/取网页时只应有三个记忆工具：{tools:?}");
+        assert!(first.get("tool_choice").is_some(), "首次请求必须显式带 tool_choice：{first}");
+        let first_system = content_text(&first["messages"][0]);
+        assert!(first_system.contains(MEMORY_GUIDANCE), "首次请求应带记忆工具说明：{first_system}");
+        assert!(first_system.contains("【长期记忆】"), "首次请求应带召回块：{first_system}");
+        assert!(first_system.contains("回答默认用中文"), "首次请求应带召回条目：{first_system}");
+        let retry = &requests[1];
+        assert!(retry.get("tool_choice").is_none(), "降级请求不应指定工具选择：{retry}");
+        assert!(retry.get("tools").is_none(), "降级请求不应再带工具：{retry}");
+        let retry_system = content_text(&retry["messages"][0]);
+        assert!(!retry_system.contains(MEMORY_GUIDANCE), "降级请求不应带记忆工具说明：{retry_system}");
+        assert!(!retry_system.contains("【长期记忆】"), "降级请求不应带召回块：{retry_system}");
+        assert!(!retry_system.contains("回答默认用中文"), "降级请求不应带召回条目：{retry_system}");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_recall_failure_is_merged_after_a_search_failure_and_survives_a_later_search_success() {
+        let scratch = memory_scratch("chat-memory-notice");
+        let store = crate::memory::Store::open(&scratch).unwrap();
+        std::fs::create_dir_all(scratch.join("memory")).unwrap();
+        std::fs::write(scratch.join("memory").join("m-000000000001.json"), "{坏").unwrap();
+        let scope = MemoryScope {
+            store,
+            source: crate::memory::Source { session_id: "s".to_owned(), title: String::new() },
+        };
+        let settings_and_script = |answer: &'static str| {
+            let (endpoint, received, worker) = scripted_model(vec![
+                Box::new(|stream| sse_tool_call(stream, "第一轮检索")),
+                Box::new(move |stream| sse_answer(stream, answer)),
+            ]);
+            (local_settings(endpoint, "not-a-tavily-key"), received, worker)
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        let (settings, received, worker) = settings_and_script("检索失败时仍回答");
+        let stop = AtomicBool::new(false);
+        let failing = search_fn(|_| Err("网络抖动".to_owned()));
+        let report = runtime
+            .block_on(walk(
+                &settings, false, Ask::Chat, "记忆坏了也要能检索", &[], &[],
+                &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {},
+                &stop, Some(failing), None, false, Some(scope.clone()), None,
+            ))
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(report.answer, "检索失败时仍回答");
+        let notice = report.notice.as_deref().expect("检索失败与召回失败都应产生提示");
+        let (search_notice, recall_notice) = notice.split_once('\n').expect("两类失败应各占一行");
+        assert_eq!(search_notice, "自动检索未完成：网络抖动", "检索失败应排在前面：{notice}");
+        assert!(recall_notice.starts_with("长期记忆读取失败："), "召回失败应合并进同一条提示：{notice}");
+        assert_eq!(received.try_iter().count(), 2, "检索失败后模型应答一次即可");
+
+        let (settings, received, worker) = settings_and_script("检索成功后的回答");
+        let stop = AtomicBool::new(false);
+        let succeeding = search_fn(|_| Ok(vec![source(1, "检索资料")]));
+        let report = runtime
+            .block_on(walk(
+                &settings, false, Ask::Chat, "补救检索", &[], &[],
+                &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {}, &mut |_| {},
+                &stop, Some(succeeding), None, false, Some(scope), None,
+            ))
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(report.answer, "检索成功后的回答");
+        let notice = report.notice.as_deref().expect("检索成功后召回失败提示仍应保留");
+        assert!(notice.starts_with("长期记忆读取失败："), "检索成功不应抹掉召回失败提示：{notice}");
+        assert!(!notice.contains("网络抖动"), "上一轮的检索失败提示不应残留：{notice}");
+        let requests: Vec<serde_json::Value> = received.try_iter().collect();
+        assert_eq!(requests.len(), 2, "一轮检索加一次应答");
+        let tools: Vec<&str> = requests[0]["tools"]
+            .as_array()
+            .expect("检索轮应带工具")
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert_eq!(tools[0], SEARCH_TOOL, "先注册网络搜索，再注册记忆工具：{tools:?}");
+        assert_eq!(
+            &tools[tools.len() - 3..],
+            &[MEMORY_SEARCH_TOOL, MEMORY_WRITE_TOOL, MEMORY_DELETE_TOOL],
+            "记忆工具应注册在末尾：{tools:?}"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
 }

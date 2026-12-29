@@ -20,6 +20,8 @@ struct Reply {
     result: Result<Outcome, String>,
     /// 会话镜像的结果；`Ok(None)` 表示这台机器还没配 WebDAV。
     sessions: Result<Option<Report>, String>,
+    /// 长期记忆镜像的结果；`Ok(None)` 表示这台机器还没配 WebDAV。
+    memories: Result<Option<crate::memory_sync::Report>, String>,
 }
 
 pub struct Controller {
@@ -86,7 +88,8 @@ impl Controller {
         std::thread::spawn(move || {
             let result = device.sync(&settings, &choices);
             let sessions = sync_sessions(&device);
-            let _ = sender.send(Reply { sent: settings, device, result, sessions });
+            let memories = sync_memories(&device);
+            let _ = sender.send(Reply { sent: settings, device, result, sessions, memories });
         });
         Ok(())
     }
@@ -109,16 +112,15 @@ impl Controller {
                 reply.device.save()?;
                 let count = reply.device.conflicts().len();
                 self.device.replace(reply.device);
-                let status = status_line(count, reply.sessions.is_err());
-                let sessions = describe_sessions(&reply.sessions);
-                let notes: Vec<_> = [Some(status), outcome.warning, warning, sessions]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                Ok(notes.join(" "))
+                let warnings: Vec<String> = [outcome.warning, warning].into_iter().flatten().collect();
+                Ok(compose_notes(count, None, &warnings, &reply.sessions, &reply.memories))
             });
             match outcome {
-                Ok(status) | Err(status) => self.set_status(&status),
+                Ok(status) => self.set_status(&status),
+                Err(error) => {
+                    let line = compose_notes(0, Some(&error), &[], &reply.sessions, &reply.memories);
+                    self.set_status(&line);
+                }
             }
             let next = Instant::now() + next_delay;
             self.due.set(self.device.borrow().config.enabled.then(|| {
@@ -213,6 +215,74 @@ fn sync_sessions(device: &Device) -> Result<Option<Report>, String> {
     let id = vault.device().to_owned();
     let mut dav = Dav::new(&url, &username, &password)?;
     crate::vault_sync::sync(&mut vault, &mut dav, &id, now_millis()).map(Some)
+}
+
+/// 长期记忆跟着设置同步一起跑：配了 WebDAV 就把本地记忆与远端对一遍。
+fn sync_memories(device: &Device) -> Result<Option<crate::memory_sync::Report>, String> {
+    let (url, username, password) = device.credentials()?;
+    if url.trim().is_empty() {
+        return Ok(None);
+    }
+    let root = crate::session::root(&Settings::path());
+    let store = crate::memory::Store::open(&root).map_err(|error| error.to_string())?;
+    let mut dav = Dav::new(&url, &username, &password)?;
+    crate::memory_sync::sync(&store, &mut dav, now_millis()).map(Some)
+}
+
+/// 把一次记忆同步的结果说成人话。
+fn describe_memories(result: &Result<Option<crate::memory_sync::Report>, String>) -> Option<String> {
+    match result {
+        Ok(None) => None,
+        Ok(Some(report)) => {
+            if report.pushed == 0 && report.pulled == 0 && report.conflicts.is_empty() {
+                return Some("记忆已是最新。".to_owned());
+            }
+            let mut parts = Vec::new();
+            if report.pushed > 0 {
+                parts.push(format!("上传 {}", report.pushed));
+            }
+            if report.pulled > 0 {
+                parts.push(format!("下载 {}", report.pulled));
+            }
+            if !report.conflicts.is_empty() {
+                parts.push(format!("分叉另存 {} 份", report.conflicts.len()));
+            }
+            Some(format!("记忆{}。", parts.join("、")))
+        }
+        Err(error) => Some(format!("记忆同步失败：{error}")),
+    }
+}
+
+/// 把一次同步的全部结论拼成状态栏文案：状态在前，设置警告次之，会话与记忆在后。
+/// 设置那一路失败时以失败原因代替状态行，但会话与记忆的结果仍然保留。
+/// 会话或记忆任一路失败，状态行就不再声称「同步完成」。
+fn compose_notes(
+    conflicts: usize,
+    settings_error: Option<&str>,
+    warnings: &[String],
+    sessions: &Result<Option<Report>, String>,
+    memories: &Result<Option<crate::memory_sync::Report>, String>,
+) -> String {
+    let mut notes: Vec<String> = Vec::new();
+    match settings_error {
+        Some(error) => notes.push(error.to_owned()),
+        None => notes.push(status_line(conflicts, sessions.is_err() || memories.is_err())),
+    }
+    notes.extend(warnings.iter().cloned());
+    notes.extend(describe_sessions(sessions));
+    notes.extend(describe_memories(memories));
+    notes.join(" ")
+}
+
+/// 没有额外设置警告时的组合入口（仅供测试）。
+#[cfg(test)]
+fn compose_status(
+    conflicts: usize,
+    settings_error: Option<&str>,
+    sessions: &Result<Option<Report>, String>,
+    memories: &Result<Option<crate::memory_sync::Report>, String>,
+) -> String {
+    compose_notes(conflicts, settings_error, &[], sessions, memories)
 }
 
 fn field_label(path: &str) -> String {
@@ -387,6 +457,52 @@ mod tests {
         );
         assert!(describe_sessions(&Ok(None)).is_none());
         assert!(describe_sessions(&Err("连不上".to_owned())).unwrap().contains("会话同步失败"));
+    }
+
+    #[test]
+    fn memory_counts_read_as_one_sentence() {
+        let report = crate::memory_sync::Report { pushed: 2, pulled: 1, conflicts: vec!["m-1".to_owned()] };
+        assert_eq!(describe_memories(&Ok(Some(report))).unwrap(), "记忆上传 2、下载 1、分叉另存 1 份。");
+        assert_eq!(describe_memories(&Ok(Some(crate::memory_sync::Report::default()))).unwrap(), "记忆已是最新。");
+        assert!(describe_memories(&Ok(None)).is_none());
+        assert_eq!(describe_memories(&Err("连不上".to_owned())).unwrap(), "记忆同步失败：连不上");
+    }
+
+    #[test]
+    fn a_failed_memory_mirror_never_reads_as_plain_success() {
+        let sessions_none: Result<Option<Report>, String> = Ok(None);
+        let sessions_fail: Result<Option<Report>, String> = Err("会话断了".to_owned());
+        let memory_none: Result<Option<crate::memory_sync::Report>, String> = Ok(None);
+        let memory_ok_latest: Result<Option<crate::memory_sync::Report>, String> =
+            Ok(Some(crate::memory_sync::Report::default()));
+        let memory_fail: Result<Option<crate::memory_sync::Report>, String> = Err("记忆断了".to_owned());
+        assert_eq!(compose_status(0, None, &sessions_none, &memory_none), "同步完成。");
+        assert_eq!(compose_status(0, None, &sessions_none, &memory_ok_latest), "同步完成。 记忆已是最新。");
+        assert_eq!(compose_status(0, None, &sessions_fail, &memory_none), "设置已同步。 会话同步失败：会话断了");
+        assert_eq!(compose_status(0, None, &sessions_none, &memory_fail), "设置已同步。 记忆同步失败：记忆断了");
+        assert_eq!(
+            compose_status(0, None, &sessions_fail, &memory_fail),
+            "设置已同步。 会话同步失败：会话断了 记忆同步失败：记忆断了"
+        );
+        assert_eq!(compose_status(0, Some("连不上"), &sessions_none, &memory_none), "连不上");
+        let mixed = compose_status(0, Some("连不上"), &sessions_fail, &memory_fail);
+        assert!(mixed.starts_with("连不上"));
+        assert!(mixed.contains("会话同步失败：会话断了") && mixed.contains("记忆同步失败：记忆断了"));
+        assert_eq!(compose_status(2, None, &sessions_none, &memory_fail), "设置已同步，仍有 2 项冲突。 记忆同步失败：记忆断了");
+        let healthy: Result<Option<Report>, String> =
+            Ok(Some(Report { pushed: 1, pulled: 0, removed: 0, conflicts: vec![] }));
+        assert_eq!(compose_status(0, None, &healthy, &memory_ok_latest), "同步完成。 会话上传 1。 记忆已是最新。");
+        let warnings = vec!["本机设置在同步期间被修改，已保留本机版本。".to_owned()];
+        assert_eq!(
+            compose_notes(0, None, &warnings, &sessions_none, &memory_none),
+            "同步完成。 本机设置在同步期间被修改，已保留本机版本。"
+        );
+    }
+
+    #[test]
+    fn a_device_without_webdav_has_nothing_to_mirror_for_memories() {
+        let device = Device::default();
+        assert!(sync_memories(&device).unwrap().is_none());
     }
 
     #[test]

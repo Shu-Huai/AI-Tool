@@ -255,7 +255,18 @@ pub fn render(app: &App) {
     let active_hotkey = app.shortcut_label();
     let webdav_state = app.sync.view(true).to_string();
     let update_state = app.updates.view().to_string();
+    let (memories, memory_error) = match app.vault.borrow().as_ref().map(|vault| vault.root().to_owned()) {
+        None => (Vec::new(), "会话存储不可用，无法读取记忆。".to_owned()),
+        Some(root) => match crate::memory::Store::open(&root) {
+            Ok(store) => match store.list() {
+                Ok(list) => (list, String::new()),
+                Err(error) => (Vec::new(), error.to_string()),
+            },
+            Err(error) => (Vec::new(), error.to_string()),
+        },
+    };
     let page_token = app.preferences.next_page_token();
+    let memory_semantic = crate::memory_semantic::status_text();
     let html = design::settings_page(&SettingsPage {
         providers: &settings.providers,
         default_model: settings.default_model.as_ref(),
@@ -271,6 +282,8 @@ pub fn render(app: &App) {
         webdav_state: &webdav_state,
         update_state: &update_state,
         status: "",
+        memories: &memories, memory_error: &memory_error,
+        memory_semantic: &memory_semantic,
     });
     app.preferences.reload(&html);
     for probe in Probe::ALL {
@@ -299,6 +312,81 @@ fn dav_fields(message: &serde_json::Value) -> Result<(String, String, String), S
         typed.to_owned()
     };
     Ok((url, text("username"), password))
+}
+
+/// 打开「记忆」页所用的存储；没有 Vault 或本机设备标识读不出来时为 None。
+fn app_memory_store(app: &App) -> Option<crate::memory::Store> {
+    let root = app.vault.borrow().as_ref().map(|vault| vault.root().to_owned());
+    root.and_then(|root| crate::memory::Store::open(&root).ok())
+}
+
+/// 回推设置「记忆」页最新列表；窗口未创建时 `run_script` 自动无效果。
+pub(super) fn push_memories(app: &App) {
+    let store = app_memory_store(app);
+    let script = memory_message_script(
+        store.as_ref(),
+        &serde_json::json!({"kind": "memory-refresh"}),
+        crate::vault::now_millis(),
+    );
+    app.preferences.run_script(&script);
+}
+
+/// 设置页传给前端的记忆投影（不含来源会话）。
+fn memory_payload(memory: &crate::memory::Memory) -> serde_json::Value {
+    serde_json::json!({
+        "id": &memory.id,
+        "kind": memory.kind,
+        "text": &memory.text,
+        "tags": &memory.tags,
+        "updated_at": memory.updated_at,
+    })
+}
+
+fn memory_list_script(store: Option<&crate::memory::Store>) -> String {
+    let (items, error): (Vec<serde_json::Value>, Option<String>) = match store {
+        None => (Vec::new(), Some("会话存储不可用，无法读取记忆。".to_owned())),
+        Some(store) => match store.list() {
+            Ok(list) => (list.iter().map(memory_payload).collect(), None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        },
+    };
+    format!(
+        "window.applyMemories({},{});",
+        crate::design::script_literal(&items),
+        crate::design::script_literal(&error),
+    )
+}
+
+fn memory_status_error(text: &str) -> String {
+    format!("window.setMemoryStatus('error',{});", crate::design::script_literal(text))
+}
+
+/// 设置页「记忆」消息的纯逻辑：读/删/清空并返回应执行的脚本。
+fn memory_message_script(store: Option<&crate::memory::Store>, message: &serde_json::Value, at: u64) -> String {
+    match message["kind"].as_str() {
+        Some("memory-refresh") => memory_list_script(store),
+        Some("memory-delete") => {
+            let Some(id) = message["id"].as_str().filter(|id| crate::memory::is_valid_id(id)) else {
+                return memory_status_error("记忆标识不正确");
+            };
+            let Some(store) = store else { return memory_status_error("会话存储不可用，无法删除记忆。"); };
+            match store.delete(id, at) {
+                Ok(_) => memory_list_script(Some(store)),
+                Err(error) => memory_status_error(&format!("删除失败：{error}")),
+            }
+        }
+        Some("memory-clear") => {
+            let Some(store) = store else { return memory_status_error("会话存储不可用，无法清空记忆。"); };
+            match store.clear_all(at) {
+                Ok(_) => memory_list_script(Some(store)),
+                Err(error) => {
+                    let refresh = memory_list_script(Some(store));
+                    format!("{refresh}{}", memory_status_error(&format!("清空失败：{error}")))
+                }
+            }
+        }
+        _ => String::new(),
+    }
 }
 
 /// 页面发来的消息：保存、测试、回到会话。
@@ -337,6 +425,11 @@ pub fn handle(app: &App, message: &serde_json::Value) {
                 Ok(()) => app.preferences.webdav_state(&app.sync.view(true)),
                 Err(error) => app.preferences.webdav_error(&error),
             }
+        }
+        Some("memory-refresh" | "memory-delete" | "memory-clear") => {
+            let store = app_memory_store(app);
+            let script = memory_message_script(store.as_ref(), message, crate::vault::now_millis());
+            app.preferences.run_script(&script);
         }
         Some("webdav-now" | "webdav-resolve") => {
             let choices = message["choices"].as_object().into_iter().flatten().filter_map(|(path, value)| {
@@ -909,5 +1002,207 @@ mod tests {
         assert!(deliver_provider_result(7, 7));
         assert!(!deliver_provider_result(7, 6));
         assert!(!deliver_provider_result(7, 8));
+    }
+
+    fn memory_root(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ai-tool-pref-memory-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("device.json"), "{\"id\":\"aaaa0001\"}").unwrap();
+        root
+    }
+
+    fn list_script_of(store: &crate::memory::Store) -> String {
+        memory_message_script(Some(store), &json!({"kind": "memory-refresh"}), 0)
+    }
+
+    #[test]
+    fn memory_refresh_script_projects_fields_lists_effective_records_and_hides_source() {
+        let root = memory_root("list");
+        let store = crate::memory::Store::open(&root).unwrap();
+        let older = store.create(crate::memory::Kind::Preference, "回答用中文", &["语言".to_owned()],
+            Some(crate::memory::Source { session_id: "s-1".to_owned(), title: "会话".to_owned() }), 100).unwrap();
+        let newer = store.create(crate::memory::Kind::Fact, "项目是 Rust", &[], None, 200).unwrap();
+        let deleted = store.create(crate::memory::Kind::Note, "会被删掉", &[], None, 150).unwrap();
+        store.delete(&deleted.id, 160).unwrap();
+        let script = list_script_of(&store);
+        let items = vec![
+            json!({"id": newer.id, "kind": "fact", "text": "项目是 Rust", "tags": [], "updated_at": 200}),
+            json!({"id": older.id, "kind": "preference", "text": "回答用中文", "tags": ["语言"], "updated_at": 100}),
+        ];
+        assert_eq!(script, format!("window.applyMemories({},null);", crate::design::script_literal(&items)));
+        assert!(!script.contains("session_id") && !script.contains("source"), "动态投影不应含 source");
+        assert!(!script.contains("会被删掉"), "墓碑不应出现在列表里");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_delete_and_clear_scripts_validate_ids_report_errors_and_apply_success() {
+        let root = memory_root("ops");
+        let store = crate::memory::Store::open(&root).unwrap();
+        let one = store.create(crate::memory::Kind::Decision, "用 WebDAV 同步", &[], None, 100).unwrap();
+        let two = store.create(crate::memory::Kind::Note, "第二条", &[], None, 200).unwrap();
+        // 非法/缺失 id：固定提示，不碰记录
+        for message in [
+            json!({"kind": "memory-delete"}),
+            json!({"kind": "memory-delete", "id": "m-xyz"}),
+            json!({"kind": "memory-delete", "id": "M-0123456789AB"}),
+            json!({"kind": "memory-delete", "id": "0123456789ab"}),
+            json!({"kind": "memory-delete", "id": "m-0123456789ab "}),
+            json!({"kind": "memory-delete", "id": 5}),
+        ] {
+            let script = memory_message_script(Some(&store), &message, 300);
+            assert_eq!(script, format!("window.setMemoryStatus('error',{});", crate::design::script_literal(&"记忆标识不正确".to_owned())), "{message}");
+            assert!(store.get(&one.id).unwrap().unwrap().deleted == false);
+        }
+        // 删除不存在的合法 id：错误状态，列表不动
+        let script = memory_message_script(Some(&store), &json!({"kind": "memory-delete", "id": "m-ffffffffffff"}), 300);
+        assert!(script.starts_with("window.setMemoryStatus('error',"), "{script}");
+        assert!(script.contains("删除失败："), "{script}");
+        assert_eq!(store.list().unwrap().len(), 2);
+        // 删除成功：回推最新列表（只剩 two）
+        let script = memory_message_script(Some(&store), &json!({"kind": "memory-delete", "id": one.id}), 300);
+        assert_eq!(script, list_script_of(&store));
+        assert!(store.get(&one.id).unwrap().unwrap().deleted);
+        assert_eq!(store.list().unwrap().len(), 1);
+        // 清空成功：回推空列表
+        let script = memory_message_script(Some(&store), &json!({"kind": "memory-clear"}), 400);
+        assert_eq!(script, format!("window.applyMemories({},null);", crate::design::script_literal(&Vec::<serde_json::Value>::new())));
+        assert!(store.list().unwrap().is_empty());
+        assert!(store.get(&two.id).unwrap().unwrap().deleted);
+        // 无 store：三个动作都给固定错误
+        assert_eq!(
+            memory_message_script(None, &json!({"kind": "memory-refresh"}), 0),
+            format!("window.applyMemories({},{});", crate::design::script_literal(&Vec::<serde_json::Value>::new()), crate::design::script_literal(&Some("会话存储不可用，无法读取记忆。".to_owned())))
+        );
+        for (message, expected) in [
+            (json!({"kind": "memory-delete", "id": "m-0123456789ab"}), "会话存储不可用，无法删除记忆。"),
+            (json!({"kind": "memory-clear"}), "会话存储不可用，无法清空记忆。"),
+        ] {
+            assert_eq!(memory_message_script(None, &message, 0), format!("window.setMemoryStatus('error',{});", crate::design::script_literal(&expected.to_owned())), "{message}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_clear_failure_reports_error_and_keeps_remaining_records_visible() {
+        let root = memory_root("clear-fail");
+        let store = crate::memory::Store::open(&root).unwrap();
+        let kept = store.create(crate::memory::Kind::Fact, "还能读到", &[], None, 100).unwrap();
+        // 索引外损坏文件让 clear_all 读取全部记录时失败：已有效记录不应被先置墓碑
+        std::fs::write(root.join("memory").join("m-ffffffffffff.json"), b"{broken").unwrap();
+        let script = memory_message_script(Some(&store), &json!({"kind": "memory-clear"}), 300);
+        // IMP-2：先刷新（此处 list() 也失败 → 空列表 + 读取错误），随后再回推清空失败状态。
+        let refresh = list_script_of(&store);
+        assert!(refresh.starts_with("window.applyMemories([],"), "{refresh}");
+        assert!(script.starts_with(&refresh), "{script}");
+        assert!(script[refresh.len()..].starts_with("window.setMemoryStatus('error',"), "{script}");
+        assert_eq!(script.matches("window.applyMemories(").count(), 1, "{script}");
+        assert_eq!(script.matches("window.setMemoryStatus('error',").count(), 1, "{script}");
+        assert!(script.contains("清空失败："), "{script}");
+        assert!(script.contains("m-ffffffffffff.json"), "错误应带文件名：{script}");
+        assert!(!store.get(&kept.id).unwrap().unwrap().deleted, "失败的清空不得留下墓碑");
+        // 刷新遇到损坏记录：回推空列表 + 错误说明（带文件名）
+        let script = list_script_of(&store);
+        assert!(script.starts_with("window.applyMemories([],"), "{script}");
+        assert!(script.contains("m-ffffffffffff.json"), "{script}");
+        assert_ne!(script, format!("window.applyMemories({},null);", crate::design::script_literal(&Vec::<serde_json::Value>::new())));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_error_script_literal_escapes_dynamic_text() {
+        let raw = "</script><img src=x onerror=alert(1)>&\"'\\\n\r\t\u{2028}\u{2029}😀";
+        let script = memory_status_error(raw);
+        let prefix = "window.setMemoryStatus('error',";
+        let suffix = ");";
+        assert!(script.starts_with(prefix) && script.ends_with(suffix), "{script}");
+        let literal = &script[prefix.len()..script.len() - suffix.len()];
+        let decoded: String = serde_json::from_str(literal).expect("错误字面量必须是合法 JSON/JS 字符串");
+        assert_eq!(decoded, raw, "字面量解码后必须还原动态错误文本");
+        for needle in ["\\u003c/script\\u003e", "\\u0026", "\\\"", "\\n", "\\r", "\\t", "\\u2028", "\\u2029"] {
+            assert!(literal.contains(needle), "错误脚本缺少转义 {needle}：{literal}");
+        }
+        assert!(!literal.contains('<') && !literal.contains('>') && !literal.contains('&'), "不得有裸露 HTML 敏感字符：{literal}");
+        assert!(!literal.contains('\u{2028}') && !literal.contains('\u{2029}'), "不得有裸露 Unicode 行分隔符：{literal}");
+        assert!(!script.contains('\u{2028}') && !script.contains('\u{2029}'), "{script}");
+        assert_eq!(script.matches("window.setMemoryStatus('error',").count(), 1, "{script}");
+    }
+
+    #[test]
+    fn memory_message_script_escapes_dynamic_error_file_name_in_both_statements() {
+        let root = memory_root("escape");
+        let dir = root.join("memory");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 文件名里的 & 与 ' 会进入 Corrupt 错误文案（list() 与 clear_all() 都失败）。
+        let file = "m-0000000000aa&'x.json";
+        std::fs::write(dir.join(file), b"{broken").unwrap();
+        let store = crate::memory::Store::open(&root).unwrap();
+        let script = memory_message_script(Some(&store), &json!({"kind": "memory-clear"}), 300);
+        assert_eq!(script.matches("window.applyMemories(").count(), 1, "{script}");
+        assert_eq!(script.matches("window.setMemoryStatus('error',").count(), 1, "{script}");
+        assert!(script.starts_with("window.applyMemories([],"), "{script}");
+        assert!(!script.contains('&'), "动态错误文本不得裸露 &：{script}");
+        assert!(script.contains("\\u0026"), "动态错误文本应转义 &：{script}");
+        assert!(script.contains("m-0000000000aa\\u0026'x.json"), "{script}");
+        let prefix = "window.setMemoryStatus('error',";
+        let start = script.rfind(prefix).unwrap() + prefix.len();
+        let end = script.rfind(");").unwrap();
+        let decoded: String = serde_json::from_str(&script[start..end]).expect("错误参数必须是合法 JSON/JS 字符串");
+        assert!(decoded.starts_with("清空失败：记忆文件 m-0000000000aa&'x.json 已损坏："), "{decoded}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn memory_clear_partial_failure_refreshes_remaining_records_then_reports_error() {
+        let root = memory_root("clear-partial");
+        let store = crate::memory::Store::open(&root).unwrap();
+        let removed = store.create(crate::memory::Kind::Fact, "先被墓碑化", &[], None, 200).unwrap();
+        // list() 按 updated_at 降序：后序条目（updated_at=100）revision=u64::MAX，墓碑化时 checked_add 失败。
+        let stuck_id = "m-0000000000bb";
+        let stuck = json!({
+            "schema": 1,
+            "id": stuck_id,
+            "kind": "fact",
+            "text": "修订号已满",
+            "tags": [],
+            "created_at": 100,
+            "updated_at": 100,
+            "revision": u64::MAX,
+            "device": "aaaa0001",
+            "deleted": false
+        });
+        std::fs::write(root.join("memory").join(format!("{stuck_id}.json")), serde_json::to_vec_pretty(&stuck).unwrap()).unwrap();
+        let script = memory_message_script(Some(&store), &json!({"kind": "memory-clear"}), 300);
+        assert!(store.get(&removed.id).unwrap().unwrap().deleted, "首条应已被墓碑化并落盘");
+        assert!(!store.get(stuck_id).unwrap().unwrap().deleted, "后序失败条目应保持有效");
+        assert!(!root.join("memory").join("clear.pending").exists(), "全部成功前不得写挂起清空标记");
+        let remaining = store.list().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, stuck_id);
+        let refresh = format!(
+            "window.applyMemories({},null);",
+            crate::design::script_literal(&vec![json!({
+                "id": stuck_id,
+                "kind": "fact",
+                "text": "修订号已满",
+                "tags": [],
+                "updated_at": 100
+            })])
+        );
+        let error = memory_status_error("清空失败：记忆修订号溢出");
+        assert_eq!(script, format!("{refresh}{error}"), "{script}");
+        assert!(script.starts_with("window.applyMemories("), "必须先刷新剩余列表：{script}");
+        assert!(script.ends_with(&error), "之后必须回推清空失败状态：{script}");
+        assert_eq!(script.matches("window.applyMemories(").count(), 1, "{script}");
+        assert_eq!(script.matches("window.setMemoryStatus('error',").count(), 1, "{script}");
+        assert!(!script.contains(&removed.id) && !script.contains("先被墓碑化"), "已墓碑化条目不得继续显示：{script}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

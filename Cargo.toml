@@ -25,7 +25,7 @@ rig-agent = "0.47.2"
 rig-web = "0.47.14"
 rig-tools = "0.47.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
-tokio = { version = "1", features = ["rt", "time", "process", "io-util"] }
+tokio = { version = "1", features = ["rt", "time", "process", "io-util", "rt-multi-thread"] }
 futures = "0.3"
 process-wrap = { version = "11.1", features = ["tokio1"] }
 windows = { version = "0.62.2", features = [
@@ -57,3 +57,6 @@ pdfrs = { version = "0.2.3", default-features = false }
 pdf-extract = "0.12"
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
+lancedb = "0.42.1"
+fastembed = { version = "8.1.2", default-features = false, features = ["ort-load-dynamic", "onig"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }

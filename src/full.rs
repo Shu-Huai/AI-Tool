@@ -954,6 +954,9 @@ fn tool_label(name: &str) -> &'static str {
         crate::chat::IMAGE_SEARCH_TOOL => "图片搜索",
         crate::chat::WEB_FETCH_TOOL => "读取网页",
         crate::chat::TERMINAL_TOOL => "运行命令",
+        crate::chat::MEMORY_SEARCH_TOOL => "检索记忆",
+        crate::chat::MEMORY_WRITE_TOOL => "写入记忆",
+        crate::chat::MEMORY_DELETE_TOOL => "删除记忆",
         "docx" => "处理 Word 文档",
         "xlsx" => "处理 Excel 表格",
         "pptx" => "处理 PPT 演示文稿",
@@ -1047,6 +1050,9 @@ fn work_chain(
                     name if name == crate::chat::SEARCH_TOOL => "find",
                     name if name == crate::chat::WEB_FETCH_TOOL => "globe",
                     name if name == crate::chat::TERMINAL_TOOL => "terminal",
+                    name if name == crate::chat::MEMORY_SEARCH_TOOL
+                        || name == crate::chat::MEMORY_WRITE_TOOL
+                        || name == crate::chat::MEMORY_DELETE_TOOL => "bulb",
                     "docx" => "book",
                     "xlsx" => "folder",
                     "pptx" => "clip",
@@ -1849,6 +1855,26 @@ mod tests {
         assert!(live.absorb().is_some());
         let done = live_reply(&live);
         assert!(!done.contains("approval-card"), "{done}");
+    }
+
+    #[test]
+    fn memory_work_rows_use_labels_and_bulb_icon() {
+        for (name, label) in [
+            (crate::chat::MEMORY_SEARCH_TOOL, "检索记忆"),
+            (crate::chat::MEMORY_WRITE_TOOL, "写入记忆"),
+            (crate::chat::MEMORY_DELETE_TOOL, "删除记忆"),
+        ] {
+            assert_eq!(tool_label(name), label);
+            let running = vec![vault::WorkItem::Tool { name: name.to_owned(), state: vault::WorkState::Running }];
+            let html = work_chain(&running, &[], "9", true, false, true);
+            assert!(html.contains(&format!("{label}中…")), "{html}");
+            assert!(html.contains(&format!("data-tool=\"{name}\"")), "{html}");
+            assert!(html.contains(&crate::design::icon("bulb")), "{html}");
+            let done = vec![vault::WorkItem::Tool { name: name.to_owned(), state: vault::WorkState::Done }];
+            assert!(work_chain(&done, &[], "9", true, false, true).contains(&format!("{label}完成")));
+            let failed = vec![vault::WorkItem::Tool { name: name.to_owned(), state: vault::WorkState::Failed }];
+            assert!(work_chain(&failed, &[], "9", true, false, true).contains(&format!("{label}失败")));
+        }
     }
 
 }

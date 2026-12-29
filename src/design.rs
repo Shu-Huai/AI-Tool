@@ -2317,6 +2317,10 @@ pub struct SettingsPage<'a> {
     pub update_state: &'a str,
     /// 页面打开时显示的状态提示（例如保存成功）。
     pub status: &'a str,
+    pub memories: &'a [crate::memory::Memory],
+    pub memory_error: &'a str,
+    /// 语义检索状态行文案（`memory_semantic::status_text()` 的输出，渲染时转义）。
+    pub memory_semantic: &'a str,
 }
 
 fn permission_options(current: ToolPermission) -> String {
@@ -2370,6 +2374,7 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
         ("language", "翻译", "language"),
         ("appearance", "外观", "appearance"),
         ("keys", "快捷键与窗口", "keyboard"),
+        ("memory", "记忆", "bulb"),
         ("sync", "WebDAV 同步", "sync"),
         ("update", "更新", "download"),
     ]
@@ -2503,6 +2508,7 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
         state = page.update_state.replace('<', "\\u003c").replace('>', "\\u003e"),
     );
 
+    let memory_section = memory_section(page);
     let inner = format!(
         r#"<article class="settings-page">
   <div class="settings-grid">
@@ -2518,6 +2524,7 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
           <div data-page="language" hidden>{language_section}</div>
           <div data-page="appearance" hidden>{appearance_section}</div>
           <div data-page="keys" hidden>{keys_section}</div>
+          <div data-page="memory" data-memory-error="{memory_error}" hidden>{memory_section}</div>
           <div data-page="sync" hidden>{sync_section}</div>
           <div data-page="update" hidden>{update_section}</div>
         </div>
@@ -2571,6 +2578,16 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
       </div>
     </div>
   </dialog>
+  <dialog class="confirm-dialog" id="memory-dialog" aria-labelledby="memory-title" aria-describedby="memory-detail">
+    <form method="dialog">
+      <h2 id="memory-title"></h2>
+      <p id="memory-detail"></p>
+      <div class="confirm-actions">
+        <button class="btn line-btn" type="submit" value="cancel" autofocus>取消</button>
+        <button class="btn destructive" id="memory-confirm" type="submit" value="confirm">删除</button>
+      </div>
+    </form>
+  </dialog>
 </article>"#,
         back = icon("back"),
         nav = nav,
@@ -2578,15 +2595,17 @@ pub fn settings_page(page: &SettingsPage<'_>) -> String {
         language_section = language_section,
         appearance_section = appearance_section,
         keys_section = keys_section,
+        memory_section = memory_section,
+        memory_error = escape(page.memory_error),
         sync_section = sync_section,
         update_section = update_section,
         status = escape(page.status),
     );
-    shell(&inner, SETTINGS_SCRIPT)
+    shell(&inner, &format!("{SETTINGS_SCRIPT}\n{MEMORY_SCRIPT}"))
 }
 
 const SETTINGS_SCRIPT: &str = r#"(function(){
-var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'快捷键与窗口',sync:'WebDAV 同步',update:'更新'};
+var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'快捷键与窗口',sync:'WebDAV 同步',update:'更新',memory:'记忆'};
   var current='model', statuses=Object.create(null);
   var footer=document.querySelector('.settings-footer');
   var status=document.getElementById('settings-status');
@@ -2705,7 +2724,8 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
     if(page){ window.replayMotion(page,'is-page-arriving'); }
     document.getElementById('settings-title').textContent=titles[key];
     document.querySelector('.preferences-scroll').scrollTop=0;
-    footer.hidden=key==='sync'||key==='update';
+    footer.hidden=key==='sync'||key==='update'||key==='memory';
+    if(key==='memory'){ post({kind:'memory-refresh'}); }
     showStatus();
   }
   function updateNode(id){ return document.getElementById('update-'+id); }
@@ -2790,6 +2810,7 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
     var action=event.target.closest('[data-action]');
     if(!action){ return; }
     var name=action.getAttribute('data-action');
+    if(name==='memory-delete'||name==='memory-clear'){ return; }
     if(action.closest('#provider-cards')||name==='provider-add'){ return; }
     if(name==='update-check'){
       updateCheck.disabled=true;
@@ -3308,6 +3329,121 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
 
 })();"#;
 
+/// 把任意可序列化值变成可安全嵌入脚本或 JSON 块的 JS 字面量。
+pub(crate) fn script_literal<T: serde::Serialize + ?Sized>(value: &T) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "null".to_owned())
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+fn memory_section(page: &SettingsPage<'_>) -> String {
+    format!(
+        r#"<section class="settings-section"><h2>长期记忆</h2>
+  <p class="settings-info">AI 在对话中记下的偏好、事实和决定会保存在这里，并随 WebDAV 同步到其它设备（明文保存）。删除会同步到所有设备。要修改内容：在对话里让 AI 更新，或删除后重新说一次。</p>
+  <p class="settings-info" id="memory-semantic">{semantic}</p>
+  <div class="memory-toolbar">
+    <button class="btn soft" type="button" id="memory-clear">清空全部记忆</button>
+    <span class="status" id="memory-status" role="status"></span>
+  </div>
+  <div class="memory-list" id="memory-list"></div>
+  <p class="settings-info" id="memory-empty" hidden>还没有记忆。在对话里说「记住……」或让 AI 记住你的偏好，就会出现在这里。</p>
+</section>
+<script type="application/json" id="memories-initial">{initial}</script>"#,
+        initial = script_literal(page.memories),
+        semantic = escape(page.memory_semantic),
+    )
+}
+
+const MEMORY_SCRIPT: &str = r#"(function(){
+  var list=document.getElementById('memory-list');
+  if(!list){ return; }
+  var empty=document.getElementById('memory-empty');
+  var clear=document.getElementById('memory-clear');
+  var status=document.getElementById('memory-status');
+  var dialog=document.getElementById('memory-dialog');
+  var heading=document.getElementById('memory-title');
+  var detail=document.getElementById('memory-detail');
+  var confirmButton=document.getElementById('memory-confirm');
+  var items=[], loadError='', busy=false, pendingMemory=null;
+  var kindLabels={preference:'偏好',fact:'事实',decision:'决定',note:'备注'};
+  function updateControls(){ clear.disabled=busy||!!loadError; }
+  function render(){
+    list.textContent='';
+    empty.hidden=items.length>0||!!loadError;
+    items.forEach(function(item){
+      var card=document.createElement('article'); card.className='memory-card'; card.dataset.id=item.id;
+      var head=document.createElement('div'); head.className='memory-head';
+      var kind=document.createElement('span'); kind.className='memory-kind '+item.kind; kind.textContent=kindLabels[item.kind]||'备注';
+      var time=document.createElement('time'); time.className='memory-time'; time.dateTime=new Date(item.updated_at).toISOString(); time.textContent=new Date(item.updated_at).toLocaleString();
+      var remove=document.createElement('button'); remove.type='button'; remove.className='btn subtle memory-delete'; remove.dataset.action='memory-delete'; remove.dataset.id=item.id; remove.textContent='删除'; remove.setAttribute('aria-label','删除记忆：'+String(item.text||'').slice(0,24));
+      head.append(kind,time,remove);
+      var body=document.createElement('p'); body.className='memory-text'; body.textContent=item.text;
+      card.append(head,body);
+      if(item.tags&&item.tags.length){
+        var tags=document.createElement('div'); tags.className='memory-tags';
+        item.tags.forEach(function(tag){ var chip=document.createElement('span'); chip.className='memory-tag'; chip.textContent='#'+tag; tags.append(chip); });
+        card.append(tags);
+      }
+      list.append(card);
+    });
+    updateControls();
+  }
+  window.applyMemories=function(next,error){
+    items=Array.isArray(next)?next:[];
+    loadError=typeof error==='string'?error:'';
+    busy=false;
+    render();
+    if(loadError){ window.setMemoryStatus?.('error',loadError); } else { window.setMemoryStatus?.('', ''); }
+  };
+  window.setMemoryStatus=function(tone,text){
+    status.className='status'+(tone?' '+tone:'');
+    status.textContent=text||'';
+    busy=false;
+    updateControls();
+  };
+  function openDialog(target,title,sentence){
+    pendingMemory=target;
+    heading.textContent=title;
+    detail.textContent=sentence;
+    confirmButton.textContent=target.kind==='one'?'删除':'清空全部';
+    dialog.returnValue='';
+    if(!dialog.open){ dialog.showModal(); }
+  }
+  document.addEventListener('click',function(event){
+    var action=event.target.closest('[data-action="memory-delete"]');
+    if(action){
+      if(busy){ return; }
+      openDialog({kind:'one',id:action.dataset.id},'删除这条记忆？','所有设备上的这条记忆都会删除，无法恢复。');
+      return;
+    }
+    if(event.target.closest('#memory-clear')){
+      if(busy||loadError){ return; }
+      var sentence=items.length
+        ? '将删除全部 '+items.length+' 条记忆；下次同步成功时，其它设备上已同步的记忆也会一并删除（以那次同步开始时可见的为准）。无法恢复。'
+        : '本机没有记忆；下次同步成功时，其它设备上已同步的记忆会被删除（以那次同步开始时可见的为准）。无法恢复。';
+      openDialog({kind:'all'},'清空全部记忆？',sentence);
+    }
+  });
+  dialog.addEventListener('close',function(){
+    var target=pendingMemory;
+    pendingMemory=null;
+    if(dialog.returnValue!=='confirm'||!target){ return; }
+    busy=true;
+    updateControls();
+    if(target.kind==='one'){ post({kind:'memory-delete',id:target.id}); }
+    else { post({kind:'memory-clear'}); }
+  });
+  dialog.addEventListener('cancel',function(){ pendingMemory=null; });
+  var initial=[];
+  try{ initial=JSON.parse(document.getElementById('memories-initial').textContent||'[]'); }catch(error){ initial=[]; }
+  var page=document.querySelector('[data-page="memory"]');
+  window.applyMemories(initial,(page&&page.dataset.memoryError)||'');
+})();"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3328,6 +3464,8 @@ mod tests {
             webdav_state: "{}",
             update_state: "{}",
             status: "",
+            memories: &[], memory_error: "",
+            memory_semantic: "",
         }
     }
 
@@ -3809,6 +3947,8 @@ mod tests {
             webdav_state: "{}",
             update_state: r#"{"message":"</script><script>alert(1)</script>"}"#,
             status: "",
+            memories: &[], memory_error: "",
+            memory_semantic: "",
         });
         for id in ["model", "language", "appearance", "keys", "sync", "update"] {
             assert!(page.contains(&format!("data-page=\"{id}\"")), "缺少 {id}");
@@ -3873,6 +4013,8 @@ mod tests {
             webdav_state: "{}",
             update_state: "{}",
             status: "",
+            memories: &[], memory_error: "",
+            memory_semantic: "",
         });
         assert!(page.contains("<h2>启动</h2>"));
         assert!(page.contains(r#"role="switch" data-field="launch_at_login" checked"#));
@@ -4364,5 +4506,191 @@ mod tests {
     fn settings_script_marks_unsaved_draft_when_background_settings_arrive() {
         assert!(SETTINGS_SCRIPT.contains("hasUnsavedDraft"));
         assert!(SETTINGS_SCRIPT.contains("设置已在后台更新；当前页有未保存修改，保存将以当前页为准。"));
+    }
+
+    fn memory_fixture_memory() -> crate::memory::Memory {
+        crate::memory::Memory {
+            schema: crate::memory::SCHEMA,
+            id: "m-0123456789ab".to_owned(),
+            kind: crate::memory::Kind::Preference,
+            text: "回答默认用中文 </script><script>alert(1)</script>\n第二行 & 结尾".to_owned(),
+            tags: vec!["风格".to_owned(), "标签\"引号".to_owned()],
+            source: Some(crate::memory::Source { session_id: "s-1".to_owned(), title: "会话 <一>".to_owned() }),
+            created_at: 100,
+            updated_at: 200,
+            revision: 1,
+            device: "aaaa0001".to_owned(),
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn settings_page_has_a_memory_page_with_escaped_boot_data() {
+        let memories = vec![memory_fixture_memory()];
+        let page = settings_page(&SettingsPage {
+            memories: &memories,
+            memory_error: "读取失败 <b>\"引\"",
+            ..settings_page_fixture()
+        });
+        assert!(page.contains(r#"data-setting="memory""#), "缺少记忆导航");
+        assert!(page.contains("<span>记忆</span>"), "缺少记忆导航名称");
+        assert!(page.contains(r#"data-page="memory""#), "缺少记忆页面");
+        assert!(page.contains(r#"data-memory-error="读取失败 &lt;b&gt;&quot;引&quot;""#), "memory_error 必须作为转义后的属性值");
+        assert!(SETTINGS_SCRIPT.contains("memory:'记忆'"), "标题映射缺少记忆");
+        assert!(SETTINGS_SCRIPT.contains("footer.hidden=key==='sync'||key==='update'||key==='memory'"), "记忆页必须隐藏保存按钮");
+        assert!(SETTINGS_SCRIPT.contains("if(key==='memory'){ post({kind:'memory-refresh'}); }"), "进入记忆页必须请求刷新");
+        assert!(SETTINGS_SCRIPT.contains("if(name==='memory-delete'||name==='memory-clear'){ return; }"), "通用点击处理不得处理记忆动作");
+        let marker = r#"id="memories-initial">"#;
+        let start = page.find(marker).expect("缺少记忆初始 JSON") + marker.len();
+        let end = start + page[start..].find("</script>").expect("初始 JSON 未闭合");
+        let raw = &page[start..end];
+        assert!(!raw.contains('<') && !raw.contains('&'), "初始 JSON 里不能出现裸露的 HTML 敏感字符：{raw}");
+        let parsed: Vec<crate::memory::Memory> = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "m-0123456789ab");
+        assert_eq!(parsed[0].text, memories[0].text);
+        assert_eq!(parsed[0].tags, memories[0].tags);
+        assert_eq!(parsed[0].source, memories[0].source);
+        // 空列表与空错误
+        let page = settings_page(&SettingsPage { memories: &[], memory_error: "", ..settings_page_fixture() });
+        assert!(page.contains(r#"data-memory-error="""#));
+        let start = page.find(marker).unwrap() + marker.len();
+        let end = start + page[start..].find("</script>").unwrap();
+        assert_eq!(&page[start..end], "[]");
+        // 页面不提供编辑、新增、搜索控件
+        for forbidden in ["memory-search", "memory-add", "memory-edit", "data-field=\"memory"] {
+            assert!(!page.contains(forbidden), "记忆页不应包含 {forbidden}");
+        }
+    }
+
+    #[test]
+    fn settings_page_renders_memory_semantic_status() {
+        let page = settings_page(&SettingsPage {
+            memory_semantic: "语义检索：已启用（本地模型 bge-small-zh-v1.5，离线运行，数据不出本机）。",
+            ..settings_page_fixture()
+        });
+        assert!(page.contains(r#"<p class="settings-info" id="memory-semantic">语义检索：已启用（本地模型 bge-small-zh-v1.5，离线运行，数据不出本机）。</p>"#), "设置页应显示语义检索状态行");
+        assert!(page.contains(r#"data-page="memory""#));
+    }
+
+    #[test]
+    fn settings_page_escapes_memory_semantic_status() {
+        let page = settings_page(&SettingsPage {
+            memory_semantic: "语义检索不可用：<b>\"引\" & 'x'。当前仅使用关键词检索。",
+            ..settings_page_fixture()
+        });
+        assert!(page.contains(r#"<p class="settings-info" id="memory-semantic">语义检索不可用：&lt;b&gt;&quot;引&quot; &amp; &#39;x&#39;。当前仅使用关键词检索。</p>"#), "状态文案必须转义：{page}");
+        assert!(!page.contains(r#"id="memory-semantic">语义检索不可用：<b>"#), "不得原样注入 <b>");
+    }
+
+    #[test]
+    fn settings_page_shows_pending_semantic_status_in_default_fixture() {
+        let page = settings_page(&SettingsPage {
+            memory_semantic: &crate::memory_semantic::format_status(&crate::memory_semantic::Status::Pending),
+            ..settings_page_fixture()
+        });
+        assert!(page.contains(r#"<p class="settings-info" id="memory-semantic">语义检索：本地模型 bge-small-zh-v1.5 将在首次检索时启用（离线运行，数据不出本机）。</p>"#));
+    }
+
+    #[test]
+    fn memory_page_uses_text_content_an_in_page_dialog_and_memory_styles() {
+        for needle in [
+            "window.applyMemories=function",
+            "window.setMemoryStatus=function",
+            "document.getElementById('memories-initial')",
+            "body.textContent=item.text",
+            "chip.textContent='#'+tag",
+            "remove.dataset.id=item.id",
+            "remove.dataset.action='memory-delete'",
+            "head.append(kind,time,remove)",
+            "card.append(head,body)",
+            "list.append(card)",
+            "dialog.showModal()",
+            "dialog.addEventListener('close'",
+            "dialog.returnValue!=='confirm'",
+            "post({kind:'memory-delete',id:target.id})",
+            "post({kind:'memory-clear'})",
+            "清空全部记忆？",
+            "删除这条记忆？",
+            "所有设备上的这条记忆都会删除，无法恢复。",
+            "'将删除全部 '+items.length+' 条记忆；下次同步成功时，其它设备上已同步的记忆也会一并删除（以那次同步开始时可见的为准）。无法恢复。'",
+            "'本机没有记忆；下次同步成功时，其它设备上已同步的记忆会被删除（以那次同步开始时可见的为准）。无法恢复。'",
+            "clear.disabled=busy||!!loadError",
+            "empty.hidden=items.length>0||!!loadError",
+            "items=Array.isArray(next)?next:[]",
+            "loadError=typeof error==='string'?error:''",
+            "window.applyMemories(initial,(page&&page.dataset.memoryError)||'')",
+        ] {
+            assert!(MEMORY_SCRIPT.contains(needle), "记忆脚本缺少 {needle}");
+        }
+        for forbidden in [
+            "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
+            ".confirm(", ".alert(", ".prompt(", "await ", "onclick=",
+        ] {
+            assert!(!MEMORY_SCRIPT.contains(forbidden), "记忆脚本不应出现 {forbidden}");
+        }
+        let page = settings_page(&settings_page_fixture());
+        assert!(page.contains(r#"id="memory-dialog""#) && page.contains(r#"id="memory-title""#) && page.contains(r#"id="memory-detail""#));
+        assert!(page.contains(r#"id="memory-confirm""#));
+        assert!(page.contains(r#"id="memory-clear">清空全部记忆</button>"#));
+        assert!(page.contains(r#"id="memory-empty" hidden>还没有记忆。"#));
+        assert!(CSS.contains(".memory-toolbar {") && CSS.contains(".memory-card {") && CSS.contains(".memory-list {"));
+        assert!(CSS.contains(".memory-text { margin: 0; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }"));
+        for class in [".memory-kind {", ".memory-time {", ".memory-tag {", ".memory-tags {", ".memory-head {"] {
+            assert!(CSS.contains(class), "缺少记忆样式 {class}");
+        }
+    }
+
+    #[test]
+    fn script_literal_escapes_script_breakers_quotes_newlines_and_unicode_separators() {
+        let raw = "</script><b>&\"'\\\n\u{2028}\u{2029}😀";
+        let literal = script_literal(raw);
+        for needle in ["\\u003c/script\\u003e", "\\u0026", "\\u2028", "\\u2029"] {
+            assert!(literal.contains(needle), "script_literal 缺少转义 {needle}：{literal}");
+        }
+        assert!(!literal.contains('<') && !literal.contains('>') && !literal.contains('&'), "{literal}");
+        assert!(!literal.contains('\u{2028}') && !literal.contains('\u{2029}'), "{literal}");
+        assert!(literal.contains("\\\"") && literal.contains("\\n") && literal.contains("\\\\"), "引号/换行/反斜杠必须按 JSON 转义：{literal}");
+        assert!(literal.contains('😀'), "emoji 应原样保留为合法 UTF-8：{literal}");
+        let decoded: String = serde_json::from_str(&literal).unwrap();
+        assert_eq!(decoded, raw);
+        assert_eq!(script_literal(&Option::<String>::None), "null");
+    }
+
+    #[test]
+    fn apply_memories_clears_stale_status_without_error_and_still_reports_error() {
+        let start = MEMORY_SCRIPT.find("window.applyMemories=function(next,error){").expect("缺少 applyMemories");
+        let body = &MEMORY_SCRIPT[start..];
+        let end = body.find("\n  };").expect("applyMemories 未闭合");
+        let body = &body[..end];
+        let order = [
+            "items=Array.isArray(next)?next:[];",
+            "loadError=typeof error==='string'?error:'';",
+            "busy=false;",
+            "render();",
+            "if(loadError){ window.setMemoryStatus?.('error',loadError); } else { window.setMemoryStatus?.('', ''); }",
+        ];
+        let mut at = 0usize;
+        for needle in order {
+            let found = body[at..].find(needle).unwrap_or_else(|| panic!("applyMemories 缺少或顺序错误：{needle}\n{body}"));
+            at += found + needle.len();
+        }
+        // 无错误分支调用 setMemoryStatus('', '')：类名复位为 status、文本为空，并重算禁用态。
+        let setter_start = MEMORY_SCRIPT.find("window.setMemoryStatus=function(tone,text){").expect("缺少 setMemoryStatus");
+        let setter = &MEMORY_SCRIPT[setter_start..];
+        let setter_end = setter.find("\n  };").expect("setMemoryStatus 未闭合");
+        let setter = &setter[..setter_end];
+        let setter_order = [
+            "status.className='status'+(tone?' '+tone:'');",
+            "status.textContent=text||'';",
+            "busy=false;",
+            "updateControls();",
+        ];
+        let mut at = 0usize;
+        for needle in setter_order {
+            let found = setter[at..].find(needle).unwrap_or_else(|| panic!("setMemoryStatus 缺少或顺序错误：{needle}\n{setter}"));
+            at += found + needle.len();
+        }
+        assert!(MEMORY_SCRIPT.contains("function updateControls(){ clear.disabled=busy||!!loadError; }"), "禁用态必须按 busy||!!loadError 重算");
     }
 }

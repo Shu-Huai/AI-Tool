@@ -57,3 +57,10 @@ cargo build --release --locked
 向 GitHub 推送与 Cargo 版本一致的稳定标签（例如 `v0.6.0`）时，发布工作流会运行测试，构建并验证安装包，然后上传到 GitHub Releases。应用内检测使用公开发布的 `AI-Tool-Setup-x64.exe`。
 
 应用内图标统一使用本地 SVG。按钮、折叠箭头、状态勾选和品牌标记禁止用字符或 Emoji 充当图标。WebView 按钮复用 `design::icon` 并提供可访问名称，[共享 SVG](assets/tray-icons.svg) 里的符号仍供界面图标复用；托盘菜单由自绘的 Win32 弹出菜单承载，以便跟随主题。Windows 标题栏的系统按钮由操作系统绘制。
+
+长期记忆的语义检索运行时随安装包分发，打包与调试说明如下：
+
+- 打包前先获取本机语义检索运行时：`pwsh -File installer\Fetch-MemoryRuntime.ps1`（下载并校验 bge-small-zh-v1.5 int8 模型与 ONNX Runtime 1.31.0，输出到 `resources\memory-runtime`，该目录不入库）。
+- 安装包由 `installer\Build-Installer.ps1 -AppExecutable target\release\selection-spike.exe -Version <版本>` 生成；脚本会校验运行时 11 个文件（含许可与 NOTICE）后交给 NSIS 打包到 `AI-Tool-Setup-x64.exe`。
+- 开发/调试时用环境变量 `AI_TOOL_MEMORY_RUNTIME_DIR` 指向已准备好的运行时目录可覆盖默认查找位置（默认 `<exe 所在目录>\resources\memory-runtime`）；该变量在进程内首次语义检索时解析一次。
+- 语义检索完全离线运行；模型缺失或初始化失败时设置页显示「语义检索不可用：…当前仅使用关键词检索。」，检索退回关键词。

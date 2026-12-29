@@ -19,6 +19,9 @@ mod intent;
 mod java_bridge;
 mod java_worker;
 mod live;
+mod memory;
+mod memory_sync;
+mod memory_semantic;
 mod models;
 mod native_edit;
 mod paste;
@@ -1214,10 +1217,14 @@ impl App {
         self.receive_attachments();
         self.receive_pastes();
         self.receive_intents();
+        if crate::memory::take_dirty() {
+            self.sync.local_changed();
+        }
         if self.sync.poll(|| self.settings(), |next| self.apply_synced_settings(next)) {
             self.preferences.webdav_state(&self.sync.view(false));
             self.reconcile_deleted_conversations();
             full::refresh_history(self);
+            preferences::push_memories(self);
         }
         while let Ok(report) = self.reports.try_recv() {
             let Some(active) = self.active.take() else {
@@ -1895,10 +1902,24 @@ impl App {
         let (decision_sender, decision_receiver) = mpsc::channel::<bool>();
         *self.approval_answer.borrow_mut() = Some(decision_sender);
         self.approval_answered.set(None);
+        let vault_root = self.vault.borrow().as_ref().map(|vault| vault.root().to_owned());
+        let memory_scope = match (session.as_deref(), loaded.as_ref(), vault_root.as_deref()) {
+            (Some(id), Some(loaded), Some(root)) => match crate::memory::Store::open(root) {
+                Ok(store) => Some(chat::MemoryScope {
+                    store,
+                    source: crate::memory::Source { session_id: id.to_owned(), title: loaded.title.clone() },
+                }),
+                Err(error) => {
+                    selection::diagnostic(&format!("读取长期记忆失败：{error}"));
+                    None
+                }
+            },
+            _ => None,
+        };
         let approval = chat::ApprovalGate::new(
             sender.clone(), id, tool_permission, decision_receiver,
             settings.clone(), text.to_owned(), context.clone(),
-        );
+        ).with_memory(memory_scope.as_ref().map(|scope| scope.store.clone()));
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let direction = (ask == chat::Ask::Translate).then(|| vault::TranslationDirection {
@@ -1960,10 +1981,9 @@ impl App {
             }
         }
         let question = text.to_owned();
-        let vault_root = self.vault.borrow().as_ref().map(|vault| vault.root().to_owned());
         std::thread::spawn(move || {
             let outcome = model_attachments(ask, &context, loaded.as_ref(), vault_root.as_deref(), &run_id, &uploads)
-                .and_then(|files| chat::run(&settings, thinking, ask, &question, &context, &files, id, &sender, &worker_stop, Some(approval)));
+                .and_then(|files| chat::run(&settings, thinking, ask, &question, &context, &files, id, &sender, &worker_stop, memory_scope, Some(approval)));
             let event = match outcome {
                 Ok((answer, note)) => chat::Event::Done(id, answer, note),
                 Err(reason) => chat::Event::Failed(id, reason),
@@ -2267,7 +2287,16 @@ impl App {
     }
 
     unsafe fn pump(&self) {
-        let Some(step) = self.live.borrow_mut().as_mut().and_then(live::Live::absorb) else {
+        let (step, memories_changed) = {
+            let mut live = self.live.borrow_mut();
+            let step = live.as_mut().and_then(live::Live::absorb);
+            let changed = live.as_mut().is_some_and(|live| live.take_memory_changed());
+            (step, changed)
+        };
+        if memories_changed {
+            preferences::push_memories(self);
+        }
+        let Some(step) = step else {
             return;
         };
         let running = self.live.borrow().as_ref().map(|live| live.id);
@@ -3309,6 +3338,8 @@ mod webview_tests {
             webdav_state: "{}",
             update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
             status: "",
+            memories: &[], memory_error: "",
+            memory_semantic: "",
         });
         let settings_ready = r#"(() => { try {
           if(window.__motionSettingsFailure) return window.__motionSettingsFailure;
@@ -3710,6 +3741,8 @@ mod webview_tests {
             webdav_state: "{}",
             update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
             status: "",
+            memories: &[], memory_error: "",
+            memory_semantic: "",
         });
         let panel = |kind| design::panel_page(&design::PanelPage {
             kind, target: "auto",
@@ -4027,6 +4060,8 @@ mod webview_tests {
                 webdav_state: "{}",
                 update_state: "{}",
                 status: "",
+                memories: &[], memory_error: "",
+                memory_semantic: "",
             }),
             "system",
         );
@@ -4189,6 +4224,8 @@ mod webview_tests {
             webdav_state: "{}",
             update_state: r#"{"automatic":true,"version":"0.2.0","phase":"idle"}"#,
             status: "",
+            memories: &[], memory_error: "",
+            memory_semantic: "",
         });
         let ready = r#"(() => {
           if(window.selectMenuTestPassed) return true;

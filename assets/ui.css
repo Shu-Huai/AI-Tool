@@ -1873,3 +1873,15 @@ details[open]::details-content {
   .check-wrap > input { appearance: auto; -webkit-appearance: auto; }
   .switch-wrap { display: inline-flex; }
 }
+
+/* 设置 · 记忆 */
+.memory-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 12px 18px; }
+.memory-list { display: grid; gap: 10px; padding: 0 18px 14px; }
+.memory-card { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; background: var(--surface); }
+.memory-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.memory-kind { padding: 1px 8px; border-radius: 999px; background: var(--brand-soft); color: var(--brand-strong); font-size: 12px; white-space: nowrap; }
+.memory-time { flex: 1; color: var(--ink-muted); font-size: 12px; }
+.memory-delete { margin-left: auto; }
+.memory-text { margin: 0; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.memory-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.memory-tag { padding: 1px 8px; border-radius: 999px; background: var(--field-bg); color: var(--ink-muted); font-size: 12px; }

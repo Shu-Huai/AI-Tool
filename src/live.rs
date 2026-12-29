@@ -3,7 +3,7 @@
 //! 网络线程只管往通道里塞 `chat::Event`，界面线程在定时器里把事件吸干。
 //! 这里只放纯逻辑（拼文本、判终态），不碰任何窗口句柄，方便单测。
 
-use crate::chat::{ApprovalRequest, Ask, Event, Stage};
+use crate::chat::{ApprovalRequest, Ask, Event, Stage, MEMORY_DELETE_TOOL, MEMORY_WRITE_TOOL};
 use crate::vault::{Reference, TranslationDirection, TurnMode, WorkItem, WorkState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -61,6 +61,7 @@ pub struct Live {
     references_changed: bool,
     stage: Option<Stage>,
     approval: Option<ApprovalRequest>,
+    memory_changed: bool,
 }
 
 impl Live {
@@ -84,6 +85,7 @@ impl Live {
             references_changed: false,
             stage: None,
             approval: None,
+            memory_changed: false,
         }
     }
 
@@ -144,6 +146,11 @@ impl Live {
 
     pub fn changed_references(&mut self) -> Option<&[Reference]> {
         std::mem::take(&mut self.references_changed).then_some(self.references.as_slice())
+    }
+
+    /// 本轮是否成功写入或删除了长期记忆；读取一次后复位。
+    pub fn take_memory_changed(&mut self) -> bool {
+        std::mem::take(&mut self.memory_changed)
     }
 
     pub fn references(&self) -> &[Reference] {
@@ -223,6 +230,9 @@ impl Live {
                                 break;
                             }
                         }
+                    }
+                    if ok && (name == MEMORY_WRITE_TOOL || name == MEMORY_DELETE_TOOL) {
+                        self.memory_changed = true;
                     }
                     if step.is_none() {
                         step = Some(Step::Repaint);
@@ -437,6 +447,38 @@ mod tests {
         sender.send(Event::Delta(3, "正文".to_owned())).unwrap();
         assert_eq!(live.absorb(), Some(Step::Repaint));
         assert_eq!(live.status(), Some(""));
+    }
+
+    #[test]
+    fn successful_memory_writes_flag_the_page_for_one_refresh() {
+        let (mut live, sender) = live(11);
+        sender.send(Event::ToolStarted(11, "memory_write".to_owned())).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        sender.send(Event::ToolFinished(11, "memory_write".to_owned(), true)).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert!(live.take_memory_changed());
+        assert!(!live.take_memory_changed(), "读取一次后应复位");
+        sender.send(Event::ToolFinished(11, "memory_delete".to_owned(), false)).unwrap();
+        sender.send(Event::ToolFinished(11, "tavily_search".to_owned(), true)).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert!(!live.take_memory_changed(), "失败或其它工具不应触发刷新");
+    }
+
+    #[test]
+    fn successful_memory_deletes_flag_the_page_for_one_refresh() {
+        let (mut live, sender) = live(12);
+        sender.send(Event::ToolStarted(12, "memory_delete".to_owned())).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        sender.send(Event::ToolFinished(12, "memory_delete".to_owned(), true)).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert!(live.take_memory_changed(), "删除成功后应标记记忆页需要刷新");
+        assert!(!live.take_memory_changed(), "读取一次后应复位");
+        sender.send(Event::ToolFinished(12, "memory_delete".to_owned(), false)).unwrap();
+        assert_eq!(live.absorb(), Some(Step::Repaint));
+        assert!(!live.take_memory_changed(), "删除失败不应触发刷新");
+        sender.send(Event::ToolFinished(13, "memory_delete".to_owned(), true)).unwrap();
+        assert_eq!(live.absorb(), None);
+        assert!(!live.take_memory_changed(), "其它运行的事件不应触发刷新");
     }
 
     #[test]

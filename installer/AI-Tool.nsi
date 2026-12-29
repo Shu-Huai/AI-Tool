@@ -5,6 +5,10 @@ Unicode true
 !include "LogicLib.nsh"
 !include "x64.nsh"
 
+!ifndef MEMORY_RUNTIME_DIR
+  !error "MEMORY_RUNTIME_DIR must point to the prepared resources\memory-runtime directory."
+!endif
+
 !define APP "AI Tool"
 !define APP_EXE "AI Tool.exe"
 !define UNINSTALL_EXE "Uninstall AI Tool.exe"
@@ -95,6 +99,15 @@ Section "安装"
     File /oname=$Stage "${APP_BINARY}"
     IfErrors stage_failed
 
+    ; Semantic memory runtime payload (model, ONNX Runtime and license files).
+    ClearErrors
+    SetOverwrite on
+    SetOutPath "$INSTDIR\resources\memory-runtime"
+    File /r "${MEMORY_RUNTIME_DIR}\*.*"
+    IfErrors stage_failed
+    SetOverwrite try
+    SetOutPath "$INSTDIR"
+
     ; Prepare uninstall metadata first so the final application-file replacement is the commit.
     ${IfNot} ${FileExists} "$INSTDIR\${UNINSTALL_EXE}"
         GetTempFileName $2 "$INSTDIR"
@@ -149,7 +162,7 @@ metadata_failed:
     !insertmacro Fail 6 "无法写入 AI Tool 安装信息，请检查安装目录和系统权限。"
 stage_failed:
     Call RollBackInstall
-    !insertmacro Fail 4 "无法写入 AI Tool 程序文件，请检查安装目录和剩余磁盘空间。"
+    !insertmacro Fail 4 "无法写入 AI Tool 程序文件，请检查安装目录和剩余磁盘空间。请从托盘退出正在运行的 AI Tool，并确认安装目录可写后重试。"
 done:
 SectionEnd
 
@@ -165,6 +178,8 @@ Function RollBackInstall
     ${EndIf}
     ${If} $RegisteredDir == ""
         DeleteRegKey HKLM "${UNINSTALL_KEY}"
+        RMDir /r "$INSTDIR\resources\memory-runtime"
+        RMDir "$INSTDIR\resources"
         SetOutPath "$TEMP"
         RMDir "$INSTDIR"
     ${ElseIf} $WroteVersion == 1
@@ -194,6 +209,8 @@ Section "Uninstall"
         DeleteRegKey HKLM "${UNINSTALL_KEY}"
     ${EndIf}
     Delete "$INSTDIR\${UNINSTALL_EXE}"
+    RMDir /r "$INSTDIR\resources\memory-runtime"
+    RMDir "$INSTDIR\resources"
     SetOutPath "$TEMP"
     RMDir "$INSTDIR"
     SetErrorLevel 0

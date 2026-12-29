@@ -2045,7 +2045,7 @@ fn append_lines(path: &Path, messages: &[Message]) -> Result<()> {
     Ok(())
 }
 
-fn read_device(root: &Path) -> io::Result<String> {
+pub(crate) fn read_device(root: &Path) -> io::Result<String> {
     let path = root.join("device.json");
     #[derive(Serialize, Deserialize)]
     struct Device {
@@ -2114,7 +2114,7 @@ fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
 }
 
 /// 临时文件写完并同步后再原子替换目标，避免进程中途退出留下半个文件。
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temporary = path.to_path_buf();
     let name = path
         .file_name()

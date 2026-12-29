@@ -30,6 +30,9 @@ jobs:
           cargo test --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Fetch memory runtime
+        shell: pwsh
+        run: .\installer\Fetch-MemoryRuntime.ps1
       - name: Package and smoke test installer
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.number }}
