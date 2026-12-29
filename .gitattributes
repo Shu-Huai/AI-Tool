@@ -1,0 +1,3 @@
+# Byte-exact assets: these files are verified by size and SHA-256 after checkout,
+# so they must never undergo CRLF conversion on Windows.
+installer/licenses/*.txt -text
