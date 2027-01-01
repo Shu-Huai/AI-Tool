@@ -20,9 +20,10 @@ pub fn cited_markdown(source: &str, references: &[&crate::vault::Reference]) -> 
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
 
+    let (protected, pieces) = crate::math::protect(source);
     let mut needs_filter = !references.is_empty();
     let mut events: Vec<Event<'_>> = Vec::new();
-    let mut parser = Parser::new_ext(source, options);
+    let mut parser = Parser::new_ext(&protected, options);
     while let Some(event) = parser.next() {
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
@@ -55,6 +56,7 @@ pub fn cited_markdown(source: &str, references: &[&crate::vault::Reference]) -> 
     let mut output = String::new();
     html::push_html(&mut output, events.into_iter());
     let output = if needs_filter { safe_html(&output, references) } else { output };
+    let output = crate::math::restore(&output, &pieces);
     wrap_tables(&output)
 }
 
@@ -569,6 +571,21 @@ mod tests {
         assert!(!html.contains("file:"));
         let list = references(&sources, "run");
         assert!(list.contains("2 个来源") && list.contains(">3</span>") && list.contains("&lt;标题&gt;"));
+    }
+
+    #[test]
+    fn math_survives_sanitizing_and_keeps_citations_out_of_tex() {
+        let source = crate::vault::Reference {
+            title: "来源".to_owned(),
+            url: "https://example.com".to_owned(),
+            run_id: "run".to_owned(),
+        };
+        let html = cited_markdown("结论 $a_[1]$ 与 [1] 及 $<b>$", &[&source]);
+        assert!(html.contains("data-tex=\"a_[1]\""), "{html}");
+        assert!(html.contains(">$a_[1]$</span>"), "{html}");
+        assert_eq!(html.matches("class=\"citation\"").count(), 1, "{html}");
+        assert!(html.contains("data-tex=\"&lt;b&gt;\""), "{html}");
+        assert!(!html.contains("<b>"), "{html}");
     }
 
     #[test]

@@ -1565,6 +1565,16 @@ details[open]::details-content {
 .rich-body svg { max-width: 100%; height: auto; }
 .response .rich-block pre.rich-fallback { margin: 0; border-radius: var(--radius-md); }
 
+/* ---------- 数学公式 ---------- */
+
+.math { display: inline; }
+.math-display { display: block; max-width: 100%; margin: 12px 0; overflow-x: auto; overflow-y: hidden; }
+.math[data-math-state="pending"], .math[data-math-state="failed"] { white-space: pre-wrap; }
+.math[data-math-state="failed"] { color: var(--ink-muted); }
+.math .mjx-container { margin: 0; }
+.math .mjx-container svg { max-width: 100%; height: auto; }
+.math-display .mjx-container { display: block; }
+
 /* 关键数字卡 */
 .response .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 0; }
 .response .stat-card { --stat-tone: var(--brand); min-width: 0; padding: 12px 14px 13px; border: 1px solid color-mix(in srgb, var(--stat-tone) 18%, var(--line)); border-radius: var(--radius-lg); background: radial-gradient(120px 84px at 100% 0%, color-mix(in srgb, var(--stat-tone) 17%, transparent), transparent 72%), linear-gradient(155deg, color-mix(in srgb, var(--stat-tone) 7%, var(--surface-raised)) 0%, var(--surface-raised) 62%); box-shadow: var(--shadow-1); }

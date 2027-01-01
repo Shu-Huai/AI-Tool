@@ -19,6 +19,7 @@ mod intent;
 mod java_bridge;
 mod java_worker;
 mod live;
+mod math;
 mod memory;
 mod memory_sync;
 mod memory_semantic;
@@ -3070,6 +3071,8 @@ unsafe fn build_view_at(
             .with_initialization_script(include_str!("../assets/vendor/highlight.min.js"))
             .with_initialization_script(echarts)
             .with_initialization_script(include_str!("../assets/vendor/mermaid.min.js"))
+            .with_initialization_script(crate::shell::mathjax_script())
+            .with_initialization_script(include_str!("../assets/math.js"))
             .with_initialization_script(include_str!("../assets/rich.js"));
     }
     builder
@@ -4755,6 +4758,127 @@ mod webview_tests {
             assert_eq!(value["last"]["stats"], "ready", "继续流式输出时 stats 卡片不应闪回 pending：{inner}");
             assert_eq!(value["last"]["chart"], "ready", "{inner}");
             assert_eq!(value["last"]["same"], true, "继续流式输出不应重建图表：{inner}");
+        }
+    }
+
+    /// 数学公式：服务端 span 由 MathJax 画成 SVG；流式增量到达时已画好的节点原地复用，
+    /// 文字渐入动画不碰公式内部；复制文本还原为 LaTeX 源码。
+    #[test]
+    #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
+    fn webview2_renders_math_and_reuses_it_while_streaming() {
+        let reply = |markdown: &str| {
+            full::reply(&render::cited_markdown(markdown, &[]), &[], "math-run", None, None)
+        };
+        let initial_md = r#"质能方程 $E = mc^2$，根式 $\sqrt{a^2+b^2}$。
+
+$$\sum_{i=1}^{n} \frac{1}{i^2} = \frac{\pi^2}{6}$$
+
+$$\begin{align} a &= b+c \\ d &= e-f \end{align}$$"#;
+        let next_md = format!("{initial_md}\n\n下一段 $\\int_0^1 x^2\\,dx = \\frac{{1}}{{3}}$，还在继续输出……");
+        let html = design::chat_page(&design::ChatPage {
+            model_state: "{}",
+            history: "",
+            title: "公式测试",
+            conversation: &reply(initial_md),
+            hint: "",
+        });
+        let next = serde_json::json!(reply(&next_md));
+        let probe = r#"(() => {
+  const content=document.getElementById('content');
+  const libs=typeof (window.MathJax && window.MathJax.typeset)==='function' &&
+    typeof window.enhanceMath==='function' && typeof window.setTranscript==='function' &&
+    typeof window.mathCopyText==='function';
+  if(!libs) return JSON.stringify({ready:false});
+  if(window.__mathTestResult) return JSON.stringify(window.__mathTestResult);
+  const math=()=>Array.from(content.querySelectorAll('.math'));
+  const states=()=>math().map(m=>m.getAttribute('data-math-state'));
+  if(!math().length || states().some(s=>s==='pending')){
+    window.enhanceMath(content);
+    return JSON.stringify({ready:false,states:states()});
+  }
+  const initial=states();
+  const firstInline=math()[0];
+  const firstSvg=firstInline?firstInline.querySelectorAll('svg').length:0;
+  const copy=window.mathCopyText(content.querySelector('.answer-text'));
+  window.setTranscript(__NEXT__);
+  const after=states();
+  const result={
+    ready:true,
+    initial:initial,
+    firstSvg:firstSvg,
+    copy:copy,
+    after:after,
+    count:math().length,
+    same:math()[0]===firstInline,
+    afterTok:firstInline?firstInline.querySelectorAll('.tok-in').length:0
+  };
+  window.__mathTestResult=result;
+  return JSON.stringify(result);
+})()"#
+            .replace("__NEXT__", &next.to_string());
+        unsafe {
+            let window = create_window(
+                WS_EX_TOOLWINDOW, w!("STATIC"), "AI Tool math test", WS_POPUP,
+                [0, 0, 760, 760], null_mut(),
+            ).expect("创建隐藏测试窗口");
+            let view = build_view(window, &html, 760, 760, "full").expect("创建 WebView2");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut result = String::new();
+            while Instant::now() < deadline {
+                let (send, receive) = mpsc::channel();
+                view.evaluate_script_with_callback(&probe, move |value| {
+                    let _ = send.send(value);
+                }).expect("读取实际 WebView2 DOM");
+                let next_poll = Instant::now() + Duration::from_millis(100);
+                while Instant::now() < next_poll {
+                    let mut message: MSG = zeroed();
+                    while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                    if let Ok(value) = receive.try_recv() {
+                        result = value;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if result.contains("__mathTestResult") || result.contains("\"ready\":true") {
+                    break;
+                }
+            }
+            drop(view);
+            DestroyWindow(window);
+            let inner = serde_json::from_str::<String>(&result).unwrap_or_default();
+            let value: serde_json::Value =
+                serde_json::from_str(&inner).unwrap_or(serde_json::Value::Null);
+            assert_eq!(
+                value["initial"],
+                serde_json::json!(["ready", "ready", "ready"]),
+                "三条公式没有全部渲染成功：{inner}"
+            );
+            assert!(
+                value["firstSvg"].as_u64().is_some_and(|count| count >= 1),
+                "行内公式没有生成 SVG：{inner}"
+            );
+            let copy = value["copy"].as_str().unwrap_or_default();
+            assert!(copy.contains("$E = mc^2$"), "复制文本缺少行内公式源码：{copy}");
+            assert!(copy.contains(r"$\sqrt{a^2+b^2}$"), "复制文本缺少根式源码：{copy}");
+            assert!(
+                copy.contains(r"$$\sum_{i=1}^{n} \frac{1}{i^2} = \frac{\pi^2}{6}$$"),
+                "复制文本缺少独立公式源码：{copy}"
+            );
+            assert!(
+                copy.contains(r"$$\begin{align} a &= b+c \\ d &= e-f \end{align}$$"),
+                "复制文本缺少多行环境源码：{copy}"
+            );
+            assert_eq!(
+                value["after"],
+                serde_json::json!(["ready", "ready", "ready", "ready"]),
+                "流式增量到达后公式应全部就绪：{inner}"
+            );
+            assert_eq!(value["count"], 4, "流式增量里的新公式没有渲染：{inner}");
+            assert_eq!(value["same"], true, "已画好的公式节点应原地复用，不能重建：{inner}");
+            assert_eq!(value["afterTok"], 0, "文字渐入动画不应包裹公式内部节点：{inner}");
         }
     }
 

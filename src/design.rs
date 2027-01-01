@@ -1196,9 +1196,9 @@ function bindComposer(){
       for(var i=start;i<start+data.length&&i<total;i++){
         if(times[i]>limit){ active=true; break; }
       }
-      // Mermaid 等富内容会往回复里注入 <svg>/<math>；往它们的 <text> 里塞 <span>
-      // 会让标签消失。这些节点照旧计入字符偏移，只是不包动画。
-      if(active&&textNode.parentElement&&textNode.parentElement.closest('svg,math')){ active=false; }
+      // Mermaid、MathJax 等富内容会往回复里注入 <svg>/<math>/<mjx-container>；往它们的
+      // 文本节点里塞 <span> 会让公式或图形坏掉。这些节点照旧计入字符偏移，只是不包动画。
+      if(active&&textNode.parentElement&&textNode.parentElement.closest('svg,math,.math,mjx-container')){ active=false; }
       pending.push({node:textNode,start:start,data:data,active:active});
     }
     pending.forEach(function(entry){
@@ -1270,6 +1270,7 @@ function followUpdate(scroller,content,html,force,resetSources){
      也不能跟着被丢掉：同一类富内容、fallback 原文相同的块，把旧的已渲染节点
      搬到新位置复用（ECharts 实例挂在节点上，搬走后仍有效）。切会话等整页切换不沿用。 */
   var reused=new Map();
+  var mathReused=new Map();
   if(!force){
     content.querySelectorAll('figure.rich-block[data-rich-state="ready"]').forEach(function(block){
       var code=block.querySelector('.rich-fallback code');
@@ -1277,6 +1278,12 @@ function followUpdate(scroller,content,html,force,resetSources){
       var list=reused.get(key);
       if(!list){ list=[]; reused.set(key,list); }
       list.push(block);
+    });
+    content.querySelectorAll('.math[data-math-state="ready"], .math[data-math-state="failed"]').forEach(function(node){
+      var key=(node.classList.contains('math-display')?'D':'I')+'\\u0000'+(node.getAttribute('data-tex')||'');
+      var list=mathReused.get(key);
+      if(!list){ list=[]; mathReused.set(key,list); }
+      list.push(node);
     });
   }
   var patched=false;
@@ -1293,6 +1300,18 @@ function followUpdate(scroller,content,html,force,resetSources){
       var key=(block.getAttribute('data-rich')||'')+'\u0000'+(code?code.textContent:'');
       var list=reused.get(key);
       if(list&&list.length&&block.parentNode){ block.parentNode.replaceChild(list.shift(),block); }
+    });
+  }
+  if(mathReused.size){
+    mathReused.forEach(function(list){
+      for(var index=list.length-1;index>=0;index--){
+        if(list[index].isConnected){ list.splice(index,1); }
+      }
+    });
+    content.querySelectorAll('.math[data-math-state="pending"]').forEach(function(node){
+      var key=(node.classList.contains('math-display')?'D':'I')+'\\u0000'+(node.getAttribute('data-tex')||'');
+      var list=mathReused.get(key);
+      if(list&&list.length&&node.parentNode){ node.parentNode.replaceChild(list.shift(),node); }
     });
   }
   if(resetSources){ window.rememberRuns(content); } else { window.markNewRuns(content); }
@@ -1316,12 +1335,14 @@ function followUpdate(scroller,content,html,force,resetSources){
       if(wanted!==undefined&&details.open!==wanted){ details.open=wanted; }
     });
   }
+  if(window.enhanceMath){ window.enhanceMath(content); }
   if(window.enhanceRich){ window.enhanceRich(content); }
   revealTokens(content,patched&&!resetSources);
   if(follow){ scroller.scrollTop=scroller.scrollHeight; }
 }
 function copyReply(action,setNotice){
-  var text=action.closest('.assistant-row').querySelector('.answer-text').innerText;
+  var answer=action.closest('.assistant-row').querySelector('.answer-text');
+  var text=window.mathCopyText?window.mathCopyText(answer):answer.innerText;
   if(text){
     var field=document.createElement('textarea'), focused=document.activeElement;
     field.value=text;
@@ -1915,6 +1936,7 @@ const CHAT_SCRIPT: &str = r#"(function(){
     var added=Array.from(template.content.children);
     content.insertBefore(template.content,content.firstChild);
     window.rememberRuns(content);
+    if(window.enhanceMath){ window.enhanceMath(content); }
     if(window.enhanceRich){ window.enhanceRich(content); }
     feed.scrollTop=content.scrollHeight-distance;
     added.slice(0,4).forEach(function(node,index){

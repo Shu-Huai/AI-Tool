@@ -125,6 +125,18 @@ fn echarts_script() -> String {
     .concat()
 }
 
+/// MathJax 配置必须在 bundle 执行前写好；bundle 直接执行，由它自己在文档就绪后启动。
+/// 另给 [sre]/[mathmaps] 显式绝对地址：a11y/speech 启动时会用 `new URL(相对路径, location)`
+/// 解析它们，而 with_html 测试页的 location 是 about:blank，不能当基址。
+pub(crate) fn mathjax_script() -> String {
+    [
+        // 真机页面在 http(s)://aitool.localhost 下，解析结果与默认路径一致。
+        "(function(){var origin=(location.protocol==='http:'||location.protocol==='https:')?location.origin:'http://aitool.localhost';window.MathJax={startup:{typeset:false},svg:{fontCache:'local'},options:{enableMenu:false},loader:{paths:{sre:origin+'/sre',mathmaps:origin+'/mathmaps'}}};})();",
+        include_str!("../assets/vendor/mathjax-tex-svg.min.js"),
+    ]
+    .concat()
+}
+
 fn hwnd_of(window: &WebviewWindow) -> windows_sys::Win32::Foundation::HWND {
     window
         .hwnd()
@@ -165,6 +177,8 @@ pub fn create(app: &tauri::AppHandle, view: &'static str, login_launch: bool) ->
             .initialization_script(include_str!("../assets/vendor/highlight.min.js"))
             .initialization_script(echarts_script())
             .initialization_script(include_str!("../assets/vendor/mermaid.min.js"))
+            .initialization_script(mathjax_script())
+            .initialization_script(include_str!("../assets/math.js"))
             .initialization_script(include_str!("../assets/rich.js"));
     }
     if floating {
