@@ -4766,9 +4766,7 @@ mod webview_tests {
     #[test]
     #[ignore = "需要独立 WebView2 缓存和 Windows 消息循环"]
     fn webview2_renders_math_and_reuses_it_while_streaming() {
-        let reply = |markdown: &str| {
-            full::reply(&render::cited_markdown(markdown, &[]), &[], "math-run", None, None)
-        };
+        let reply = |markdown: &str| full::reply(markdown, &[], "math-run", None, None);
         let initial_md = r#"质能方程 $E = mc^2$，根式 $\sqrt{a^2+b^2}$。
 
 $$\sum_{i=1}^{n} \frac{1}{i^2} = \frac{\pi^2}{6}$$
@@ -4853,8 +4851,8 @@ $$\begin{align} a &= b+c \\ d &= e-f \end{align}$$"#;
                 serde_json::from_str(&inner).unwrap_or(serde_json::Value::Null);
             assert_eq!(
                 value["initial"],
-                serde_json::json!(["ready", "ready", "ready"]),
-                "三条公式没有全部渲染成功：{inner}"
+                serde_json::json!(["ready", "ready", "ready", "ready"]),
+                "四条公式没有全部渲染成功：{inner}"
             );
             assert!(
                 value["firstSvg"].as_u64().is_some_and(|count| count >= 1),
@@ -4873,10 +4871,10 @@ $$\begin{align} a &= b+c \\ d &= e-f \end{align}$$"#;
             );
             assert_eq!(
                 value["after"],
-                serde_json::json!(["ready", "ready", "ready", "ready"]),
+                serde_json::json!(["ready", "ready", "ready", "ready", "ready"]),
                 "流式增量到达后公式应全部就绪：{inner}"
             );
-            assert_eq!(value["count"], 4, "流式增量里的新公式没有渲染：{inner}");
+            assert_eq!(value["count"], 5, "流式增量里的新公式没有渲染：{inner}");
             assert_eq!(value["same"], true, "已画好的公式节点应原地复用，不能重建：{inner}");
             assert_eq!(value["afterTok"], 0, "文字渐入动画不应包裹公式内部节点：{inner}");
         }

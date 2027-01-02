@@ -125,14 +125,19 @@ fn echarts_script() -> String {
     .concat()
 }
 
-/// MathJax 配置必须在 bundle 执行前写好；bundle 直接执行，由它自己在文档就绪后启动。
+/// MathJax 配置必须在 bundle 执行前写好。bundle 要等文档根节点出现后再执行：
+/// MathJax 4 启动时会立刻往 `document` 追加 `<style id="MJX-lb-styles">`，若在初始化脚本里
+/// 直接运行，document 还没有 `<html>`，这个 style 会占掉唯一的文档元素位置，解析器随后
+/// 报 "Only one element on document allowed"，整个页面只剩一条 style，窗口就是空白。
 /// 另给 [sre]/[mathmaps] 显式绝对地址：a11y/speech 启动时会用 `new URL(相对路径, location)`
 /// 解析它们，而 with_html 测试页的 location 是 about:blank，不能当基址。
 pub(crate) fn mathjax_script() -> String {
     [
         // 真机页面在 http(s)://aitool.localhost 下，解析结果与默认路径一致。
         "(function(){var origin=(location.protocol==='http:'||location.protocol==='https:')?location.origin:'http://aitool.localhost';window.MathJax={startup:{typeset:false},svg:{fontCache:'local'},options:{enableMenu:false},loader:{paths:{sre:origin+'/sre',mathmaps:origin+'/mathmaps'}}};})();",
+        "(function(){var run=function(){",
         include_str!("../assets/vendor/mathjax-tex-svg.min.js"),
+        "};if(document.documentElement){run();}else{document.addEventListener('DOMContentLoaded',run,{once:true});}})();",
     ]
     .concat()
 }
@@ -271,6 +276,19 @@ mod tests {
         assert!(
             source.contains(&acrylic),
             "浮窗底要由 Windows Acrylic 实时模糊后面的窗口内容"
+        );
+    }
+
+    #[test]
+    fn mathjax_bundle_waits_until_the_document_element_exists() {
+        let script = super::mathjax_script();
+        let config = script.find("window.MathJax={").expect("缺少 MathJax 配置");
+        let bundle = script.find("var run=function(){").expect("缺少延迟执行的 bundle 包装");
+        let deferred = "};if(document.documentElement){run();}else{document.addEventListener('DOMContentLoaded',run,{once:true});}})();";
+        assert!(config < bundle, "MathJax 配置必须在 bundle 之前写入");
+        assert!(
+            script.ends_with(deferred),
+            "MathJax 不能在 documentElement 出现前执行，否则启动样式会占掉文档根节点导致白屏"
         );
     }
 }
