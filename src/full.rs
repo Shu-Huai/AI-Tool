@@ -772,8 +772,26 @@ pub fn transcript_html_without_reasoning(session: &Session, current_reply: Optio
     transcript_html_with(session, current_reply, false)
 }
 
+/// 较早对话被压缩后显示在记录顶部的摘要卡片；原文仍留在消息列表里。
+fn context_summary_html(session: &Session) -> String {
+    let context = &session.context;
+    let Some(last) = context.last.as_ref() else { return String::new(); };
+    if context.summary.trim().is_empty() { return String::new(); }
+    format!(
+        "<section class=\"context-summary-card\" aria-label=\"较早对话摘要\">\
+         <div class=\"context-summary-head\"><span class=\"context-summary-title\">较早的 {turns} 轮对话已压缩为摘要（约 {before} → {after} tokens）</span>\
+         <button class=\"btn line-btn context-summary-toggle\" type=\"button\" data-action=\"context-summary-toggle\" aria-expanded=\"false\">查看摘要</button></div>\
+         <div class=\"context-summary-body\" hidden><p class=\"context-summary-note\">原文仍保存在下方记录中，未删除。</p><pre class=\"context-summary-text\">{summary}</pre></div></section>",
+        turns = last.batch_user_turns,
+        before = last.before_tokens,
+        after = last.after_tokens,
+        summary = crate::render::escape(&context.summary),
+    )
+}
+
 fn transcript_html_with(session: &Session, current_reply: Option<&str>, show_reasoning: bool) -> String {
-    let mut out = messages_html_with(session, &session.messages, show_reasoning);
+    let mut out = context_summary_html(session);
+    out.push_str(&messages_html_with(session, &session.messages, show_reasoning));
     if let Some(reply_html) = current_reply {
         out.push_str(reply_html);
         return out;
@@ -823,7 +841,8 @@ fn transcript_for_live(session: &Session, reply_html: &str, live: &crate::live::
             return html;
         }
     }
-    let mut html = messages_html_with(session, &session.messages, true);
+    let mut html = context_summary_html(session);
+    html.push_str(&messages_html_with(session, &session.messages, true));
     html.push_str(&card);
     html
 }
@@ -1297,6 +1316,7 @@ mod tests {
             tool_permission: None,
             model: None,
             turns: Vec::new(),
+            context: Default::default(),
             run: Run {
                 phase,
                 run_id: "7".to_owned(),
@@ -1329,6 +1349,37 @@ mod tests {
             attachments: Vec::new(),
             written: 0,
         }
+    }
+
+    #[test]
+    fn context_summary_card_shows_scope_and_keeps_original_messages() {
+        let mut session = sample_session(Entry::Quick, RunPhase::Completed);
+        assert!(transcript_html(&session, None).find("context-summary-card").is_none());
+        session.context = crate::vault::ContextState {
+            summary: "目标：<压缩> 摘要".to_owned(),
+            covered_messages: 2,
+            anchor: "a".to_owned(),
+            last: Some(crate::vault::CompactionRecord {
+                at: 1,
+                before_tokens: 30_000,
+                after_tokens: 4_048,
+                covered_messages: 2,
+                batch_user_turns: 3,
+                summary_calls: 1,
+            }),
+            calibration: None,
+        };
+        let html = transcript_html(&session, None);
+        assert!(html.contains("较早的 3 轮对话已压缩为摘要（约 30000 → 4048 tokens）"), "{html}");
+        assert!(html.contains("data-action=\"context-summary-toggle\""), "要有查看摘要按钮");
+        assert!(html.contains("原文仍保存在下方记录中，未删除"));
+        assert!(html.contains("目标：&lt;压缩&gt; 摘要"), "摘要需转义：{html}");
+        assert!(html.contains("`代码` 怎么读"), "原文消息仍要渲染在摘要卡片下方");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        drop(sender);
+        let live = crate::live::Live::start(1, crate::chat::Ask::Chat, receiver, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let running = transcript_for_live(&session, "流式中", &live);
+        assert!(running.contains("context-summary-card"), "流式重绘时摘要卡片保留");
     }
 
     #[test]

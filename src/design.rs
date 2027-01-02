@@ -1635,6 +1635,12 @@ const CHAT_SCRIPT: &str = r#"(function(){
     if(name==='thinking'){ post({kind:'thinking', on: action.getAttribute('aria-pressed')!=='true'}); return; }
     if(name==='approval-allow'||name==='approval-deny'){ post({kind:'approval', allow:name==='approval-allow', token:Number(action.getAttribute('data-token')||0)}); return; }
     if(name==='copy'){ copyReply(action,window.setNotice); return; }
+    if(name==='context-summary-toggle'){
+      var card=action.closest('.context-summary-card');
+      var body=card&&card.querySelector('.context-summary-body');
+      if(body){ var opening=body.hidden; body.hidden=!opening; action.setAttribute('aria-expanded',opening?'true':'false'); action.textContent=opening?'收起摘要':'查看摘要'; }
+      return;
+    }
     if(name==='confirm-delete'){
       if(currentConversation){
         deleteId=currentConversation;
@@ -2375,6 +2381,8 @@ fn provider_draft_json(
             "models": provider.models.iter().map(|model| serde_json::json!({
                 "id": model.id,
                 "added_at": model.added_at,
+                "context_window": model.context_window,
+                "soft_input_budget": model.soft_input_budget,
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "default_model": default_model.map(|selection| serde_json::json!({
@@ -2931,7 +2939,7 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
       providers: draft.providers.map(function(p){
         return {
           id: p.id, name: p.name||'', endpoint: p.endpoint||'', api_key: p.api_key||'', created_at: p.created_at||0,
-          models: (p.models||[]).map(function(m){ return {id: m.id, added_at: m.added_at||0}; })
+          models: (p.models||[]).map(function(m){ return {id: m.id, added_at: m.added_at||0, context_window: m.context_window==null?null:m.context_window, soft_input_budget: m.soft_input_budget==null?null:m.soft_input_budget}; })
         };
       }),
       default_model: draft.default_model?{provider_id:draft.default_model.provider_id,model_id:draft.default_model.model_id}:null
@@ -3077,6 +3085,21 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
         p.models.forEach(function(m){
           var modelRow=document.createElement('div'); modelRow.className='provider-model-row';
           var modelName=document.createElement('span'); modelName.className='provider-model-name'; modelName.textContent=m.id; modelName.title=m.id;
+          function limitInput(value,label,placeholder,min,max,key){
+            var input=document.createElement('input'); input.type='number'; input.className='provider-model-limit';
+            input.min=String(min); input.max=String(max); input.step='1'; input.placeholder=placeholder;
+            input.setAttribute('aria-label',m.id+' '+label); input.title=label+'（'+min+'–'+max+'）';
+            input.value=value==null?'':String(value);
+            input.addEventListener('input',function(){
+              var raw=input.value.trim();
+              if(raw===''){ m[key]=null; return; }
+              var number=Number(raw);
+              m[key]=Number.isFinite(number)?Math.trunc(number):null;
+            });
+            return input;
+          }
+          var contextInput=limitInput(m.context_window,'上下文窗口','窗口 tokens（默认 32768）',1,2000000,'context_window');
+          var softInput=limitInput(m.soft_input_budget,'输入软预算','留空自动',1024,2000000,'soft_input_budget');
           var removeModel=document.createElement('button'); removeModel.type='button'; removeModel.className='btn subtle';
           removeModel.dataset.action='model-delete'; removeModel.textContent='删除';
           removeModel.addEventListener('click',function(){
@@ -3086,7 +3109,7 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
             if(totalModels()===0){ draft.default_model=null; setModelStatus('已删除最后一个模型，请添加模型或供应商。',''); }
             renderProviderPage();
           });
-          modelRow.append(modelName,removeModel); list.append(modelRow);
+          modelRow.append(modelName,contextInput,softInput,removeModel); list.append(modelRow);
         });
         modelsBlock.append(list);
       }
@@ -3231,7 +3254,7 @@ var titles={model:'模型与搜索',language:'翻译',appearance:'外观',keys:'
     picker.items.forEach(function(id){
       if(!picker.selected[id]){ return; }
       if(p.models.some(function(m){ return m.id===id; })){ return; }
-      added.push(id); p.models.push({id:id, added_at:now+offset++});
+      added.push(id); p.models.push({id:id, added_at:now+offset++, context_window:null, soft_input_budget:null});
     });
     var providerId=p.id;
     closePicker();
@@ -4237,7 +4260,7 @@ mod tests {
                 .map(|id| crate::settings::ProviderModel {
                     id: (*id).to_owned(),
                     added_at: 1,
-                })
+                 ..Default::default() })
                 .collect(),
         }
     }
@@ -4397,7 +4420,7 @@ mod tests {
             endpoint: "https://a/v1".to_owned(),
             api_key: "k".to_owned(),
             created_at: 1,
-            models: vec![ProviderModel { id: "a<b>&c".to_owned(), added_at: 1 }],
+            models: vec![ProviderModel { id: "a<b>&c".to_owned(), added_at: 1, ..Default::default() }],
         }];
         settings.default_model = Some(ModelRef {
             provider_id: "p-1".to_owned(),

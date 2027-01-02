@@ -6,6 +6,8 @@ mod attachments;
 mod autostart;
 mod chat;
 mod clipboard;
+mod context;
+mod context_hook;
 mod dav;
 mod design;
 mod documents;
@@ -1898,6 +1900,15 @@ impl App {
             .as_ref()
             .map(|session| context_for_turn(ask, turns_of(session)))
             .unwrap_or_default();
+        let visible = loaded
+            .as_ref()
+            .map(|session| visible_for_turn(ask, visible_turns_of(session)))
+            .unwrap_or_default();
+        let context_state = if ask == chat::Ask::Chat {
+            loaded.as_ref().map(|session| session.context.clone()).unwrap_or_default()
+        } else {
+            vault::ContextState::default()
+        };
         let (sender, receiver) = mpsc::channel();
         // 「用户审批」模式下，工作线程在 ApprovalGate 里等这个通道的答案；允许/拒绝由页面消息送来。
         let (decision_sender, decision_receiver) = mpsc::channel::<bool>();
@@ -1984,7 +1995,7 @@ impl App {
         let question = text.to_owned();
         std::thread::spawn(move || {
             let outcome = model_attachments(ask, &context, loaded.as_ref(), vault_root.as_deref(), &run_id, &uploads)
-                .and_then(|files| chat::run(&settings, thinking, ask, &question, &context, &files, id, &sender, &worker_stop, memory_scope, Some(approval)));
+                .and_then(|files| chat::run(&settings, thinking, ask, &question, &visible, Some(context_state), &files, id, &sender, &worker_stop, memory_scope, Some(approval)));
             let event = match outcome {
                 Ok((answer, note)) => chat::Event::Done(id, answer, note),
                 Err(reason) => chat::Event::Failed(id, reason),
@@ -2313,6 +2324,8 @@ impl App {
             }
             full::update_references(self, run, &references);
         }
+        let context_update = self.live.borrow_mut().as_mut().and_then(|live| live.take_context());
+        let context_session = self.binding.borrow().clone().map(|binding| binding.id);
         match step {
             live::Step::Repaint => {
                 if let Some(live) = self.live.borrow_mut().as_mut() {
@@ -2330,6 +2343,7 @@ impl App {
                 }
                 set_text(self.status, "生成完成");
                 self.mark_done(&text, note.as_deref());
+                self.persist_context_update(&context_update, &context_session);
                 self.settle_full();
             }
             live::Step::Failed(reason) => {
@@ -2343,6 +2357,7 @@ impl App {
                 set_text(self.status, "生成失败");
                 self.replacing.set(None);
                 self.mark_failed(&reason);
+                self.persist_context_update(&context_update, &context_session);
                 self.settle_full();
             }
         }
@@ -2702,6 +2717,20 @@ impl App {
         if let Some(binding) = binding {
             full::settle(self, &binding.id);
             self.sync.local_changed();
+        }
+    }
+
+    /// 把本轮模型线程回报的上下文状态写入会话；翻译、搜索等没有回报的轮次跳过。
+    fn persist_context_update(&self, context: &Option<vault::ContextState>, session: &Option<String>) {
+        let (Some(context), Some(id)) = (context.as_ref(), session.as_ref()) else {
+            return;
+        };
+        let mut slot = self.vault.borrow_mut();
+        let Some(store) = slot.as_mut() else {
+            return;
+        };
+        if let Err(error) = session::save_context(store, id, context, vault::now_millis()) {
+            selection::diagnostic(&format!("保存上下文压缩状态失败（{id}）：{error}"));
         }
     }
 
@@ -5923,6 +5952,51 @@ fn context_for_turn(ask: chat::Ask, mut turns: Vec<(bool, String)>) -> Vec<(bool
     turns
 }
 
+/// 与 `turns_of` 相同，但保留消息时间，供上下文压缩的锚点与记录使用。
+fn visible_turns_of(session: &vault::Session) -> Vec<context::VisibleTurn> {
+    session
+        .messages
+        .iter()
+        .filter_map(|message| match message.role {
+            vault::Role::User => {
+                let run = message.run_id.as_deref().unwrap_or_default();
+                let mode = session.mode_for(run);
+                let text = session.turn(run).and_then(|turn| turn.input.clone())
+                    .unwrap_or_else(|| {
+                        if mode.is_special() {
+                            let anchor = session.turn(run)
+                                .and_then(|turn| turn.anchor.as_deref())
+                                .unwrap_or(message.text.as_str());
+                            format!("{}：{}", intent::ask_for(mode).verb(), anchor)
+                        } else {
+                            message.text.clone()
+                        }
+                    });
+                Some(context::VisibleTurn { is_user: true, text, at: message.at })
+            }
+            vault::Role::Assistant => Some(context::VisibleTurn { is_user: false, text: message.text.clone(), at: message.at }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 这一轮实际送给模型的历史范围；规则与 `context_for_turn` 一致。
+fn visible_for_turn(ask: chat::Ask, mut turns: Vec<context::VisibleTurn>) -> Vec<context::VisibleTurn> {
+    if !matches!(ask, chat::Ask::Chat | chat::Ask::Explain) {
+        return Vec::new();
+    }
+    if matches!(turns.last(), Some(turn) if turn.is_user) {
+        turns.pop();
+    }
+    if ask == chat::Ask::Explain {
+        return match turns.as_slice() {
+            [.., a, b] if a.is_user && !b.is_user => turns[turns.len() - 2..].to_vec(),
+            _ => turns.last().cloned().into_iter().collect(),
+        };
+    }
+    turns
+}
+
 /// 纯文本兜底按会话顺序显示用户消息、回复与状态。
 fn plain_messages(messages: &[vault::Message]) -> String {
     let mut text = String::new();
@@ -6697,6 +6771,7 @@ mod turn_tests {
                     input: None,
                 },
             ],
+            context: Default::default(),
             written: 0,
         }
     }

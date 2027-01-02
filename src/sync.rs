@@ -406,6 +406,7 @@ mod tests {
         current.providers[0].models.push(crate::settings::ProviderModel {
             id: "m-local".to_owned(),
             added_at: 10,
+            ..Default::default()
         });
         current.default_model = Some(crate::settings::ModelRef {
             provider_id: "default".to_owned(),

@@ -8,10 +8,16 @@
 //! 但等于把 rig 已经做对的合并顺序和事件建模重写一遍，维护成本全落在
 //! 自己身上，所以换掉了。
 
+use crate::context::{
+    anchor_of, batch_chunks, clip_summary, hard_omission_block, plan_hard_omit, plan_summary,
+    summary_block, summary_system_prompt, ContextMeter, TokenBudget, VisibleTurn,
+    MAX_SUMMARY_CALLS_PER_TURN,
+};
+use crate::context_hook::ContextHook;
 use crate::memory;
 use crate::settings::Settings;
 use crate::tavily::{Image, Source};
-use crate::vault::{Reference, ToolPermission};
+use crate::vault::{CompactionRecord, ContextState, Reference, ToolPermission};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -541,6 +547,7 @@ impl From<Ask> for crate::vault::TurnMode {
 pub enum Stage {
     Searching,
     Thinking,
+    Compacting,
     Answering,
 }
 
@@ -549,6 +556,7 @@ impl Stage {
         match self {
             Stage::Searching => "搜索中…",
             Stage::Thinking => "思考中…",
+            Stage::Compacting => "整理较早对话…",
             Stage::Answering => "回答中…",
         }
     }
@@ -584,6 +592,8 @@ pub enum Event {
     ToolFinished(u64, String, bool),
     /// 等待用户确认的工具调用（仅用户审批模式）；用户在界面上允许或拒绝后才继续。
     Approval(u64, ApprovalRequest),
+    /// 本轮结束时的上下文压缩状态（摘要、覆盖范围、校准）；界面保存它用于下次请求。
+    ContextUpdated(u64, ContextState),
     /// 结束，附完整正文；第二个值非空时是需要额外告知用户的情况。
     Done(u64, String, Option<String>),
     /// 失败，附可以直接显示的原因。
@@ -658,15 +668,29 @@ fn turn_input(
     attachments: &[ChatAttachment],
     direct_sources: Option<&[Source]>,
     recalled: Option<&str>,
+    summary: Option<&str>,
+    skipped_user_turns: usize,
 ) -> Result<TurnInput, String> {
     let (mut preamble, mut user) = messages(ask, text, settings);
     if let Some(block) = recalled.filter(|block| !block.is_empty()) {
         preamble.push('\n');
         preamble.push_str(block);
     }
+    if let Some(summary) = summary.filter(|summary| !summary.trim().is_empty()) {
+        preamble.push_str("\n\n");
+        preamble.push_str(&summary_block(summary));
+    }
     if let Some(sources) = direct_sources {
         user = json!({"selection": user, "results": sources}).to_string();
     }
+    let attachments: Vec<ChatAttachment> = attachments
+        .iter()
+        .filter(|file| file.user_turn >= skipped_user_turns)
+        .map(|file| ChatAttachment {
+            user_turn: file.user_turn - skipped_user_turns,
+            content: file.content.clone(),
+        })
+        .collect();
     if attachments.is_empty() {
         return Ok(TurnInput {
             preamble,
@@ -737,6 +761,35 @@ fn execute(
     memory: Option<MemoryScope>,
     approval: Option<ApprovalGate>,
 ) -> Result<Report, String> {
+    let visible: Vec<VisibleTurn> = history
+        .iter()
+        .map(|(is_user, text)| VisibleTurn { is_user: *is_user, text: text.clone(), at: 0 })
+        .collect();
+    execute_with_context(
+        settings, thinking, ask, text, &visible, None, None, attachments,
+        on_delta, on_reasoning, on_sources, on_stage, on_work, stop, memory, approval,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_with_context(
+    settings: &Settings,
+    thinking: bool,
+    ask: Ask,
+    text: &str,
+    visible: &[VisibleTurn],
+    context: Option<ContextState>,
+    meter: Option<Arc<ContextMeter>>,
+    attachments: &[ChatAttachment],
+    on_delta: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
+    on_sources: &mut dyn FnMut(&[Reference]),
+    on_stage: &mut dyn FnMut(Stage),
+    on_work: &mut dyn FnMut(WorkEvent),
+    stop: &AtomicBool,
+    memory: Option<MemoryScope>,
+    approval: Option<ApprovalGate>,
+) -> Result<Report, String> {
     if !settings.is_configured() {
         return Err(crate::settings::ResolveError::NoDefault.message());
     }
@@ -763,9 +816,9 @@ fn execute(
         Box::pin(async move { crate::tavily::search_images(&key, &query).await })
             as Pin<Box<dyn Future<Output = Result<Vec<Image>, String>> + Send>>
     });
-    runtime.block_on(cancellable(walk(
-        settings, thinking, ask, text, history, attachments, on_delta, on_reasoning, on_sources,
-        on_stage, on_work, stop, Some(search), Some(images), fetch_offered(ask), memory, approval,
+    runtime.block_on(cancellable(walk_with_context(
+        settings, thinking, ask, text, visible, context, meter, attachments, on_delta, on_reasoning,
+        on_sources, on_stage, on_work, stop, Some(search), Some(images), fetch_offered(ask), memory, approval,
     ), stop))
 }
 
@@ -1182,10 +1235,11 @@ fn build_runner(
     fetch_offered: bool,
     memory: Option<&MemoryScope>,
     approval: Option<ApprovalGate>,
+    meter: Option<Arc<ContextMeter>>,
 ) -> AgentRunner {
     let memory_on = memory_offered(ask, memory);
     let preamble = request_preamble(input, ask, thinking, tools_offered, images_offered, fetch_offered, memory);
-    let mut builder = AgentBuilder::new(chat_model(settings)).preamble(preamble);
+    let mut builder = AgentBuilder::new(chat_model(settings)).preamble(preamble.clone());
     if let Some(params) = thinking_body(thinking) {
         builder = builder.additional_params(params);
     }
@@ -1234,6 +1288,10 @@ fn build_runner(
     }
     if let Some(gate) = approval {
         builder = builder.add_hook(gate);
+    }
+    if let (Ask::Chat, Some(meter)) = (ask, meter) {
+        let budget = meter.budget();
+        builder = builder.add_hook(ContextHook::new(preamble, meter, budget));
     }
     builder.build()
         .prompt(input.prompt.clone())
@@ -1582,12 +1640,58 @@ fn file_tool_root() -> rig_tools::workspace::Root {
     rig_tools::workspace::Root { base: home, ..rig_tools::workspace::Root::default() }
 }
 
+async fn summarize_once(settings: &Settings, prompt: &str, cap: u32) -> Result<String, String> {
+    let model = chat_model(settings);
+    let request = CompletionRequest::new(prompt.to_owned())
+        .preamble(summary_system_prompt(cap))
+        .temperature(0.2)
+        .max_tokens(u64::from(cap));
+    match tokio::time::timeout(Duration::from_secs(90), model.call(request)).await {
+        Ok(Ok(response)) => Ok(response.text()),
+        Ok(Err(error)) => Err(format!("摘要失败：{error}")),
+        Err(_) => Err("摘要超时。".to_owned()),
+    }
+}
+
 async fn walk(
     settings: &Settings,
     thinking: bool,
     ask: Ask,
     text: &str,
     history: &[(bool, String)],
+    attachments: &[ChatAttachment],
+    on_delta: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
+    on_sources: &mut dyn FnMut(&[Reference]),
+    on_stage: &mut dyn FnMut(Stage),
+    on_work: &mut dyn FnMut(WorkEvent),
+    stop: &AtomicBool,
+    search: Option<SearchFn>,
+    images: Option<ImagesFn>,
+    fetch_offered: bool,
+    memory: Option<MemoryScope>,
+    approval: Option<ApprovalGate>,
+) -> Result<Report, String> {
+    let visible: Vec<VisibleTurn> = history
+        .iter()
+        .map(|(is_user, text)| VisibleTurn { is_user: *is_user, text: text.clone(), at: 0 })
+        .collect();
+    walk_with_context(
+        settings, thinking, ask, text, &visible, None, None, attachments,
+        on_delta, on_reasoning, on_sources, on_stage, on_work, stop, search, images,
+        fetch_offered, memory, approval,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn walk_with_context(
+    settings: &Settings,
+    thinking: bool,
+    ask: Ask,
+    text: &str,
+    visible: &[VisibleTurn],
+    context: Option<ContextState>,
+    meter: Option<Arc<ContextMeter>>,
     attachments: &[ChatAttachment],
     on_delta: &mut dyn FnMut(&str),
     on_reasoning: &mut dyn FnMut(&str),
@@ -1621,13 +1725,131 @@ async fn walk(
     };
     let memory_on = memory_offered(ask, memory.as_ref());
     let (recalled, recall_error) = recall_for_turn(ask, memory.as_ref(), text);
-    let input = turn_input(settings, ask, text, history, attachments, direct_sources.as_deref(), recalled.as_deref())?;
     let tools_offered = search_offered(ask, settings, &search);
     let images_offered = images_offered(ask, settings, &images);
     let any_tools = tools_offered || images_offered || fetch_offered || memory_on;
+
+    let full_pairs: Vec<(bool, String)> = visible.iter().map(|turn| (turn.is_user, turn.text.clone())).collect();
+    let mut input = turn_input(
+        settings, ask, text, &full_pairs, attachments, direct_sources.as_deref(),
+        recalled.as_deref(), None, 0,
+    )?;
+    let mut summary_owned: Option<String> = None;
+    let mut skipped_user_turns = 0usize;
+    let mut effective_start = 0usize;
+    let mut hard_block = String::new();
+
+    if let (Ask::Chat, Some(meter)) = (ask, meter.as_ref()) {
+        let budget = meter.budget();
+        let image_count = attachments.len();
+        let base_preamble = request_preamble(
+            &input, ask, thinking, tools_offered, images_offered, fetch_offered, memory.as_ref(),
+        );
+        let mut existing = meter.state().summary;
+        let mut covered = meter.state().covered_messages.min(visible.len());
+        let mut total_calls = 0usize;
+        let mut first_before: Option<u32> = None;
+        while total_calls < MAX_SUMMARY_CALLS_PER_TURN {
+            let estimate_preamble = if existing.trim().is_empty() {
+                base_preamble.clone()
+            } else {
+                format!("{base_preamble}\n\n{}", summary_block(&existing))
+            };
+            let Some(plan) = plan_summary(
+                visible, covered, &estimate_preamble, text, image_count, &budget, meter.factor_milli(),
+            ) else {
+                break;
+            };
+            on_stage(Stage::Compacting);
+            let chunk_cap = plan.summary_input_cap.saturating_sub(plan.summary_cap).max(128);
+            let chunks = batch_chunks(&plan.batch, chunk_cap);
+            let mut next = existing.clone();
+            let mut ok = true;
+            for lines in chunks {
+                if stop.load(Ordering::Relaxed) || total_calls >= MAX_SUMMARY_CALLS_PER_TURN {
+                    ok = false;
+                    break;
+                }
+                let prompt = format!(
+                    "已有摘要：\n{}\n\n新增对话：\n{}",
+                    if next.trim().is_empty() { "（无）" } else { next.as_str() },
+                    lines.join("\n"),
+                );
+                match summarize_once(settings, &prompt, plan.summary_cap).await {
+                    Ok(reply) => {
+                        next = clip_summary(&reply, plan.summary_cap);
+                        total_calls += 1;
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok || next.trim().is_empty() {
+                break;
+            }
+            existing = next;
+            covered = plan.cutoff;
+            if first_before.is_none() {
+                first_before = Some(plan.before_tokens);
+            }
+            let after_tokens = plan.after_tokens;
+            let covered_user_turns = visible[..covered].iter().filter(|turn| turn.is_user).count();
+            let anchor = anchor_of(&visible[..covered]);
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_millis() as u64).unwrap_or(0);
+            meter.update(|state| {
+                state.summary = existing.clone();
+                state.covered_messages = covered;
+                state.anchor = anchor;
+                state.last = Some(CompactionRecord {
+                    at: now,
+                    before_tokens: first_before.unwrap_or(0),
+                    after_tokens,
+                    covered_messages: covered,
+                    batch_user_turns: covered_user_turns,
+                    summary_calls: total_calls,
+                });
+            });
+        }
+
+        let state = meter.state();
+        let preamble_with_summary = if state.summary.trim().is_empty() {
+            base_preamble.clone()
+        } else {
+            format!("{base_preamble}\n\n{}", summary_block(&state.summary))
+        };
+        let (start, omitted) = plan_hard_omit(
+            visible, covered, &preamble_with_summary, text, image_count, &budget, meter.factor_milli(),
+        );
+        if omitted > 0 {
+            hard_block = hard_omission_block(omitted);
+        }
+        skipped_user_turns = visible[..start].iter().filter(|turn| turn.is_user).count();
+        effective_start = start;
+        let kept_pairs: Vec<(bool, String)> = visible[start..]
+            .iter()
+            .map(|turn| (turn.is_user, turn.text.clone()))
+            .collect();
+        if !state.summary.trim().is_empty() {
+            summary_owned = Some(state.summary.clone());
+        }
+        let mut rebuilt = turn_input(
+            settings, ask, text, &kept_pairs, attachments, direct_sources.as_deref(),
+            recalled.as_deref(), summary_owned.as_deref(), skipped_user_turns,
+        )?;
+        if !hard_block.is_empty() {
+            rebuilt.preamble.push_str("\n\n");
+            rebuilt.preamble.push_str(&hard_block);
+        }
+        input = rebuilt;
+    }
+    let _ = context;
+
     let mut report = Report::default();
     let runner = build_runner(
-        settings, thinking, ask, &input, &search, &images, tools_offered, images_offered, fetch_offered, memory.as_ref(), approval,
+        settings, thinking, ask, &input, &search, &images, tools_offered, images_offered,
+        fetch_offered, memory.as_ref(), approval, if ask == Ask::Chat { meter.clone() } else { None },
     );
     if staged {
         on_stage(Stage::Thinking);
@@ -1637,8 +1859,22 @@ async fn walk(
             && rejects_tools_error(&error)
         {
             report.notice = Some("当前模型接口不支持工具调用，已直接回答。".to_owned());
-            let plain_input = turn_input(settings, ask, text, history, attachments, direct_sources.as_deref(), None)?;
-            let plain = build_runner(settings, thinking, ask, &plain_input, &search, &images, false, false, false, None, None);
+            let kept_pairs: Vec<(bool, String)> = visible[effective_start.min(visible.len())..]
+                .iter()
+                .map(|turn| (turn.is_user, turn.text.clone()))
+                .collect();
+            // 降级重试不带记忆工具，召回块只用于带工具的首次请求。
+            let mut plain_input = turn_input(
+                settings, ask, text, &kept_pairs, attachments, direct_sources.as_deref(),
+                None, summary_owned.as_deref(), skipped_user_turns,
+            )?;
+            if !hard_block.is_empty() {
+                plain_input.preamble.push_str("\n\n");
+                plain_input.preamble.push_str(&hard_block);
+            }
+            let plain = build_runner(
+                settings, thinking, ask, &plain_input, &search, &images, false, false, false, None, None, None,
+            );
             stream_agent(plain, &mut report, on_delta, on_reasoning, on_sources, on_stage, on_work, stop)
                 .await
                 .map_err(|error| prompt_error_message(settings, &error, attachments))?;
@@ -2020,12 +2256,14 @@ fn explain(_settings: &Settings, error: &str) -> String {
 }
 
 /// 跑一次生成并把增量推给界面；`id` 用来让界面丢弃过期结果。
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     settings: &Settings,
     thinking: bool,
     ask: Ask,
     text: &str,
-    history: &[(bool, String)],
+    visible: &[VisibleTurn],
+    context: Option<ContextState>,
     attachments: &[ChatAttachment],
     id: u64,
     sender: &Sender<Event>,
@@ -2033,6 +2271,18 @@ pub fn run(
     memory: Option<MemoryScope>,
     approval: Option<ApprovalGate>,
 ) -> Result<(String, Option<String>), String> {
+    let meter = if ask == Ask::Chat {
+        match context {
+            Some(state) => {
+                let (context_window, soft_input_budget) = settings.model_limits(settings.model.trim());
+                let budget = TokenBudget::from_model(context_window, soft_input_budget, settings.max_tokens)?;
+                Some(Arc::new(ContextMeter::with_visible(state, visible, budget, settings.model.trim())))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     let mut send = |delta: &str| {
         let _ = sender.send(Event::Delta(id, delta.to_owned()));
     };
@@ -2055,10 +2305,14 @@ pub fn run(
             WorkEvent::Finished(name, ok) => sender.send(Event::ToolFinished(id, name.to_owned(), ok)),
         };
     };
-    match execute(
-        settings, thinking, ask, text, history, attachments, &mut send, &mut reasoning, &mut sources,
-        &mut stage, &mut work, stop, memory, approval,
-    ) {
+    let outcome = execute_with_context(
+        settings, thinking, ask, text, visible, None, meter.clone(), attachments, &mut send, &mut reasoning,
+        &mut sources, &mut stage, &mut work, stop, memory, approval,
+    );
+    if let Some(meter) = &meter {
+        let _ = sender.send(Event::ContextUpdated(id, meter.state()));
+    }
+    match outcome {
         Ok(report) => {
             let note = if report.truncated {
                 let truncation = "回复被 max_tokens 截断，可以在 settings.json 里调大。";
@@ -2139,16 +2393,16 @@ mod tests {
         let recalled = "【长期记忆】\n- m-3f9a1c0b7d2e [偏好] 回答默认用中文";
         let (base, _) = messages(Ask::Chat, "问题", &settings);
         let files = [ChatAttachment { user_turn: 0, content: UserContent::text("附件正文") }];
-        let input = turn_input(&settings, Ask::Chat, "问题", &[], &files, None, Some(recalled)).unwrap();
+        let input = turn_input(&settings, Ask::Chat, "问题", &[], &files, None, Some(recalled), None, 0).unwrap();
         assert!(input.preamble.starts_with(&format!("{base}\n{recalled}\n")), "召回块应在基础前言之后：{}", input.preamble);
         assert!(input.preamble.contains(ATTACHMENT_GUIDANCE));
         assert!(input.preamble.find(recalled).unwrap() < input.preamble.find(ATTACHMENT_GUIDANCE).unwrap());
         assert!(input.history.is_empty());
-        let plain = turn_input(&settings, Ask::Chat, "问题", &[], &files, None, None).unwrap();
+        let plain = turn_input(&settings, Ask::Chat, "问题", &[], &files, None, None, None, 0).unwrap();
         assert!(!plain.preamble.contains("【长期记忆】"));
-        let bare = turn_input(&settings, Ask::Chat, "问题", &[], &[], None, Some(recalled)).unwrap();
+        let bare = turn_input(&settings, Ask::Chat, "问题", &[], &[], None, Some(recalled), None, 0).unwrap();
         assert_eq!(bare.preamble, format!("{base}\n{recalled}"));
-        let empty = turn_input(&settings, Ask::Chat, "问题", &[], &[], None, Some("")).unwrap();
+        let empty = turn_input(&settings, Ask::Chat, "问题", &[], &[], None, Some(""), None, 0).unwrap();
         assert_eq!(empty.preamble, base, "空召回块不应改变前言");
     }
 
@@ -2160,7 +2414,7 @@ mod tests {
             store,
             source: crate::memory::Source { session_id: "s".to_owned(), title: String::new() },
         };
-        let input = turn_input(&Settings::default(), Ask::Chat, "问题", &[], &[], None, None).unwrap();
+        let input = turn_input(&Settings::default(), Ask::Chat, "问题", &[], &[], None, None, None, 0).unwrap();
         let with = request_preamble(&input, Ask::Chat, true, false, false, false, Some(&scope));
         assert!(with.ends_with(MEMORY_GUIDANCE), "记忆工具说明应在 preamble 末尾：{with}");
         let without = request_preamble(&input, Ask::Chat, true, false, false, false, None);
@@ -2185,7 +2439,7 @@ mod tests {
     fn closed_thinking_main_prompts_require_only_the_final_answer() {
         let expected = "只输出最终答案，不输出思考过程、计划、分析或 <think> 标签。";
         for ask in [Ask::Translate, Ask::Search, Ask::Explain, Ask::Chat] {
-            let input = turn_input(&Settings::default(), ask, "材料", &[], &[], None, None).unwrap();
+            let input = turn_input(&Settings::default(), ask, "材料", &[], &[], None, None, None, 0).unwrap();
             let off = request_preamble(&input, ask, false, true, true, true, None);
             assert_eq!(off.matches(expected).count(), 1, "{ask:?} 关闭思考时应恰好追加一次只输出最终答案的约束：{off}");
             assert!(off.ends_with(expected), "{ask:?} 约束应位于系统提示词末尾：{off}");
@@ -2920,14 +3174,13 @@ mod tests {
             {"name":"image.png","data":"iVBORw0KGgo="},
             {"name":"sample.pdf","data":"JVBERi0xLjQK"}
         ])).unwrap();
-        let history = [(true, "第一次发送".to_owned()), (false, "收到".to_owned())];
         let files: Vec<_> = files.iter().enumerate().map(|(index, file)| ChatAttachment {
             user_turn: usize::from(index > 0),
             content: file.to_user_content().unwrap(),
         }).collect();
         let (events, delivered) = mpsc::channel();
         let (answer, _) = run(
-            &settings, true, Ask::Chat, "第二次发送", &history, &files,
+            &settings, true, Ask::Chat, "第二次发送", &[], None, &files,
             42, &events, &stop, None, None,
         ).unwrap();
         assert_eq!(answer, "第一段第二段");
@@ -3133,7 +3386,7 @@ mod tests {
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let stop = AtomicBool::new(false);
-        let input = turn_input(&settings, Ask::Explain, "需要说明的词", &[], &[], None, None).unwrap();
+        let input = turn_input(&settings, Ask::Explain, "需要说明的词", &[], &[], None, None, None, 0).unwrap();
         // 检索比测试用模型空闲预算慢，但会成功返回；空闲计时不应覆盖工具执行。
         let search: SearchFn = Arc::new(|_query| {
             Box::pin(async {
@@ -3142,7 +3395,7 @@ mod tests {
             })
         });
         let search = Some(search);
-        let runner = build_runner(&settings, false, Ask::Explain, &input, &search, &None, true, false, false, None, None);
+        let runner = build_runner(&settings, false, Ask::Explain, &input, &search, &None, true, false, false, None, None, None);
         let mut report = Report::default();
         let mut snapshots = Vec::new();
         let result = runtime.block_on(stream_agent_with_idle_timeout(
@@ -3379,7 +3632,7 @@ mod tests {
             ChatAttachment { user_turn: 2, content: UserContent::text("本轮附件") },
         ];
         let settings = Settings::default();
-        let input = turn_input(&settings, Ask::Chat, "本轮消息", &history, &files, None, None).unwrap();
+        let input = turn_input(&settings, Ask::Chat, "本轮消息", &history, &files, None, None, None, 0).unwrap();
         let user_contents = |messages: &[Message]| -> Vec<Vec<UserContent>> {
             messages.iter().filter_map(|message| match message {
                 Message::User { content } => Some(content.iter().cloned().collect()),
@@ -3395,9 +3648,9 @@ mod tests {
             vec![vec![UserContent::text("本轮消息"), UserContent::text("本轮附件")]]
         );
         assert!(input.preamble.contains(ATTACHMENT_GUIDANCE));
-        let missing = turn_input(&settings, Ask::Chat, "本轮消息", &history[..1], &files, None, None);
+        let missing = turn_input(&settings, Ask::Chat, "本轮消息", &history[..1], &files, None, None, None, 0);
         assert!(missing.unwrap_err().contains("附件所属的会话消息找不到"));
-        let plain = turn_input(&settings, Ask::Chat, "本轮消息", &history, &[], None, None).unwrap();
+        let plain = turn_input(&settings, Ask::Chat, "本轮消息", &history, &[], None, None, None, 0).unwrap();
         assert!(plain.history.is_empty());
         let prompt = user_contents(std::slice::from_ref(&plain.prompt));
         assert_eq!(prompt.len(), 1);

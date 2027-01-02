@@ -4,7 +4,7 @@
 //! 这里只放纯逻辑（拼文本、判终态），不碰任何窗口句柄，方便单测。
 
 use crate::chat::{ApprovalRequest, Ask, Event, Stage, MEMORY_DELETE_TOOL, MEMORY_WRITE_TOOL};
-use crate::vault::{Reference, TranslationDirection, TurnMode, WorkItem, WorkState};
+use crate::vault::{ContextState, Reference, TranslationDirection, TurnMode, WorkItem, WorkState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
@@ -62,6 +62,7 @@ pub struct Live {
     stage: Option<Stage>,
     approval: Option<ApprovalRequest>,
     memory_changed: bool,
+    context: Option<ContextState>,
 }
 
 impl Live {
@@ -86,6 +87,7 @@ impl Live {
             stage: None,
             approval: None,
             memory_changed: false,
+            context: None,
         }
     }
 
@@ -119,6 +121,7 @@ impl Live {
                     Some(Stage::Thinking.label())
                 }
             }
+            Some(Stage::Compacting) => Some(Stage::Compacting.label()),
             Some(Stage::Answering) => Some(Stage::Answering.label()),
             None => {
                 if !self.answer.is_empty() || !self.work.is_empty() {
@@ -151,6 +154,11 @@ impl Live {
     /// 本轮是否成功写入或删除了长期记忆；读取一次后复位。
     pub fn take_memory_changed(&mut self) -> bool {
         std::mem::take(&mut self.memory_changed)
+    }
+
+    /// 取走本轮结束时的上下文压缩状态；只有模型线程发来过 `ContextUpdated` 才有。
+    pub fn take_context(&mut self) -> Option<ContextState> {
+        self.context.take()
     }
 
     pub fn references(&self) -> &[Reference] {
@@ -197,7 +205,7 @@ impl Live {
                     Event::Sources(id, _) | Event::Stage(id, _) | Event::ToolStarted(id, _)
                     | Event::ToolFinished(id, _, _) | Event::ReasoningDelta(id, _)
                     | Event::Delta(id, _) | Event::Done(id, _, _) | Event::Failed(id, _)
-                    | Event::Approval(id, _) => *id == self.id,
+                    | Event::Approval(id, _) | Event::ContextUpdated(id, _) => *id == self.id,
                 };
                 if mine {
                     self.approval = None;
@@ -275,6 +283,10 @@ impl Live {
                         step = Some(Step::Repaint);
                     }
                 }
+                Event::ContextUpdated(id, state) if id == self.id => {
+                    self.context = Some(state);
+                }
+                Event::ContextUpdated(_, _) => {},
                 Event::Done(id, answer, note) => {
                     if id != self.id || self.finished {
                         continue;

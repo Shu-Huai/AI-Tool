@@ -628,6 +628,8 @@ fn provider_payload(settings: &Settings) -> Value {
             "models": provider.models.iter().map(|model| json!({
                 "id": model.id,
                 "added_at": model.added_at,
+                "context_window": model.context_window,
+                "soft_input_budget": model.soft_input_budget,
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "default_model": settings.default_model.as_ref().map(|selection| json!({
@@ -701,7 +703,27 @@ fn draft_settings(current: &Settings, message: &Value, strict: bool) -> Result<S
                         return Err("同一个供应商下不能有重复的模型 ID。".to_owned());
                     }
                     let added_at = raw_model.get("added_at").and_then(Value::as_u64).unwrap_or(0);
-                    models.push(ProviderModel { id: model_id, added_at });
+                    let limit = |key: &str, min: u32, max: u32, label: &str| -> Result<Option<u32>, String> {
+                        match raw_model.get(key) {
+                            None | Some(Value::Null) => Ok(None),
+                            Some(value) => match value.as_u64() {
+                                Some(number) if number >= u64::from(min) && number <= u64::from(max) => {
+                                    Ok(Some(number as u32))
+                                }
+                                _ if strict => Err(format!(
+                                    "模型「{model_id}」的{label}需为 {min} 到 {max} 之间的整数，留空表示使用默认值。"
+                                )),
+                                _ => Ok(None),
+                            },
+                        }
+                    };
+                    let context_window = limit("context_window", 1, 2_000_000, "上下文窗口")?;
+                    let soft_input_budget = limit("soft_input_budget", 1024, 2_000_000, "输入软预算")?;
+                    if strict {
+                        crate::context::TokenBudget::from_model(context_window, soft_input_budget, settings.max_tokens)
+                            .map_err(|reason| format!("模型「{model_id}」：{reason}"))?;
+                    }
+                    models.push(ProviderModel { id: model_id, added_at, context_window, soft_input_budget });
                 }
             }
             Some(_) if strict => return Err("模型列表格式不正确。".to_owned()),
@@ -836,8 +858,8 @@ mod tests {
                     api_key: "k1".to_owned(),
                     created_at: 1,
                     models: vec![
-                        ProviderModel { id: "m1".to_owned(), added_at: 1 },
-                        ProviderModel { id: "m2".to_owned(), added_at: 2 },
+                        ProviderModel { id: "m1".to_owned(), added_at: 1, ..Default::default() },
+                        ProviderModel { id: "m2".to_owned(), added_at: 2, ..Default::default() },
                     ],
                 },
                 Provider {
@@ -890,6 +912,43 @@ mod tests {
         );
         assert_eq!(out.tavily_api_key, "tv");
         assert_eq!(out.language, "English");
+    }
+
+    #[test]
+    fn model_context_limits_round_trip_and_reject_out_of_range_values() {
+        let base = Settings::default();
+        let message = json!({
+            "providers": [{
+                "id": "p-1", "name": "甲", "endpoint": "https://a/v1", "api_key": "", "created_at": 1,
+                "models": [
+                    {"id": "m1", "added_at": 1, "context_window": 131072, "soft_input_budget": 100000},
+                    {"id": "m2", "added_at": 2, "context_window": null, "soft_input_budget": null}
+                ]
+            }],
+            "default_model": {"provider_id": "p-1", "model_id": "m1"},
+        });
+        let out = draft_settings(&base, &message, true).unwrap();
+        assert_eq!(out.providers[0].models[0].context_window, Some(131_072));
+        assert_eq!(out.providers[0].models[0].soft_input_budget, Some(100_000));
+        assert_eq!(out.providers[0].models[1].context_window, None);
+        let payload = provider_payload(&out);
+        assert_eq!(payload["providers"][0]["models"][0]["context_window"], 131_072);
+        assert!(payload["providers"][0]["models"][1]["context_window"].is_null());
+
+        let bad = |window: serde_json::Value, soft: serde_json::Value| json!({
+            "providers": [{
+                "id": "p-1", "name": "甲", "endpoint": "https://a/v1", "api_key": "", "created_at": 1,
+                "models": [{"id": "m1", "added_at": 1, "context_window": window, "soft_input_budget": soft}]
+            }],
+            "default_model": {"provider_id": "p-1", "model_id": "m1"},
+        });
+        assert!(draft_settings(&base, &bad(json!(0), json!(null)), true).unwrap_err().contains("上下文窗口"));
+        assert!(draft_settings(&base, &bad(json!(2_000_001), json!(null)), true).is_err());
+        assert!(draft_settings(&base, &bad(json!(5000), json!(null)), true).unwrap_err().contains("过小"));
+        assert!(draft_settings(&base, &bad(json!(32768), json!(512)), true).unwrap_err().contains("软预算"));
+        // 非严格探针模式忽略越界值，按未填写处理
+        let lenient = draft_settings(&base, &bad(json!(32768), json!(3_000_000)), false).unwrap();
+        assert_eq!(lenient.providers[0].models[0].soft_input_budget, None);
     }
 
     #[test]

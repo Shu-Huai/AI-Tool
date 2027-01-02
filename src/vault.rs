@@ -271,6 +271,65 @@ impl Run {
     }
 }
 
+/// 一轮对话摘要完成后的记录，只用于界面展示。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionRecord {
+    #[serde(default)]
+    pub at: u64,
+    #[serde(default)]
+    pub before_tokens: u32,
+    #[serde(default)]
+    pub after_tokens: u32,
+    #[serde(default)]
+    pub covered_messages: usize,
+    #[serde(default)]
+    pub batch_user_turns: usize,
+    #[serde(default)]
+    pub summary_calls: usize,
+}
+
+/// 估算校准因子（千分比），按模型 id 记录。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenCalibration {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "default_factor_milli")]
+    pub factor_milli: u32,
+}
+
+fn default_factor_milli() -> u32 { 1100 }
+
+/// 会话级的上下文压缩状态：摘要、覆盖到的可见消息数、锚点、上次压缩记录与校准。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextState {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default)]
+    pub covered_messages: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub anchor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<CompactionRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<TokenCalibration>,
+}
+
+impl Default for ContextState {
+    fn default() -> Self {
+        Self { summary: String::new(), covered_messages: 0, anchor: String::new(), last: None, calibration: None }
+    }
+}
+
+impl ContextState {
+    pub fn is_empty(&self) -> bool {
+        self.summary.is_empty()
+            && self.covered_messages == 0
+            && self.anchor.is_empty()
+            && self.last.is_none()
+            && self.calibration.is_none()
+    }
+}
+
 /// 内存中的完整会话。浏览历史时不要用它——那条路径按段读，见 `load`。
 ///
 /// `written` 记录「已经落到消息段里的条数」，`save` 只追加它之后的新消息。
@@ -308,6 +367,9 @@ pub struct Session {
     pub model: Option<ModelRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<Turn>,
+    /// 上下文压缩状态；旧会话没有这个字段。
+    #[serde(default, skip_serializing_if = "ContextState::is_empty")]
+    pub context: ContextState,
     /// 已落盘的条数。不写进文件，读回时等于消息总数。
     #[serde(skip)]
     pub written: usize,
@@ -330,6 +392,7 @@ impl PartialEq for Session {
             && self.tool_permission == other.tool_permission
             && self.model == other.model
             && self.turns == other.turns
+            && self.context == other.context
     }
 }
 
@@ -376,6 +439,8 @@ struct Meta {
     model: Option<ModelRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     turns: Vec<Turn>,
+    #[serde(default, skip_serializing_if = "ContextState::is_empty")]
+    context: ContextState,
 }
 
 impl Meta {
@@ -403,6 +468,7 @@ impl Meta {
             tool_permission: session.tool_permission,
             model: session.model.clone(),
             turns: session.turns.clone(),
+            context: session.context.clone(),
         }
     }
 
@@ -424,6 +490,7 @@ impl Meta {
             tool_permission: self.tool_permission,
             model: self.model.clone(),
             turns: self.turns.clone(),
+            context: self.context.clone(),
             written: 0,
         }
     }
@@ -778,6 +845,7 @@ impl Vault {
             tool_permission,
             model: model.cloned(),
             turns: Vec::new(),
+            context: ContextState::default(),
             written: 0,
         };
         fs::create_dir_all(self.chunks_dir(&session.id)?)?;
@@ -2610,6 +2678,7 @@ mod tests {
             tool_permission: None,
             model: None,
             turns: Vec::new(),
+            context: Default::default(),
             run: Run::default(),
             messages: vec![Message {
                 role: Role::User,
@@ -2734,6 +2803,7 @@ mod tests {
             tool_permission: None,
             model: None,
             turns: Vec::new(),
+            context: Default::default(),
             run: Run::default(),
             messages: vec![Message {
                 role: Role::User,

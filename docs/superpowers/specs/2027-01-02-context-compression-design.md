@@ -322,3 +322,22 @@ impl ContextState {
 - 阻断：校准因子改用整数 `factor_milli` 以满足 `Eq`；附件序号按 `skipped_user_turns` 换算并与 `model_attachments` 的完整历史编号对齐；rig 0.47 无 `Tool` 角色且最新工具结果经 `event.prompt` 传入、`RequestPatch` 不可替换，轮内压缩只裁 `event.history` 中的较早完整工具组。
 - 重要：校准值与摘要状态统一在 `run` 收尾时通过一次 `Event::ContextUpdated` 持久化；轮前估算使用 `request_preamble` 完整输出；设置保存链补 `preferences.rs` 与页面 `providerPayload()`；摘要请求自身受 `B` 约束；删除不可达的第二遍摘要并统一每轮最多 4 次摘要调用；新增 `session::save_context` 避免与流式 `pending.json` 竞争；不支持工具的回退分支与 `probe_model` 不注册 hook；`ApprovalGate` 与 `model_attachments` 继续使用完整可见历史。
 - 次要：`Session`/`Meta` 的显式字段、`Live::absorb` 与 `Stage` 的穷举匹配、`ModelTurnAction::Continue`、摘要块顺序、整段前缀 `anchor`、`T_target_eff`、当前消息超预算判断使用完整 preamble。
+
+
+## 13. 实现记录与偏差（2027-01-02）
+
+按第 4～9 节设计完成实现，落地名与设计稿略有收敛，以下为最终形态：
+
+- `src/context.rs`：预算/估算/校准/规划/裁剪全部为纯函数；`plan_pre_turn` 拆为 `plan_summary`（轮前，80% 触发、55% 目标）与 `plan_hard_omit`（92% 硬水位），`ContextMeter` 提供 `with_visible` / `observe` / `update` / `state`。默认值：窗口 32768、输出预留 4096、安全余量 2048、摘要上限 2048、摘要输入上限 12000、图片 1600 tokens、初始校准因子 1.1。
+- `src/context_hook.rs`：`ContextHook`（非 `ContextGuardHook`）实现 `AgentHook`，每轮用 `trim_tool_history` 得到新的 history 与 omitted，仅 `changed` 时返回 `RequestPatch`；`on_model_turn_finished` 用 `usage.input_tokens` 校准。
+- `src/chat.rs`：保留 `walk` / `execute` 旧签名作测试兼容包装，新增 `walk_with_context` / `execute_with_context`；`run` 仅在 Chat 且拿到 `ContextState` 时创建 `ContextMeter`，结束时（成功或失败）发一次 `Event::ContextUpdated`。摘要请求单次超时 90 秒（设计稿为 45 秒，为慢网关放宽），每轮最多 4 次调用（分块共享额度）；摘要失败或空回复保留已有摘要与 covered 不变。工具被网关拒绝时的降级重试不再携带记忆召回块，但保留摘要与硬省略提示。摘要卡片上的轮数取 `visible[..covered]` 中的用户轮数（跨轮累计），`before/after` 取最近一次记录。
+- `src/main.rs`：`visible_turns_of` + `visible_for_turn` 生成传给 `chat::run` 的可见轮次（Chat 全量并去掉末尾当前用户消息，Explain 最近一组，Translate/Search 空）；`ApprovalGate` 与 `model_attachments` 仍用完整可见历史。`Step::Done` / `Step::Failed` 在终态处理完后调用 `session::save_context`。
+- `src/vault.rs`：`ContextState` 只保存 `summary`、`covered_messages`、`anchor`、`last: Option<CompactionRecord>`、`calibration`；设计稿中的 `records` 列表收敛为单条最近记录（UI 只需最近一次 X→Y 与累计轮数）。`Session` / `Meta` 均为 `#[serde(default, skip_serializing_if = "ContextState::is_empty")]`。
+- `src/settings.rs` / `preferences.rs` / `design.rs`：模型字段为 `context_window`、`soft_input_budget`（`Option<u32>`）；`draft_settings` 严格模式拒绝越界或窗口过小，非严格探针模式忽略非法值按未填处理；模型行新增两个数字输入，保存链原样往返。
+- UI：`full.rs` 在 `transcript_html_with` / `transcript_for_live` 顶部输出 `.context-summary-card`，摘要文本经 `render::escape` 转义；展开/收起由 `design.rs` 的 `context-summary-toggle` 点击处理切换 `hidden`、`aria-expanded` 与按钮文案；样式在 `assets/ui.css` 末尾。
+
+### 13.1 已执行验证
+
+- `cargo test`：全部通过，新增 `context::tests` 8 个、`full::tests::context_summary_card_shows_scope_and_keeps_original_messages`、`preferences::tests::model_context_limits_round_trip_and_reject_out_of_range_values`。
+- 估算口径的指标测试（`context::tests::metrics_report_estimated_token_savings_on_a_long_conversation`，80 轮、每轮约 1000 tokens、默认 32768 窗口）：不压缩累计输入 3,241,440 tokens；压缩后累计（含 8 次摘要调用的输入 89,507 与输出 16,384）1,107,243 tokens；节省 2,134,197 tokens（65.8%）；单次请求峰值从 80,018 降到 23,311 tokens（-70.9%）。这是字符估算值而非供应商 tokenizer 实测；真实 `usage.input_tokens` 会通过校准因子吸收偏差。
+- 未在本次自动化中覆盖：真实网关下的摘要质量与 usage 回传（需真实 API Key 与长对话手工验收，对应 10.2 第 2～6、10 条）；工具被拒降级路径已有旧回归测试覆盖，摘要场景下的降级分支由代码审查确认。

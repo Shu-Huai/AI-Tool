@@ -28,11 +28,17 @@ const DEFAULT_PROVIDER_NAME: &str = "默认供应商";
 pub struct ProviderModel {
     pub id: String,
     pub added_at: u64,
+    /// 模型上下文窗口（tokens）；缺省按 32768。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    /// 输入软预算（tokens）；缺省用窗口扣减后的全部余量。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_input_budget: Option<u32>,
 }
 
 impl Default for ProviderModel {
     fn default() -> Self {
-        Self { id: String::new(), added_at: 0 }
+        Self { id: String::new(), added_at: 0, context_window: None, soft_input_budget: None }
     }
 }
 
@@ -93,6 +99,8 @@ pub struct ResolvedModel {
     pub endpoint: String,
     pub api_key: String,
     pub model: String,
+    pub context_window: Option<u32>,
+    pub soft_input_budget: Option<u32>,
 }
 
 impl ResolvedModel {
@@ -250,7 +258,7 @@ impl Default for Settings {
             models: vec![ProviderModel {
                 id: DEFAULT_MODEL.to_owned(),
                 added_at: 0,
-            }],
+             ..Default::default() }],
         };
         Settings {
             schema: SCHEMA,
@@ -484,13 +492,34 @@ impl Settings {
         if let Some(reason) = provider.unusable_reason() {
             return Err(ResolveError::Unusable(reason));
         }
+        let entry = provider.models.iter().find(|entry| entry.id == selection.model_id);
         Ok(ResolvedModel {
             selection: selection.clone(),
             provider_name: provider.name.clone(),
             endpoint: provider.endpoint.clone(),
             api_key: provider.api_key.clone(),
             model: selection.model_id,
+            context_window: entry.and_then(|entry| entry.context_window),
+            soft_input_budget: entry.and_then(|entry| entry.soft_input_budget),
         })
+    }
+
+    /// 按模型 id 取上下文窗口与输入软预算（优先当前默认模型所在的供应商）。
+    pub fn model_limits(&self, model_id: &str) -> (Option<u32>, Option<u32>) {
+        let preferred = self
+            .default_model
+            .as_ref()
+            .filter(|selection| selection.model_id == model_id)
+            .and_then(|selection| self.providers.iter().find(|provider| provider.id == selection.provider_id));
+        let provider = preferred.or_else(|| {
+            self.providers
+                .iter()
+                .find(|provider| provider.models.iter().any(|entry| entry.id == model_id))
+        });
+        match provider.and_then(|provider| provider.models.iter().find(|entry| entry.id == model_id)) {
+            Some(entry) => (entry.context_window, entry.soft_input_budget),
+            None => (None, None),
+        }
     }
 
     /// 为一次请求准备有效设置；仅当指定模型已不存在时清除它并回退默认模型。
@@ -772,8 +801,8 @@ mod tests {
                 api_key: "sk-test".to_owned(),
                 created_at: 10,
                 models: vec![
-                    ProviderModel { id: "deepseek/v4".to_owned(), added_at: 10 },
-                    ProviderModel { id: "second".to_owned(), added_at: 20 },
+                    ProviderModel { id: "deepseek/v4".to_owned(), added_at: 10, ..Default::default() },
+                    ProviderModel { id: "second".to_owned(), added_at: 20, ..Default::default() },
                 ],
             },
             Provider {
@@ -782,7 +811,7 @@ mod tests {
                 endpoint: "https://api.second.com/v1".to_owned(),
                 api_key: "sk-second".to_owned(),
                 created_at: 20,
-                models: vec![ProviderModel { id: "other".to_owned(), added_at: 30 }],
+                models: vec![ProviderModel { id: "other".to_owned(), added_at: 30, ..Default::default() }],
             },
         ];
         settings.default_model = Some(ModelRef {
@@ -814,7 +843,7 @@ mod tests {
         assert_eq!(s.providers[0].id, "default");
         assert_eq!(s.providers[0].name, "默认供应商");
         assert_eq!(s.providers[0].created_at, 0);
-        assert_eq!(s.providers[0].models, vec![ProviderModel { id: "m".into(), added_at: 0 }]);
+        assert_eq!(s.providers[0].models, vec![ProviderModel { id: "m".into(), added_at: 0, ..Default::default() }]);
         assert_eq!(s.default_model, Some(ModelRef { provider_id: "default".into(), model_id: "m".into() }));
     }
 
@@ -824,7 +853,7 @@ mod tests {
         assert_eq!(s.providers.len(), 1);
         assert_eq!(s.providers[0].id, "default");
         assert_eq!(s.providers[0].created_at, 0);
-        assert_eq!(s.providers[0].models, vec![ProviderModel { id: DEFAULT_MODEL.into(), added_at: 0 }]);
+        assert_eq!(s.providers[0].models, vec![ProviderModel { id: DEFAULT_MODEL.into(), added_at: 0, ..Default::default() }]);
         assert_eq!(s.default_model, Some(ModelRef { provider_id: "default".into(), model_id: DEFAULT_MODEL.into() }));
         assert_eq!((s.endpoint.as_str(), s.api_key.as_str(), s.model.as_str()), (DEFAULT_ENDPOINT, "", DEFAULT_MODEL));
     }
@@ -858,8 +887,8 @@ mod tests {
                 api_key: "early-key".to_owned(),
                 created_at: 10,
                 models: vec![
-                    ProviderModel { id: "m2".to_owned(), added_at: 20 },
-                    ProviderModel { id: "m1".to_owned(), added_at: 10 },
+                    ProviderModel { id: "m2".to_owned(), added_at: 20, ..Default::default() },
+                    ProviderModel { id: "m1".to_owned(), added_at: 10, ..Default::default() },
                 ],
             },
         ];
@@ -881,9 +910,9 @@ mod tests {
                 api_key: " k ".to_owned(),
                 created_at: 5,
                 models: vec![
-                    ProviderModel { id: " m ".to_owned(), added_at: 30 },
-                    ProviderModel { id: "m".to_owned(), added_at: 10 },
-                    ProviderModel { id: "  ".to_owned(), added_at: 20 },
+                    ProviderModel { id: " m ".to_owned(), added_at: 30, ..Default::default() },
+                    ProviderModel { id: "m".to_owned(), added_at: 10, ..Default::default() },
+                    ProviderModel { id: "  ".to_owned(), added_at: 20, ..Default::default() },
                 ],
             },
             Provider {
@@ -892,7 +921,7 @@ mod tests {
                 endpoint: "https://dup/v1".to_owned(),
                 api_key: "dup-key".to_owned(),
                 created_at: 9,
-                models: vec![ProviderModel { id: "x".to_owned(), added_at: 1 }],
+                models: vec![ProviderModel { id: "x".to_owned(), added_at: 1, ..Default::default() }],
             },
             Provider {
                 id: "  ".to_owned(),
@@ -909,7 +938,7 @@ mod tests {
         assert_eq!(s.providers[0].name, "未命名供应商");
         assert_eq!(s.providers[0].endpoint, "https://p/v1");
         assert_eq!(s.providers[0].api_key, "k");
-        assert_eq!(s.providers[0].models, vec![ProviderModel { id: "m".into(), added_at: 10 }]);
+        assert_eq!(s.providers[0].models, vec![ProviderModel { id: "m".into(), added_at: 10, ..Default::default() }]);
     }
 
     #[test]
@@ -1153,7 +1182,7 @@ mod tests {
         let mut updated = Settings::default();
         updated.providers[0]
             .models
-            .push(ProviderModel { id: "other".to_owned(), added_at: 1 });
+            .push(ProviderModel { id: "other".to_owned(), added_at: 1, ..Default::default() });
         updated.default_model = Some(ModelRef {
             provider_id: "default".to_owned(),
             model_id: "other".to_owned(),

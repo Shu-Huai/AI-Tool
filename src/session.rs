@@ -270,6 +270,18 @@ pub fn fail(vault: &mut Vault, id: &str, reason: &str, at: u64) -> vault::Result
         .map(|_| ())
 }
 
+/// 保存本轮结束时的上下文压缩状态（摘要、覆盖范围、校准）。
+pub fn save_context(
+    vault: &mut Vault,
+    id: &str,
+    context: &vault::ContextState,
+    at: u64,
+) -> vault::Result<()> {
+    let Some(mut session) = vault.load(id)? else { return Ok(()); };
+    session.context = context.clone();
+    vault.save(&mut session, at)
+}
+
 /// 用户取消：只结束仍在生成的那次运行，已完成或已失败的原样留着。
 pub fn cancel(vault: &mut Vault, id: &str, at: u64) -> vault::Result<()> {
     let Some(session) = vault.load(id)? else {
